@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
+import { MAX_FRAME_BYTES, parseFrameObject, type RendererFrame } from './security.ts';
 
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const MAX_WRITE_QUEUE_BYTES = 32 * 1024 * 1024;
 const SHUTDOWN_GRACE_MS = 3_000;
 
@@ -81,13 +81,21 @@ export class HostController {
   }
 
   send(frame: string): Promise<void> {
+    if (frame.includes('\n') || frame.includes('\r') || parseFrameObject(frame) === undefined) {
+      return Promise.reject(new Error('Host frame must be one valid JSON object on one line'));
+    }
+    return this.writeFrame(frame);
+  }
+
+  sendRendererFrame(frame: RendererFrame): Promise<void> {
+    return this.writeFrame(frame);
+  }
+
+  private writeFrame(frame: string): Promise<void> {
     if (this.lifecycleOperation !== undefined) return Promise.reject(new Error('Host lifecycle operation is in progress'));
     const child = this.child;
     if (this.stopped || child === undefined || child.stdin.destroyed || child.stdin.writableEnded) {
       return Promise.reject(new Error('Host transport is closed'));
-    }
-    if (frame.includes('\n') || frame.includes('\r') || !isJsonObject(frame)) {
-      return Promise.reject(new Error('Host frame must be one valid JSON object on one line'));
     }
     const payload = `${frame}\n`;
     const size = Buffer.byteLength(payload, 'utf8');
@@ -208,21 +216,23 @@ export class HostController {
         pending += segment;
         if (end < 0) return;
         const frame = pending.endsWith('\r') ? pending.slice(0, -1) : pending;
-        if (!isJsonObject(frame)) {
+        const message = parseFrameObject(frame);
+        if (message === undefined) {
           this.fault(generation, 'stdout-invalid-json');
           return;
         }
         pending = '';
         pendingBytes = 0;
         try {
-          const message = JSON.parse(frame) as { id?: unknown; result?: unknown; error?: { code?: string; message?: string } };
           if (typeof message.id === 'string' && message.id.startsWith('desktop-main:')) {
             const waiting = this.nativeRequests.get(message.id);
             if (waiting !== undefined) {
               this.nativeRequests.delete(message.id);
               clearTimeout(waiting.timer);
-              if (message.error !== undefined) waiting.reject(new Error(message.error.code ?? 'native_host_error'));
-              else waiting.resolve(message.result);
+              if (message.error !== undefined) {
+                const error = message.error as { code?: unknown } | null;
+                waiting.reject(new Error(typeof error?.code === 'string' ? error.code : 'native_host_error'));
+              } else waiting.resolve(message.result);
             }
           } else {
             this.options.onFrame(frame);
@@ -272,16 +282,6 @@ export class HostController {
     } catch {
       child.kill();
     }
-  }
-}
-
-function isJsonObject(value: string): boolean {
-  if (value.length === 0) return false;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
-  } catch {
-    return false;
   }
 }
 

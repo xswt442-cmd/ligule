@@ -27,13 +27,23 @@ export function assertSender(event: IpcMainInvokeEvent, window: BrowserWindow, p
     || !approvedPage(event.senderFrame.url, page)) throw new Error('desktop_sender_rejected');
 }
 
-export function validateFrame(value: unknown): string {
+declare const rendererFrame: unique symbol;
+export type RendererFrame = string & { readonly [rendererFrame]: true };
+
+export function parseFrameObject(text: string): Record<string, unknown> | undefined {
+  let frame: unknown;
+  try { frame = JSON.parse(text); } catch { return undefined; }
+  return frame !== null && typeof frame === 'object' && !Array.isArray(frame)
+    ? frame as Record<string, unknown> : undefined;
+}
+
+export function validateFrame(value: unknown): RendererFrame {
   const text = requiredText(value, MAX_FRAME_BYTES, 'desktop_frame_invalid', false);
   if (text.includes('\n') || text.includes('\r')) throw new Error('desktop_frame_invalid');
-  let frame: unknown;
-  try { frame = JSON.parse(text); } catch { throw new Error('desktop_frame_invalid'); }
-  if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) throw new Error('desktop_frame_invalid');
-  return text;
+  const frame = parseFrameObject(text);
+  if (frame === undefined) throw new Error('desktop_frame_invalid');
+  if (typeof frame.id === 'string' && frame.id.startsWith('desktop-main:')) throw new Error('desktop_ipc_reserved_id');
+  return text as RendererFrame;
 }
 
 export function requiredText(value: unknown, limit: number, error: string, controls = true): string {

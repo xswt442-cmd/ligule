@@ -56,6 +56,11 @@ test('validateFrame rejects malformed, multiline, non-object, and oversized inpu
   assert.throws(() => validateFrame(oversized), /desktop_frame_invalid/u);
 });
 
+test('validateFrame reserves native request IDs for Electron Main', () => {
+  assert.throws(() => validateFrame('{"id":"desktop-main:request","result":{}}'), /desktop_ipc_reserved_id/u);
+  assert.equal(validateFrame('{"id":"renderer-request","result":{}}'), '{"id":"renderer-request","result":{}}');
+});
+
 test('validateDefaultName refuses path traversal and unsafe filename characters', () => {
   assert.equal(validateDefaultName('session-1.md'), 'session-1.md');
   for (const value of ['../session.md', 'folder/session.md', 'session..backup.md', 'name with space.md', 'name?.md', '.hidden.md', 'session.txt']) {
