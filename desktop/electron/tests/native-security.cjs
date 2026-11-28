@@ -221,7 +221,7 @@ async function runChecks() {
         () => api.requestQuit(),
         () => api.notificationPermission(),
         () => api.requestNotificationPermission(),
-        () => api.showNotification({ title: 'ligule', body: '本轮已完成', target: '', openLabel: '打开会话' }),
+        () => api.showNotification({ kind: 'completed', sessionName: '', target: null, locale: 'zh' }),
         () => api.updateTray('ligule', false, 'zh'),
       ];
       const results = [];

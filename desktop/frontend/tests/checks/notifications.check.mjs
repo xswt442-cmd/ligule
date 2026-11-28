@@ -11,15 +11,12 @@ for (const kind of NOTIFICATION_KINDS) {
   assert.deepEqual(roundTrip.notifications, settings.notifications);
   for (const locale of ['zh', 'en']) {
     const target = { sessionId: 'session-a', projectRoot: 'E:/中文项目' };
-    const notification = notificationOf(kind, locale, target, 'Review');
-    assert.deepEqual(notificationTarget(notification.target), target);
-    assert.equal(notification.title, 'ligule');
-    assert.match(notification.body, /^Review · /);
-    assert.equal(notification.openLabel, locale === 'en' ? 'Open conversation' : '打开会话');
-    if (locale === 'en') assert.doesNotMatch(notification.body, /[\u3400-\u9fff]/u);
+    assert.deepEqual(notificationOf(kind, locale, target, 'Review'), { kind, locale, target, sessionName: 'Review' });
+    assert.deepEqual(notificationTarget(JSON.stringify(target)), target);
   }
 }
-assert.equal(notificationTarget(notificationOf('disconnected', 'en').target), null);
+assert.equal(notificationOf('disconnected', 'en').target, null);
+assert.equal(notificationTarget(''), null);
 assert.throws(() => notificationTarget('{'));
 for (const invalid of ['null', '[]', '{}', '{"sessionId":1,"projectRoot":"a"}', '{"sessionId":"","projectRoot":"a"}']) {
   assert.throws(() => notificationTarget(invalid));

@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { IpcRendererEvent } from 'electron';
-import type { DesktopApi, DesktopNotification } from './api.js';
+import type { DesktopApi, NotificationRequest } from './api.js';
 
 // 沙盒 Preload 只依赖 Electron；公开接口不传递原生事件对象，也不允许调用动态通道。
 if (process.isMainFrame) {
@@ -34,7 +34,7 @@ if (process.isMainFrame) {
     onQuitRequested: handler => subscribe('ligule:quit-requested', handler),
     notificationPermission: () => ipcRenderer.invoke('ligule:notification-permission'),
     requestNotificationPermission: () => ipcRenderer.invoke('ligule:notification-request'),
-    showNotification: (notification: DesktopNotification) => ipcRenderer.invoke('ligule:notification-show', notification),
+    showNotification: (notification: NotificationRequest) => ipcRenderer.invoke('ligule:notification-show', notification),
     onNotificationOpen: handler => subscribe('ligule:notification-open', handler),
     updateTray: (label, attention, language) => ipcRenderer.invoke('ligule:tray-status', label, attention, language),
   };
