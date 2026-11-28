@@ -1,8 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const PINNED_NODE_VERSION = 'v24.21.0';
 const RESTRICTED_HOST_ENVIRONMENT_KEYS = new Set([
   'NODE_OPTIONS',
   'NODE_PATH',
@@ -12,6 +11,7 @@ const RESTRICTED_HOST_ENVIRONMENT_KEYS = new Set([
 
 export interface RuntimeLocationOptions {
   resourcesPath?: string;
+  appPath?: string;
   repositoryRoot?: string;
   environment?: NodeJS.ProcessEnv;
   node?: string;
@@ -37,7 +37,11 @@ export function resolveHostRuntime(options: RuntimeLocationOptions): HostRuntime
     ? join(resourcesPath, 'node', process.platform === 'win32' ? 'node.exe' : 'node')
     : options.node;
   if (node === undefined || !existsSync(node)) throw new Error('The pinned Node runtime was not found at its fixed location');
-  validateNode24(node, environment);
+  const pinRoot = resourcesPath === undefined ? join(appRoot, 'desktop') : options.appPath;
+  if (pinRoot === undefined) throw new Error('The packaged application path is required to resolve the Node runtime pin');
+  const pin = JSON.parse(readFileSync(join(pinRoot, 'node-pin.json'), 'utf8')) as { version?: unknown } | null;
+  if (typeof pin?.version !== 'string' || !/^v24\.\d+\.\d+$/u.test(pin.version)) throw new Error('The Node runtime pin is invalid');
+  validateNode(node, pin.version, environment);
   return {
     node,
     hostEntry: resolve(hostEntry),
@@ -54,7 +58,7 @@ export function sanitizedHostEnvironment(environment: NodeJS.ProcessEnv): NodeJS
   return result;
 }
 
-function validateNode24(node: string, environment: NodeJS.ProcessEnv): void {
+function validateNode(node: string, expectedVersion: string, environment: NodeJS.ProcessEnv): void {
   let version: string;
   try {
     version = execFileSync(node, ['--version'], {
@@ -67,6 +71,5 @@ function validateNode24(node: string, environment: NodeJS.ProcessEnv): void {
   } catch {
     throw new Error('The configured Node runtime could not be verified');
   }
-  const match = /^v(\d+)\./u.exec(version);
-  if (match === null || version !== PINNED_NODE_VERSION) throw new Error(`The Host requires Node.js ${PINNED_NODE_VERSION}`);
+  if (version !== expectedVersion) throw new Error(`The Host requires Node.js ${expectedVersion}`);
 }

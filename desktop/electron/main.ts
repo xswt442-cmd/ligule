@@ -84,7 +84,9 @@ async function boot(): Promise<void> {
   window.webContents.on('destroyed', () => { rendererAvailable = false; });
   native = new NativeServices({ window, onQuitRequested: requestQuit, onNotificationOpen: target => emit('ligule:notification-open', target), onFault: code => emit('ligule:host-log', code), iconPath: join(app.getAppPath(), 'icons', 'icon.png') });
   const repository = resolve(__dirname, '../../..');
-  const runtime = resolveHostRuntime(app.isPackaged ? { resourcesPath: process.resourcesPath } : { repositoryRoot: repository, node: join(repository, 'desktop', 'vendor', 'node', process.platform === 'win32' ? 'node.exe' : 'node') });
+  const runtime = resolveHostRuntime(app.isPackaged
+    ? { resourcesPath: process.resourcesPath, appPath: app.getAppPath() }
+    : { repositoryRoot: repository, node: join(repository, 'desktop', 'vendor', 'node', process.platform === 'win32' ? 'node.exe' : 'node') });
   host = new HostController({ ...runtime, entry: app.isPackaged ? join(process.resourcesPath, 'host-entry.js') : join(__dirname, 'host-entry.js'),
     onFrame: frame => emit('ligule:host-frame', frame), onFault: fault => emit('ligule:host-fault', `host_closed:${fault}`),
   });

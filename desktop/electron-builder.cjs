@@ -56,6 +56,7 @@ module.exports = {
     '!electron/dist/tests/**',
     'frontend/dist/**/*',
     'icons/**/*',
+    'node-pin.json',
     'package.json',
     '!node_modules/**',
   ],
