@@ -231,7 +231,7 @@ export function applyOverrides(overrides: Record<string, string>): { readonly ap
   const applied: TerminalAction[] = [];
   const refused: string[] = [];
   for (const [action, text] of Object.entries(overrides)) {
-    if (!isTerminalAction(action)) { refused.push(`${action}（表里没有这一个动作）`); continue; }
+    if (!isTerminalAction(action)) { refused.push(action); continue; }
     const spec = parseSpec(text);
     if (spec === null) { refused.push(`${action}: ${text}`); continue; }
     CURRENT[action] = spec;

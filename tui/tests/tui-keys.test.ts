@@ -62,7 +62,7 @@ test('a personal key binding is read, applied, or refused by name', () => {
   assert.equal(parseSpec('Control'), null, '光按住修饰键不是一记绑定');
   const outcome = applyOverrides({ send: 'ctrl+x', 表里没有: 'ctrl+y' });
   assert.deepEqual(outcome.applied, ['send']);
-  assert.deepEqual(outcome.refused, ['表里没有（表里没有这一个动作）'], '名字对不上就说出来，不悄悄丢掉');
+  assert.deepEqual(outcome.refused, ['表里没有'], '名字对不上就说出来，不悄悄丢掉');
   assert.equal(hit('send', 'x', { ctrl: true }), true, '改过之后那一记键落的是发送');
   assert.equal(hit('send', '', { return: true }), false, '原先那一记键不再落发送');
   assert.equal(keyHint('send'), 'Ctrl+X', '画面说的那串字跟着换');

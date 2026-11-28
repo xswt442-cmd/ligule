@@ -5,21 +5,21 @@ import { insertMention, mentionToken } from '../../src/mentions.ts';
 import { mergeQueueIntoDraft } from '../../src/settings.ts';
 
 // 按键处理与界面显示共用同一份快捷键定义。
-assert.equal(actionOf({ key: 'k', ctrlKey: true }, '窗口'), 'palette');
-assert.equal(actionOf({ key: 'K', metaKey: true }, '窗口'), 'palette', 'Cmd 与 Ctrl 在这一层认成同一记修饰键');
-assert.equal(actionOf({ key: 'b', ctrlKey: true }, '窗口'), 'sidebar');
-assert.equal(actionOf({ key: 'c', ctrlKey: true, shiftKey: true }, '窗口'), 'copy-answer');
+assert.equal(actionOf({ key: 'k', ctrlKey: true }, 'window'), 'palette');
+assert.equal(actionOf({ key: 'K', metaKey: true }, 'window'), 'palette', 'Cmd 与 Ctrl 在这一层认成同一记修饰键');
+assert.equal(actionOf({ key: 'b', ctrlKey: true }, 'window'), 'sidebar');
+assert.equal(actionOf({ key: 'c', ctrlKey: true, shiftKey: true }, 'window'), 'copy-answer');
 // 未匹配的快捷键应交给浏览器和当前输入控件处理。
-assert.equal(actionOf({ key: 'c', ctrlKey: true }, '窗口'), null);
-assert.equal(actionOf({ key: 'k', shiftKey: true }, '窗口'), null);
+assert.equal(actionOf({ key: 'c', ctrlKey: true }, 'window'), null);
+assert.equal(actionOf({ key: 'k', shiftKey: true }, 'window'), null);
 // 候选列表打开时，Escape 先关闭列表；列表关闭后才中断当前轮次。
-assert.equal(actionOf({ key: 'Escape' }, '候选清单'), 'hide-candidate');
-assert.equal(actionOf({ key: 'Escape' }, '窗口'), 'interrupt');
+assert.equal(actionOf({ key: 'Escape' }, 'suggestions'), 'hide-candidate');
+assert.equal(actionOf({ key: 'Escape' }, 'window'), 'interrupt');
 // 同一个按键可在不同界面区域执行不同动作，但不能在同一区域绑定多个动作。
-assert.equal(actionOf({ key: 'Enter' }, '输入坞'), 'send');
-assert.equal(actionOf({ key: 'Enter' }, '候选清单'), 'pick-candidate');
-assert.deepEqual(conflictsIn('输入坞', defaultSpecs()), []);
-assert.deepEqual(conflictsIn('输入坞', { ...defaultSpecs(), newline: 'enter' }), [['send', 'newline']], '同一范围里两记键撞在一起要说得出是哪两条');
+assert.equal(actionOf({ key: 'Enter' }, 'composer'), 'send');
+assert.equal(actionOf({ key: 'Enter' }, 'suggestions'), 'pick-candidate');
+assert.deepEqual(conflictsIn('composer', defaultSpecs()), []);
+assert.deepEqual(conflictsIn('composer', { ...defaultSpecs(), newline: 'enter' }), [['send', 'newline']], '同一范围里两记键撞在一起要说得出是哪两条');
 assert.equal(formatKeys('ctrl+shift+c'), 'Ctrl+Shift+C');
 assert.equal(formatKeys('arrowup'), '↑');
 assert.equal(formatKeys('escape'), 'Esc');
@@ -42,13 +42,13 @@ assert.equal(parseSpec('hyper+k'), null, '表里没有的那一个修饰键不�
 assert.equal(parseSpec('ctrl+'), null, '缺一记键名不算一记键');
 const loaded = loadBindings({ palette: 'ctrl+alt+p', 表里没有: 'ctrl+y' });
 assert.equal(loaded.applied, 1);
-assert.deepEqual(loaded.refused, ['表里没有（表里没有这一个动作）'], '名字对不上就说出来，不悄悄丢掉');
-assert.equal(actionOf({ key: 'p', ctrlKey: true, altKey: true }, '窗口'), 'palette', '改过之后那一记键落的是开面板');
-assert.equal(actionOf({ key: 'k', ctrlKey: true }, '窗口'), null, '原先那一记键不再落开面板');
+assert.deepEqual(loaded.refused, ['表里没有'], '名字对不上就说出来，不悄悄丢掉');
+assert.equal(actionOf({ key: 'p', ctrlKey: true, altKey: true }, 'window'), 'palette', '改过之后那一记键落的是开面板');
+assert.equal(actionOf({ key: 'k', ctrlKey: true }, 'window'), null, '原先那一记键不再落开面板');
 assert.equal(formatKeys(CURRENT.palette), 'Ctrl+Alt+P', '按钮与提示上那串字跟着换');
 const restored = loadBindings({});
 assert.equal(restored.applied, 0, '整份退回默认之后那一张表是空的');
-assert.equal(actionOf({ key: 'k', ctrlKey: true }, '窗口'), 'palette', '退回默认之后 Enter 那一条路照旧');
+assert.equal(actionOf({ key: 'k', ctrlKey: true }, 'window'), 'palette', '退回默认之后 Enter 那一条路照旧');
 assert.equal(isCapturing(), false);
 setCapturing(true);
 assert.equal(isCapturing(), true, '录一记新键的那一段里，窗口这一层要知道自己该不接键');

@@ -1689,7 +1689,7 @@ export function App({ transport }: { transport: Transport }) {
       // 设置页正在录制快捷键时，不处理窗口级按键动作。
       if (isCapturing()) return;
       // 从同一键位表解析按键动作并生成界面显示文本。
-      const action = actionOf(event, '窗口');
+      const action = actionOf(event, 'window');
       if (action !== null && action !== 'interrupt') {
         event.preventDefault();
         if (action === 'palette') setPaletteOpen((open) => !open);
@@ -1868,7 +1868,7 @@ export function App({ transport }: { transport: Transport }) {
   const handleDraftKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (isComposing(event.nativeEvent)) return;
     if (mention !== null) {
-      const candidate = actionOf(event, '候选清单');
+      const candidate = actionOf(event, 'suggestions');
       if (candidate === 'hide-candidate') {
         setHiddenMention(mention.text);
         setMention(null);
@@ -1889,7 +1889,7 @@ export function App({ transport }: { transport: Transport }) {
         return;
       }
     }
-    const typed = actionOf(event, '输入坞');
+    const typed = actionOf(event, 'composer');
     if (typed === 'send' || typed === 'send-alt') {
       event.preventDefault();
       void send();

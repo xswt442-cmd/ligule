@@ -7,11 +7,11 @@ export type KeyAction = 'palette' | 'sidebar' | 'copy-answer' | 'interrupt'
   | 'pick-candidate' | 'complete-candidate' | 'candidate-older' | 'candidate-newer' | 'hide-candidate';
 
 // `view` 指定按键作用范围。同一范围内的按键冲突；不同范围可以复用按键，例如输入区和候选列表都使用 Enter。
-export type KeyView = '窗口' | '输入坞' | '候选清单';
+export type KeyView = 'window' | 'composer' | 'suggestions';
 
 export type KeyEvent = { key: string; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; altKey?: boolean };
 
-export type Binding = { readonly spec: string; readonly view: KeyView; readonly label: string };
+export type Binding = { readonly spec: string; readonly view: KeyView };
 
 // 修饰键顺序固定，规范化和显示都使用同一顺序。
 const MODIFIERS = ['ctrl', 'shift', 'alt', 'meta'] as const;
@@ -27,20 +27,20 @@ const KEY_NAMES: Readonly<Record<string, string>> = {
 };
 
 export const KEYMAP: Readonly<Record<KeyAction, Binding>> = {
-  'palette': { spec: 'ctrl+k', view: '窗口', label: '开命令面板' },
-  'sidebar': { spec: 'ctrl+b', view: '窗口', label: '收起或展开左侧栏' },
-  'copy-answer': { spec: 'ctrl+shift+c', view: '窗口', label: '复制最后那条回答' },
-  'interrupt': { spec: 'escape', view: '窗口', label: '收起开着的那一层；都收完才打断这一轮' },
-  'send': { spec: 'enter', view: '输入坞', label: '发送这一句；跑着的时候排到后面' },
-  'send-alt': { spec: 'ctrl+enter', view: '输入坞', label: '发送（与 Enter 同一件事）' },
-  'newline': { spec: 'shift+enter', view: '输入坞', label: '换行' },
-  'history-older': { spec: 'arrowup', view: '输入坞', label: '翻本机输入历史：空草稿上往上' },
-  'history-newer': { spec: 'arrowdown', view: '输入坞', label: '翻本机输入历史：已经翻起来时往下' },
-  'pick-candidate': { spec: 'enter', view: '候选清单', label: '选中那一条文件候选，不发送' },
-  'complete-candidate': { spec: 'tab', view: '候选清单', label: '选中那一条文件候选（与 Enter 同一件事）' },
-  'candidate-older': { spec: 'arrowup', view: '候选清单', label: '换到上一条候选' },
-  'candidate-newer': { spec: 'arrowdown', view: '候选清单', label: '换到下一条候选' },
-  'hide-candidate': { spec: 'escape', view: '候选清单', label: '收起这一个词的候选' },
+  'palette': { spec: 'ctrl+k', view: 'window' },
+  'sidebar': { spec: 'ctrl+b', view: 'window' },
+  'copy-answer': { spec: 'ctrl+shift+c', view: 'window' },
+  'interrupt': { spec: 'escape', view: 'window' },
+  'send': { spec: 'enter', view: 'composer' },
+  'send-alt': { spec: 'ctrl+enter', view: 'composer' },
+  'newline': { spec: 'shift+enter', view: 'composer' },
+  'history-older': { spec: 'arrowup', view: 'composer' },
+  'history-newer': { spec: 'arrowdown', view: 'composer' },
+  'pick-candidate': { spec: 'enter', view: 'suggestions' },
+  'complete-candidate': { spec: 'tab', view: 'suggestions' },
+  'candidate-older': { spec: 'arrowup', view: 'suggestions' },
+  'candidate-newer': { spec: 'arrowdown', view: 'suggestions' },
+  'hide-candidate': { spec: 'escape', view: 'suggestions' },
 };
 
 /** 将规范按键名称（如 `ctrl+shift+c`）转换为界面格式（如 `Ctrl+Shift+C`）；无法识别时原样返回。 */
@@ -108,7 +108,7 @@ export function loadBindings(overrides: Record<string, string>): { readonly appl
   let applied = 0;
   for (const [action, value] of Object.entries(overrides)) {
     const key = action as KeyAction;
-    if (!Object.prototype.hasOwnProperty.call(KEYMAP, action)) { refused.push(`${action}（表里没有这一个动作）`); continue; }
+    if (!Object.prototype.hasOwnProperty.call(KEYMAP, action)) { refused.push(action); continue; }
     const spec = typeof value === 'string' ? parseSpec(value) : null;
     if (spec === null) { refused.push(`${action}=${String(value)}`); continue; }
     CURRENT[key] = spec;
