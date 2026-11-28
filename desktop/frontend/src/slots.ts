@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 
 export type Panel<P> = {
   id: string;
-  title: string;
+  title: readonly [chinese: string, english: string];
   /** 尚未实现的面板，用于显示功能占位说明。 */
   pending?: boolean;
   view: (props: P) => ReactNode;
@@ -14,7 +14,8 @@ export type Slot = { name: string; accepts: (payload: unknown) => boolean };
 
 export const isPanel = (payload: unknown): boolean => {
   const value = payload as { id?: unknown; title?: unknown; view?: unknown };
-  return typeof value?.id === 'string' && typeof value?.title === 'string' && typeof value?.view === 'function';
+  return typeof value?.id === 'string' && Array.isArray(value.title) && value.title.length === 2
+    && value.title.every(label => typeof label === 'string') && typeof value.view === 'function';
 };
 
 export function createSlotRegistry<P>(slots: Slot[]) {

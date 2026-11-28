@@ -1,17 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import { type FlatIndexLocationWithAlign, type VirtuosoHandle } from 'react-virtuoso';
 import { code, createClient, type Client, type Transport } from './protocol';
 import { ApprovalCard } from './components/ApprovalCard';
 import { QuestionCard, type QuestionDrafts } from './components/QuestionCard';
 import { Icon } from './components/Icon';
-import { SettingsDialog, type SettingsSectionId } from './components/Settings';
-import { BranchPanel } from './components/BranchPanel';
+import type { SettingsSectionId } from './components/Settings';
 import { WorkbenchDock } from './components/WorkbenchDock';
 import { ProjectFilesPanel } from './components/ProjectFilesPanel';
-import { ProjectFileView } from './components/ProjectFileView';
 import { ProjectGitPanel } from './components/ProjectGitPanel';
-import { DeliveryPanel, ArtifactDetailPanel, CheckDetailPanel } from './components/DeliveryPanel';
 import { SideSessionPanel } from './components/SideSessionPanel';
 import { HoldSheet } from './components/HoldSheet';
 import { QuitSheet } from './components/QuitSheet';
@@ -21,9 +18,6 @@ import { SessionRail } from './components/SessionRail';
 import type { SearchHit } from './components/rail/types';
 import { createCallOf, type WorkspaceRoster } from './rail';
 import { SessionActions } from './components/SessionActions';
-import { DiagnosticsPanel } from './components/DiagnosticsPanel';
-import { ExportPanel } from './components/ExportPanel';
-import { HelpPanel } from './components/HelpPanel';
 import { UsageMeter } from './components/UsageMeter';
 import { BrowserControl } from './components/BrowserControl';
 import { TranscriptViewport, FIRST_INDEX, streamAnchor } from './components/TranscriptViewport';
@@ -53,10 +47,21 @@ import { Composer } from './components/Composer';
 import { CommandWorkspace } from './components/CommandWorkspace';
 import { SideChatDialog } from './components/SideChatDialog';
 import { useSideChat } from './use-side-chat';
-import { ExternalSessionComposer, ExternalSessionControlPanel } from './components/ExternalSessionControlPanel';
 import type { MentionState } from './mentions';
 import type { PermissionConfirmations, PermissionTarget } from './permission-control';
 import { object } from './guards.ts';
+
+const SettingsDialog = lazy(() => import('./components/Settings').then(module => ({ default: module.SettingsDialog })));
+const BranchPanel = lazy(() => import('./components/BranchPanel').then(module => ({ default: module.BranchPanel })));
+const ProjectFileView = lazy(() => import('./components/ProjectFileView').then(module => ({ default: module.ProjectFileView })));
+const DeliveryPanel = lazy(() => import('./components/DeliveryPanel').then(module => ({ default: module.DeliveryPanel })));
+const ArtifactDetailPanel = lazy(() => import('./components/DeliveryPanel').then(module => ({ default: module.ArtifactDetailPanel })));
+const CheckDetailPanel = lazy(() => import('./components/DeliveryPanel').then(module => ({ default: module.CheckDetailPanel })));
+const DiagnosticsPanel = lazy(() => import('./components/DiagnosticsPanel').then(module => ({ default: module.DiagnosticsPanel })));
+const ExportPanel = lazy(() => import('./components/ExportPanel').then(module => ({ default: module.ExportPanel })));
+const HelpPanel = lazy(() => import('./components/HelpPanel').then(module => ({ default: module.HelpPanel })));
+const ExternalSessionControlPanel = lazy(() => import('./components/ExternalSessionControlPanel').then(module => ({ default: module.ExternalSessionControlPanel })));
+const ExternalSessionComposer = lazy(() => import('./components/ExternalSessionControlPanel').then(module => ({ default: module.ExternalSessionComposer })));
 
 // 流式输出显示在已落盘记录之后，并保持固定 ID，避免每个增量都重建行并丢失展开状态。
 const LIVE_REASONING: Row = { id: -2, kind: 'reasoning', text: '' };
@@ -208,7 +213,7 @@ async function registerShellWorkspace(getDirectory: () => Promise<string>, clien
 const menuPanels: Panel<PanelProps>[] = [
   {
     id: 'panel.delivery',
-    title: '交付',
+    title: ['交付', 'Deliveries'],
     view: ({ client, sessionId, projectRoot, status, hostRevision, openProjectFile, openProjectGit, openArtifact, openCheck, openDiagnostics, openHit }) => (
       <DeliveryPanel client={client} sessionId={sessionId} projectRoot={projectRoot} status={status} hostRevision={hostRevision}
         onOpenFile={path => openProjectFile(projectRoot, path)}
@@ -219,24 +224,23 @@ const menuPanels: Panel<PanelProps>[] = [
   },
   {
     id: 'panel.diagnostics',
-    title: '诊断',
+    title: ['诊断', 'Diagnostics'],
     view: ({ client, sessionId, status, counts, waiting, link, logs, onReconnect }) => <DiagnosticsPanel client={client} sessionId={sessionId} status={status} counts={counts} waiting={waiting} link={link} logs={logs} onReconnect={onReconnect} />,
   },
   {
     id: 'panel.branch',
-    title: '派生支线',
+    title: ['派生支线', 'Subtasks'],
     view: ({ client, sessionId, status, settings }) => <BranchPanel client={client} sessionId={sessionId}
       activeRunId={status?.activeRunId ?? null} runStatusKnown={status !== null} verbosity={settings.verbosity} />,
   },
   {
     id: 'panel.export',
-    title: '导出全文',
+    title: ['导出全文', 'Export transcript'],
     view: ({ client, sessionId }) => <ExportPanel client={client} sessionId={sessionId} />,
   },
   {
     id: 'panel.help',
-    title: '使用手册',
-    // 直接显示随包的使用手册内容，不读取磁盘或请求网络；该面板与当前会话无关。
+    title: ['使用手册', 'User guide'],
     view: () => <HelpPanel />,
   },
 ];
@@ -245,7 +249,7 @@ const menuPanels: Panel<PanelProps>[] = [
 const railPanels: Panel<PanelProps>[] = [
   {
     id: 'rail.sessions',
-    title: '会话',
+    title: ['会话', 'Conversations'],
     view: ({ client, sessionId, openSession, openHit, sessionsRevision, runningIds, unread, projects, onProjects, createIn, settings, patch }) => (
       <SessionRail client={client} current={sessionId} onOpen={openSession} onOpenHit={openHit} revision={sessionsRevision} running={runningIds} unread={unread} projects={projects} hidden={settings.hiddenProjects} onHidden={(hiddenProjects) => patch({ hiddenProjects })} onProjects={onProjects} onCreate={createIn} />
     ),
@@ -380,18 +384,6 @@ export function App({ transport }: { transport: Transport }) {
   const fallbackCallsLabel = taskSummary === null
     ? ` · ${progress?.modelCalls ?? 0} ${t('次模型调用', 'model calls')}` : '';
   const progressLabel = `${progressPhase || t('运行中', 'Running')} · ${progressIdleSeconds}${t('秒无新进展', 's without progress')}${fallbackCallsLabel} · ${progress?.toolCalls ?? 0} ${t('个工具调用', 'tool calls')}${status?.outputTokens === null || status?.outputTokens === undefined ? '' : ` · ${status.outputTokens} ${t('个输出token', 'output tokens')}`}${taskLabel}`;
-  const panelTitle = useCallback((item: Panel<PanelProps>) => {
-    const titles: Record<string, [string, string]> = {
-      'panel.delivery': ['交付', 'Deliveries'],
-      'panel.diagnostics': ['诊断', 'Diagnostics'],
-      'panel.branch': ['派生支线', 'Subtasks'],
-      'panel.export': ['导出全文', 'Export transcript'],
-      'panel.help': ['使用手册', 'User guide'],
-      'rail.sessions': ['会话', 'Conversations'],
-    };
-    const title = titles[item.id];
-    return title === undefined ? item.title : t(title[0], title[1]);
-  }, [t]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelCatalogRevision, setModelCatalogRevision] = useState(0);
@@ -485,13 +477,13 @@ export function App({ transport }: { transport: Transport }) {
           ...(projectRoot === '' ? {} : { projectRoot }),
           ...(sessionId === null ? {} : { sessionId }) };
       try {
-        applyWorkbenchState(openWorkbenchResource(workbenchRef.current, resource, panelTitle(item)));
+        applyWorkbenchState(openWorkbenchResource(workbenchRef.current, resource, t(...item.title)));
         setWorkbenchError(null);
       } catch (error) {
         setWorkbenchError(code(error));
       }
     });
-  }, [applyWorkbenchState, leaveDock, panelTitle, projectRoot, sessionId]);
+  }, [applyWorkbenchState, leaveDock, projectRoot, sessionId, t]);
   const openProjectDirectory = useCallback((root: string, path: string) => {
     if (sessionId === null || projectRoot === '' || !sameProjectRoot(root, projectRoot)) {
       setWorkbenchError('project_files_session_required');
@@ -1933,6 +1925,7 @@ export function App({ transport }: { transport: Transport }) {
     await client.call(request.method, request.params, 15_000);
     await refreshStatus(sessionId);
   }, [client, refreshStatus, sessionId]);
+  const panelLoading = <p className="stub" role="status">{t('正在加载…', 'Loading…')}</p>;
   return <LocaleProvider language={settings.language}><div className="frame" data-collapsed={collapsed ? 'true' : undefined}
     data-mobile-sidebar={narrow && mobileSidebar ? 'true' : undefined} data-dock={settings.dock}
     data-workbench-open={settings.workbench.rightOpen ? 'true' : undefined}
@@ -1951,7 +1944,7 @@ export function App({ transport }: { transport: Transport }) {
           <DropdownMenu.Portal>
             <DropdownMenu.Content className="menu" side="top" align="start" sideOffset={4} onEscapeKeyDown={keepEscape}>
               {registry.list('rail.menu').filter((item) => ['panel.help', 'panel.diagnostics'].includes(item.id)).map((item) => <DropdownMenu.Item key={item.id} onSelect={() => openPanel(item)}>
-                {item.id === 'panel.help' ? t('使用手册', 'User guide') : t('诊断', 'Diagnostics')}
+                {t(...item.title)}
               </DropdownMenu.Item>)}
               <DropdownMenu.Item onSelect={() => { setSettingsSection('keys'); setSettingsOpen(true); }}>{t('快捷键', 'Keyboard shortcuts')}</DropdownMenu.Item>
             </DropdownMenu.Content>
@@ -2074,7 +2067,7 @@ export function App({ transport }: { transport: Transport }) {
         onDetails={(ask) => void loadApprovalDetails(ask)}
       />}
 
-      {observingExternalSession && sessionWriterActive && sessionId !== null && <ExternalSessionControlPanel
+      {observingExternalSession && sessionWriterActive && sessionId !== null && <Suspense fallback={panelLoading}><ExternalSessionControlPanel
         key={sessionId}
         client={client}
         sessionId={sessionId}
@@ -2086,7 +2079,7 @@ export function App({ transport }: { transport: Transport }) {
         onTakeover={() => { void openSession(sessionId, undefined, false, projectRoot); }}
         getQuestionDraft={getExternalQuestionDraft}
         onQuestionDraft={keepExternalQuestionDraft}
-      />}
+      /></Suspense>}
 
       {link !== null && <div className="banner" role="alert">
         <Icon name="warn" size={15} />
@@ -2103,11 +2096,11 @@ export function App({ transport }: { transport: Transport }) {
       </div>}
 
       {observingExternalSession && sessionWriterActive && externalControlSessionId === sessionId && sessionId !== null
-        ? <ExternalSessionComposer key={`external-session-composer:${sessionId}`} client={client} sessionId={sessionId} projectRoot={projectRoot}
+        ? <Suspense fallback={panelLoading}><ExternalSessionComposer key={`external-session-composer:${sessionId}`} client={client} sessionId={sessionId} projectRoot={projectRoot}
             draft={externalSessionDraftFor(externalSessionDrafts, sessionId)}
             draftRevision={externalSessionDraftRevisionFor(externalSessionDrafts, sessionId)}
             onDraftChange={(value) => setExternalSessionDrafts((current) => updateExternalSessionDrafts(current, sessionId, value))}
-            onDraftSent={(revision) => setExternalSessionDrafts((current) => clearExternalSessionDraftIfCurrent(current, sessionId, revision))} />
+            onDraftSent={(revision) => setExternalSessionDrafts((current) => clearExternalSessionDraftIfCurrent(current, sessionId, revision))} /></Suspense>
         : <Composer
         client={client}
         sessionId={sessionId}
@@ -2184,6 +2177,7 @@ export function App({ transport }: { transport: Transport }) {
       onCloseTab={closeWorkbench}
       onHide={hideWorkbench}
       onResizeStart={startDockResize}>
+      <Suspense fallback={panelLoading}>
       {panel !== null
         ? panel.view(dockPanelProps)
         : activeWorkbenchTab === null
@@ -2196,7 +2190,7 @@ export function App({ transport }: { transport: Transport }) {
               <button type="button" disabled={sessionId === null || projectRoot === ''}
                 onClick={() => openProjectGit(projectRoot)}>{t('项目改动', 'Project changes')}</button>
               {menuPanels.filter(item => item.id !== 'panel.help').map(item => <button type="button" key={item.id}
-                onClick={() => openPanel(item)}>{panelTitle(item)}</button>)}
+                onClick={() => openPanel(item)}>{t(...item.title)}</button>)}
             </div>
           </section>
           : activeDirectoryResource !== undefined
@@ -2247,6 +2241,7 @@ export function App({ transport }: { transport: Transport }) {
                         onOpenSideSession={id => { void openSession(id, undefined, false, activeSideSessionResource.projectRoot ?? projectRoot); }}
                         onSendToRun={sendSideConclusion} onPrepareFollowup={prepareSideFollowup} />
           : <p className="stub" role="status">{t('这个资源暂时无法显示。', 'This resource is not available to display.')}</p>}
+      </Suspense>
     </WorkbenchDock>}
 
     {/* 面板收起后把焦点交回输入坞：面板自己那一个过滤框带着 `autoFocus`，它收掉之后没人可交，落在页面上就得从页头重新 Tab 过去。 */}
@@ -2255,7 +2250,7 @@ export function App({ transport }: { transport: Transport }) {
       error={sideChat.error} onQuestion={sideChat.setQuestion}
       onClose={sideChat.closeDialog}
       onCreate={() => void sideChat.create()} />}
-    {settingsOpen && <SettingsDialog
+    {settingsOpen && <Suspense fallback={panelLoading}><SettingsDialog
       initialSection={settingsSection}
       client={client}
       sessionId={sessionId}
@@ -2276,7 +2271,7 @@ export function App({ transport }: { transport: Transport }) {
       onReconnect={() => void reconnect()}
       onEdit={reportSettingsEdits}
       onClose={() => { setSettingsOpen(false); setModelCatalogRevision((current) => current + 1); if (sessionId !== null) void refreshStatus(sessionId); }}
-    />}
+    /></Suspense>}
     {quitHold !== null && <HoldSheet
       lead={t('退出会丢弃以下未保存的设置：', 'Exiting will discard these unsaved settings:')}
       reasons={quitHold}
