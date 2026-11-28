@@ -2,6 +2,8 @@
 // 动作名保持稳定，用户覆盖只更改对应按键。
 // 绑定按作用范围区分；同一范围内冲突，不同范围可以复用同一按键。
 
+import type { Locale } from '@ligule/core/tui.js';
+
 /** Ink 返回的按键事件中本模块使用的字段。 */
 export type InkKey = {
   ctrl?: boolean;
@@ -173,7 +175,7 @@ const PARSE_MODIFIERS = ['ctrl', 'shift', 'meta'] as const;
 const KEY_NAMES: Readonly<Record<string, string>> = {
   enter: 'Enter', escape: 'Esc', tab: 'Tab', backspace: 'Backspace', delete: 'Delete',
   arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→',
-  pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End', ' ': '空格',
+  pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End',
 };
 
 /** 将 Ink 按键事件转换为规范名称，例如 `ctrl+r`、`shift+enter` 和 `arrowup`。 */
@@ -256,14 +258,15 @@ export function keyHint(...actions: TerminalAction[]): string {
 }
 
 /** 将规范按键名转换为界面显示格式；未知名称原样返回。 */
-export function formatKeys(spec: string): string {
-  const parts = spec.trim().toLowerCase().split('+');
+export function formatKeys(spec: string, locale: Locale = 'zh'): string {
+  const normalized = spec === ' ' ? spec : spec.endsWith('+ ') ? spec.trimStart() : spec.trim();
+  const parts = normalized.toLowerCase().split('+');
   if (parts.length === 0 || parts.some((part) => part === '')) return spec;
   const mods = parts.slice(0, -1);
   if (mods.some((mod) => !MODIFIERS.includes(mod))) return spec;
   const key = parts[parts.length - 1]!;
   const head = mods.map((mod) => (mod === 'meta' ? 'Cmd' : mod[0]!.toUpperCase() + mod.slice(1)));
-  const tail = KEY_NAMES[key] ?? (key.length === 1 ? key.toUpperCase() : null);
+  const tail = key === ' ' ? (locale === 'zh' ? '空格' : 'Space') : KEY_NAMES[key] ?? (key.length === 1 ? key.toUpperCase() : null);
   return tail === null ? spec : [...head, tail].join('+');
 }
 

@@ -38,7 +38,7 @@ export function useKeybindCommands(deps: KeybindCommandDeps): { handle: (name: s
         t(`快捷键（${Object.keys(keyOverrides).length} 项自定义）。修改：/bind <动作> <按键>；恢复：/bind reset <动作> 或 /bind default。`, `Shortcuts (${Object.keys(keyOverrides).length} customized). Set: /bind <action> <key>; reset: /bind reset <action> or /bind default.`),
         ...Object.entries(KEYMAP).flatMap(([name, binding]) => {
           if (!isTerminalAction(name)) return [];
-          return [`${name} = ${formatKeys(CURRENT[name])} (${locale === 'en' ? ENGLISH_VIEWS[binding.view] : binding.view})`];
+          return [`${name} = ${formatKeys(CURRENT[name], locale)} (${locale === 'en' ? ENGLISH_VIEWS[binding.view] : binding.view})`];
         }),
       ].join('\n') });
       return true;
@@ -62,7 +62,7 @@ export function useKeybindCommands(deps: KeybindCommandDeps): { handle: (name: s
       const resetSpec = KEYMAP[action].spec;
       const resetClash = conflictsIn(KEYMAP[action].view, { ...CURRENT, [action]: resetSpec });
       if (resetClash.length > 0) {
-        push({ kind: 'error', text: t(`${formatKeys(resetSpec)} 在${KEYMAP[action].view}中冲突：${resetClash[0].join(' / ')}`, `${formatKeys(resetSpec)} conflicts in ${ENGLISH_VIEWS[KEYMAP[action].view]}: ${resetClash[0].join(' / ')}`) });
+        push({ kind: 'error', text: t(`${formatKeys(resetSpec, locale)} 在${KEYMAP[action].view}中冲突：${resetClash[0].join(' / ')}`, `${formatKeys(resetSpec, locale)} conflicts in ${ENGLISH_VIEWS[KEYMAP[action].view]}: ${resetClash[0].join(' / ')}`) });
         return true;
       }
       CURRENT[action] = KEYMAP[action].spec;
@@ -70,7 +70,7 @@ export function useKeybindCommands(deps: KeybindCommandDeps): { handle: (name: s
       delete next[action];
       setKeyOverrides(next);
       save(next);
-      push({ kind: 'meta', text: t(`${action} 已恢复为 ${formatKeys(KEYMAP[action].spec)}`, `${action} reset to ${formatKeys(KEYMAP[action].spec)}`) });
+      push({ kind: 'meta', text: t(`${action} 已恢复为 ${formatKeys(KEYMAP[action].spec, locale)}`, `${action} reset to ${formatKeys(KEYMAP[action].spec, locale)}`) });
       return true;
     }
     const [action, text] = parts;
@@ -87,14 +87,14 @@ export function useKeybindCommands(deps: KeybindCommandDeps): { handle: (name: s
     // 保存前校验按键绑定，拒绝同一作用范围内的冲突。
     const clash = conflictsIn(binding.view, { ...CURRENT, [action]: spec });
     if (clash.length > 0) {
-      push({ kind: 'error', text: t(`${formatKeys(spec)} 在${binding.view}中冲突：${clash[0].join(' / ')}`, `${formatKeys(spec)} conflicts in ${ENGLISH_VIEWS[binding.view]}: ${clash[0].join(' / ')}`) });
+      push({ kind: 'error', text: t(`${formatKeys(spec, locale)} 在${binding.view}中冲突：${clash[0].join(' / ')}`, `${formatKeys(spec, locale)} conflicts in ${ENGLISH_VIEWS[binding.view]}: ${clash[0].join(' / ')}`) });
       return true;
     }
     CURRENT[action] = spec;
     const next = { ...keyOverrides, [action]: spec };
     setKeyOverrides(next);
     save(next);
-    push({ kind: 'meta', text: `${action} = ${formatKeys(spec)} · ${locale === 'en' ? ENGLISH_LABELS[action] : binding.label}` });
+    push({ kind: 'meta', text: `${action} = ${formatKeys(spec, locale)} · ${locale === 'en' ? ENGLISH_LABELS[action] : binding.label}` });
     return true;
   }, [keyOverrides, keys, locale, push, setKeyOverrides, t]);
 

@@ -55,7 +55,7 @@ function keyEntries(locale: Locale): HelpEntry[] {
     const entries = actions
       .filter(([, binding]) => binding.view === view)
       .map(([action, binding]) => ({
-        key: formatKeys(CURRENT[action]),
+        key: formatKeys(CURRENT[action], locale),
         description: locale === 'zh' ? binding.label : ENGLISH_LABELS[action],
       }));
     return [{ key: title, description: '' }, ...entries];
