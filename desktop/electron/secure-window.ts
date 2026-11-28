@@ -1,4 +1,5 @@
 import { app, BrowserWindow, protocol, shell } from 'electron';
+import { realpathSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Session, WebContents } from 'electron';
@@ -13,7 +14,6 @@ const MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.wasm': 'application/wasm',
@@ -47,11 +47,11 @@ export function installResourceProtocol(assets: string): void {
     if (resourceProtocolRoot !== root) throw new Error('desktop_resource_protocol_conflict');
     return;
   }
+  const canonicalRoot = realpathSync(root);
 
   protocol.handle('app', async request => {
     if (request.method !== 'GET') return resourceResponse('Method not allowed', 405, 'text/plain; charset=utf-8');
     try {
-      const canonicalRoot = await realpath(root);
       const requestedPath = resourcePath(canonicalRoot, request.url);
       const canonicalPath = await realpath(requestedPath);
       if (!isWithin(canonicalRoot, canonicalPath)) return resourceResponse('Forbidden', 403, 'text/plain; charset=utf-8');
