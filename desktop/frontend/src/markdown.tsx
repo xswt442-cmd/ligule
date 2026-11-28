@@ -1,15 +1,15 @@
 // 使用 `marked` 解析 Markdown 标记，再由本组件映射为 React 元素。
 // 不渲染 `marked.parse` 返回的 HTML，避免模型输出的标签被浏览器执行。
 // 代码围栏仅显示经 `highlight.js` 处理并转义的代码文本。
-import type { ReactNode } from 'react';
-import { useState } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { Lexer, type Token, type Tokens } from 'marked';
 import hljs from 'highlight.js/lib/common';
 import DOMPurify from 'dompurify';
 import { useText } from './locale';
 import 'highlight.js/styles/github-dark.min.css';
 
-const inlineLexer = new Lexer({ gfm: true, breaks: false });
+const lexerOptions = { gfm: true, breaks: false };
+const inlineLexer = new Lexer(lexerOptions);
 
 function highlight(code: string, language: string | undefined): string {
   const lang = language === undefined || language === '' ? 'plaintext' : language;
@@ -100,24 +100,27 @@ function safeHref(href: string): string {
 
 // 复制代码围栏中的原始文本，不复制高亮后的展示内容。
 // 使用 Chromium 提供的 `navigator.clipboard`；复制成功或失败时都显示明确结果。
-function CodeBlock({ code }: { code: Tokens.Code }) {
+const CodeBlock = memo(function CodeBlock({ text, language }: { text: string; language?: string }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const t = useText();
+  const html = useMemo(() => DOMPurify.sanitize(highlight(text, language), {
+    ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'],
+  }), [text, language]);
   return <div className="md-code-wrap">
-    <pre className="md-code" data-lang={code.lang ?? ''}><code className="hljs" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(highlight(code.text, code.lang), { ALLOWED_TAGS: ['span'], ALLOWED_ATTR: ['class'] }) }} /></pre>
+    <pre className="md-code" data-lang={language ?? ''}><code className="hljs" dangerouslySetInnerHTML={{ __html: html }} /></pre>
     <p className="code-copy-row">
       <button type="button" className="code-copy" onClick={() => {
-        void navigator.clipboard.writeText(code.text).then(
+        void navigator.clipboard.writeText(text).then(
           () => setCopyState('copied'),
           () => setCopyState('failed'),
         );
       }}>{t('复制代码', 'Copy code')}</button>
       {copyState !== 'idle' && <span className="row-note">{copyState === 'copied'
-        ? t(`已复制代码（${code.text.length} 个字符）`, `Copied code (${code.text.length} characters)`)
+        ? t(`已复制代码（${text.length} 个字符）`, `Copied code (${text.length} characters)`)
         : t('复制失败：当前界面无法访问剪贴板。', 'Copy failed: this interface cannot access the clipboard.')}</span>}
     </p>
   </div>;
-}
+});
 
 function block(tokens: Token[], key: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -142,7 +145,8 @@ function block(tokens: Token[], key: string): ReactNode[] {
       return;
     }
     if (token.type === 'code') {
-      out.push(<CodeBlock key={id} code={at as Tokens.Code} />);
+      const code = at as Tokens.Code;
+      out.push(<CodeBlock key={id} text={code.text} language={code.lang} />);
       return;
     }
     if (token.type === 'list') {
@@ -177,7 +181,6 @@ function block(tokens: Token[], key: string): ReactNode[] {
   return out;
 }
 
-export function Markdown({ text }: { text: string }) {
-  const lexer = new Lexer({ gfm: true, breaks: false });
-  return <div className="markdown">{block(lexer.lex(text), 'md')}</div>;
-}
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  return <div className="markdown">{block(Lexer.lex(text, lexerOptions), 'md')}</div>;
+});

@@ -1,6 +1,7 @@
 // Markdown 结构由解析器生成，代码标记由语法高亮库提供；本模块负责终端渲染。
 import { marked, type MarkedToken, type Token } from 'marked';
-import highlight, { type Emitter } from 'highlight.js';
+import type { Emitter } from 'highlight.js';
+import highlight from 'highlight.js/lib/common';
 import { displayWidth } from './commands.js';
 
 export interface MarkdownSpan {
