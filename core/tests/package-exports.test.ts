@@ -14,6 +14,7 @@ const supported = [
   './tui.js',
   './wire.js',
   './host/control.js',
+  './host/desktop-entry.js',
   './host/mcp-server.js',
   './kernel/result.js',
   './kernel/workspace-trust.js',
