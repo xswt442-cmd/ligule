@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -72,6 +72,21 @@ test('a second copy in another location is reported as a duplicate', () => {
     const check = run(['--check'], root);
     assert.equal(check.status, 1);
     assert.match(check.stdout, /Duplicate: SECURITY\.md/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a translated copy under nested docs is reported for review', () => {
+  const root = fixture();
+  try {
+    assert.equal(run(['--apply'], root).status, 0);
+    const directory = join(root, 'docs', 'development');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'CONTRIBUTING.en.md'), '# Contributing');
+    const check = run(['--check'], root);
+    assert.equal(check.status, 1);
+    assert.match(check.stdout, /Duplicate: CONTRIBUTING\.md in .*docs[\\/]development/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -132,13 +132,14 @@ const add = (file, lines, rule, text) => {
 function checkFile(file, lines, pairCache) {
   SUPPRESS = suppressions(lines);
   const body = mask(lines);
-  const stat = { file, h2: 0 };
+  const stat = { file, h2: 0, checked: false };
   const atRoot = existsSync(join(dirname(file), '.git'));
   const name = basename(file).toLowerCase();
   const isReadme = /^readme(\.[a-z-]+)?\.md$/.test(name);
 
   // readme-headings：只管仓库首页。docs 子目录里的 README 有自己的结构。
   if (atRoot && isReadme) {
+    stat.checked = true;
     const rule = RULE.get('readme-headings');
     body.forEach((line, index) => {
       const heading = line.match(/^##\s+(.+?)\s*$/);
@@ -211,8 +212,9 @@ if (asJson) {
   }
   const warnings = findings.filter((item) => item.level === 'warning').length;
   const infos = findings.filter((item) => item.level === 'info').length;
-  console.log(`\n${files.length} 个文件，${warnings} 个 warning，${infos} 个 info`);
-  if (!findings.length) console.log('没发现问题。');
+  const checked = stats.filter((item) => item.checked).length;
+  console.log(`\n已检查 ${checked} 个文件，跳过 ${stats.length - checked} 个文件，${warnings} 个 warning，${infos} 个 info`);
+  if (checked > 0 && !findings.length) console.log('已检查的文件没有发现问题。');
 }
 
 process.exitCode = (strict && findings.some((item) => item.level === 'warning')) ? 1 : 0;

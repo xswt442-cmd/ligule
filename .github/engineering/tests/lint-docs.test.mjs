@@ -36,7 +36,7 @@ test('reader-facing headings stay quiet', () => {
     'README.md': ['这是什么', '安装', '快速开始', '用法', '已知限制', '许可'].map(heading).join('\n\n') + '\n',
   });
   assert.doesNotMatch(output, /readme-headings/);
-  assert.match(output, /没发现问题/);
+  assert.match(output, /已检查的文件没有发现问题/);
   assert.equal(status, 0);
 });
 
@@ -56,6 +56,8 @@ test('headings inside a code fence are not counted', () => {
 test('a README under docs/ is not held to front-page rules', () => {
   const { output } = run({ 'docs/README.md': heading('架构') });
   assert.doesNotMatch(output, /readme-headings/);
+  assert.match(output, /已检查 0 个文件，跳过 1 个文件/);
+  assert.doesNotMatch(output, /没有发现问题/);
 });
 
 test('mismatched zh/en skeletons are reported once', () => {
