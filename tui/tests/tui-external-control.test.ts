@@ -195,7 +195,7 @@ test('TUI observes an externally locked session, answers a question, sends guida
   }));
 });
 
-test('TUI restores persisted records once when overlapping gap refreshes return out of order', async () => {
+test('TUI restores out-of-order records once and retries the last refresh without new events', async () => {
   await withTuiHost(async (context) => {
     const sessionId = 'tui-external-control-gap-session';
     const session = createSessionLog({
@@ -295,7 +295,8 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
         latestProjectedRowCount = latestEvents.flatMap((event) => projectRecord(event as unknown as TuiRecord)).length;
         return latest;
       }
-      if (readNumber === 4) {
+      if (readNumber === 3) throw Object.assign(new Error('observe_unavailable'), { code: 'observe_unavailable' });
+      if (readNumber === 5) {
         const late = await originalRequest(method, params);
         lateSnapshotCaptured = true;
         await lateResponseReleased;
@@ -338,7 +339,8 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
           'the delayed older snapshot must not emit the first record again');
         await session.append({ kind: 'assistant', text: 'P6 follow-up persisted assistant record.', toolCalls: [] });
         followUpReady = true;
-        await wait(() => transcriptReads >= 3 && frame().includes('P6 follow-up persisted assistant record'));
+        await wait(() => transcriptReads >= 4 && frame().includes('P6 follow-up persisted assistant record'));
+        assert.ok(output().includes('observe_unavailable'), 'the then-idle session recovered after the failed read');
         assert.equal(outputCount('P6 first overlapping persisted assistant record'), 1,
           'the next refresh must not repeat records below the committed cursor');
         assert.equal(outputCount('P6 newest persisted assistant record'), 1,
@@ -352,7 +354,7 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
         'persisted assistant records remain in sequence order');
         await session.append({ kind: 'assistant', text: 'P6 stale-session response record.', toolCalls: [] });
         lateReadReady = true;
-        await wait(() => transcriptReads >= 4 && lateSnapshotCaptured);
+        await wait(() => transcriptReads >= 5 && lateSnapshotCaptured);
         await type(`/resume ${context.sessionId.slice(0, 8)}`);
         await wait(() => frame().includes(`会话 ${context.sessionId.slice(0, 8)}`));
         assert.equal(outputCount('P6 stale-session response record'), 0,

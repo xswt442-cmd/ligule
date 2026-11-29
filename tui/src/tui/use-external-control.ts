@@ -49,6 +49,10 @@ export function useExternalControl<Approval extends PendingApproval>({
     if (!enabled) return undefined;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let transcriptTimer: ReturnType<typeof setTimeout> | undefined;
+    let transcriptRevision = 0;
+    let transcriptRetryDelay = 1_000;
+    let transcriptFailure = '';
     let cursor = 0;
     let operationId: string | null = null;
     let gapNotifiedOperationId: string | null = null;
@@ -77,10 +81,21 @@ export function useExternalControl<Approval extends PendingApproval>({
     }
 
     function requestTranscriptRefresh() {
-      void refreshTranscript().catch((error: unknown) => {
-        if (stale()) return;
+      if (stale()) return;
+      if (transcriptTimer !== undefined) clearTimeout(transcriptTimer);
+      transcriptTimer = undefined;
+      const revision = ++transcriptRevision;
+      void refreshTranscript().then(() => {
+        if (stale() || revision !== transcriptRevision) return;
+        transcriptRetryDelay = 1_000;
+        transcriptFailure = '';
+      }, (error: unknown) => {
+        if (stale() || revision !== transcriptRevision) return;
         const code = errorCode(error) ?? 'session_observe_failed';
-        push({ kind: 'error', text: t(`外控会话转录读取失败：${code}`, `Could not refresh external transcript: ${code}`) });
+        if (transcriptFailure !== code) push({ kind: 'error', text: t(`外控会话转录读取失败：${code}`, `Could not refresh external transcript: ${code}`) });
+        transcriptFailure = code;
+        transcriptTimer = setTimeout(requestTranscriptRefresh, transcriptRetryDelay);
+        transcriptRetryDelay = Math.min(transcriptRetryDelay * 2, 10_000);
       });
     }
 
@@ -165,7 +180,11 @@ export function useExternalControl<Approval extends PendingApproval>({
       }
     }
     void poll();
-    return () => { disposed = true; if (timer !== undefined) clearTimeout(timer); };
+    return () => {
+      disposed = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (transcriptTimer !== undefined) clearTimeout(transcriptTimer);
+    };
   }, [client, enabled, projectRoot, sessionId, activeSession, lastTranscriptSequence, resolvedInteractions, locale,
     setSnapshot, setModel, setLive, setAsk, setQuery, setRunning, appendObserved, dismissPanels, makeApproval, push, t]);
 }
