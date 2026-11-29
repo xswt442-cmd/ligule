@@ -239,6 +239,8 @@ jobs:
   desktop:
     name: Electron desktop on ${{ matrix.id }}
     runs-on: ${{ matrix.os }}
+    env:
+      ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
     continue-on-error: ${{ startsWith(matrix.id, 'macos-') }}
     timeout-minutes: 50
     strategy:
@@ -262,6 +264,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential python3 xvfb libgtk-3-0 libnss3 libgbm1 libasound2 libxss1 libxtst6 libatk-bridge2.0-0 libdrm2 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxkbcommon0 libatspi2.0-0 libsecret-1-0
+      - name: cache the Electron distribution download
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .cache/electron
+          key: electron-${{ matrix.id }}-${{ hashFiles('desktop/package.json') }}
       - name: install locked packages
         run: pnpm install --frozen-lockfile
       - name: build the Host runtime tree
@@ -269,7 +276,7 @@ jobs:
       - name: test Electron Host and security contracts
         run: |
           pnpm run typecheck:electron-tests
-          node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs desktop/electron/tests/host.test.ts desktop/electron/tests/security.test.ts
+          node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs --import ./tests/hooks/isolated-data-root.ts desktop/electron/tests/host.test.ts desktop/electron/tests/security.test.ts
       - name: check and build the frontend
         run: |
           pnpm --filter ligule-desktop-frontend run check
