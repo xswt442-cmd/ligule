@@ -3,6 +3,7 @@ import { globSync } from 'node:fs';
 import { basename } from 'node:path';
 
 const serialCore = new Set([
+  'document.test.ts',
   'exec.test.ts',
   'finite-command-host-crash.test.ts',
   'managed-process-host.test.ts',
