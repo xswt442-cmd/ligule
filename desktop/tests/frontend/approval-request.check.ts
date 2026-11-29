@@ -1,6 +1,6 @@
 // 审批请求适配：会话归属、摘要选择、脚本绑定与记忆范围都要原样到达审批卡。
 import assert from 'node:assert/strict';
-import { approvalDisplaySession, approvalSession, toApprovalAsk } from '../../src/approval-request.ts';
+import { approvalDisplaySession, approvalSession, toApprovalAsk } from '../../frontend/src/approval-request.ts';
 
 assert.equal(approvalSession({ sessionId: 'abc' }), 'abc');
 assert.equal(approvalSession({ sessionId: '' }), null);

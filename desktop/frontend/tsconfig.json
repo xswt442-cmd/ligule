@@ -15,5 +15,5 @@
     "verbatimModuleSyntax": true,
     "noEmit": true
   },
-  "include": ["src", "dev", "tests/checks", "vite.config.ts"]
+  "include": ["src", "dev", "../tests/frontend/*.check.ts", "vite.config.ts"]
 }

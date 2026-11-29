@@ -7,13 +7,13 @@ import {
   externalSessionDraftRevisionFor,
   updateExternalSessionDrafts,
   type ExternalSessionDrafts,
-} from '../../src/external-session-drafts.ts';
+} from '../../frontend/src/external-session-drafts.ts';
 import {
   clearSessionDraftIfCurrent,
   sessionDraftRevisionFor,
   updateSessionDraftRevision,
   type SessionDraftRevisions,
-} from '../../src/session-draft-revisions.ts';
+} from '../../frontend/src/session-draft-revisions.ts';
 
 test('external guidance drafts survive composer remounts and remain isolated by session', () => {
   let drafts: ExternalSessionDrafts = new Map();

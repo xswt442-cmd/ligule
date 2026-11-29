@@ -9,7 +9,7 @@ import {
   limitsReady,
   sameProjectPath,
   type GrantDraft,
-} from '../../src/agent-control-draft.ts';
+} from '../../frontend/src/agent-control-draft.ts';
 
 const draft: GrantDraft = emptyGrantDraft(Date.UTC(2026, 0, 1, 0, 0, 0));
 assert.equal(draft.defaultPermissionProfile, 'read-only');

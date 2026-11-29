@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { requestIsCurrent } from '../../src/request-identity.ts';
+import { requestIsCurrent } from '../../frontend/src/request-identity.ts';
 
 test('request ownership requires both the active scope and its current generation', () => {
   const request = { scope: 'workspace-a', generation: 3 };

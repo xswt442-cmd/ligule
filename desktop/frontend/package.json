@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "check": "node --experimental-strip-types --test --test-reporter=../../scripts/test-summary-reporter.mjs --import ../../tests/hooks/isolated-data-root.ts tests/checks/*.check.* ../tests/frontend/*.test.mjs",
+    "check": "node --experimental-strip-types --test --test-reporter=../../scripts/test-summary-reporter.mjs --import ../../tests/hooks/isolated-data-root.ts ../tests/frontend/*.check.* ../tests/frontend/*.test.mjs",
     "test:browser": "node --test --test-concurrency=1 --test-reporter=../../scripts/test-summary-reporter.mjs --import ../../tests/hooks/isolated-data-root.ts ../tests/frontend/*.browser.mjs",
     "preview": "vite preview --port 5188"
   },

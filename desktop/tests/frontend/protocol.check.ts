@@ -1,7 +1,7 @@
 // 检查客户端如何匹配响应、处理超时并清理重连前的等待调用。
 import assert from 'node:assert/strict';
-import { code, createClient, type Frame, type Transport } from '../../src/protocol.ts';
-import { loadSettings, readSettings, saveSettings, updateSettings } from '../../src/settings.ts';
+import { code, createClient, type Frame, type Transport } from '../../frontend/src/protocol.ts';
+import { loadSettings, readSettings, saveSettings, updateSettings } from '../../frontend/src/settings.ts';
 
 const sent: Frame[] = [];
 const handlers: Array<(text: string) => void> = [];

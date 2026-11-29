@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { subrunBranchOf } from '../../src/subrun-branches.ts';
+import { subrunBranchOf } from '../../frontend/src/subrun-branches.ts';
 
 const child = subrunBranchOf({
   seq: 7,

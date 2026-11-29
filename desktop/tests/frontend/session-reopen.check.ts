@@ -1,8 +1,8 @@
 // 重开会话的重试策略只有在注入时钟和 sleep 后才能稳定断言，这里用假时钟覆盖四条路径。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { reopenSessionWriter } from '../../src/session-reopen.ts';
-import { requestIsCurrent } from '../../src/request-identity.ts';
+import { reopenSessionWriter } from '../../frontend/src/session-reopen.ts';
+import { requestIsCurrent } from '../../frontend/src/request-identity.ts';
 
 const code = (error: unknown): string => (error as { code?: string }).code ?? String(error);
 const locked = (failure: string): boolean => failure === 'session_locked';

@@ -1,6 +1,6 @@
 // 失败行的解释文案：已知码用固定句子，未知但明显是提供方 HTTP 故障的码也要说人话，原始信息留详情。
 import assert from 'node:assert/strict';
-import { failureExplanation, turnFailure } from '../../src/turn-failure.ts';
+import { failureExplanation, turnFailure } from '../../frontend/src/turn-failure.ts';
 
 const httpFailure = failureExplanation('openai_http_error', 'Provider replied HTTP 503.');
 assert.equal(httpFailure.original, true);
