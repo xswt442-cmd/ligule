@@ -126,7 +126,10 @@ export function createSessionReview({
           ...(record.reason === undefined ? {} : { reason: record.reason }),
         });
       } catch (error) {
-        logger?.log?.('failed to record the review decision', { sessionId: id, session_error: String(error) });
+        try {
+          logger?.log?.('failed to record the review decision', { sessionId: id,
+            code: error instanceof KernelError ? error.code : 'session_write_failed' });
+        } catch { /* 日志故障不改变已有复审结果。 */ }
       }
     };
     state.reviewEvidence = evidence;

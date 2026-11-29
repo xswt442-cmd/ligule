@@ -86,8 +86,11 @@ export function createSessionMcp({ projectRoot, configuredServers, browser, stat
         plugin: pluginFor(registry, media),
         async close() {
           try {
-            await registry.close();
-            await browser.closeSession(childId);
+            const failures: unknown[] = [];
+            try { await registry.close(); } catch (error) { failures.push(error); }
+            try { await browser.closeSession(childId); } catch (error) { failures.push(error); }
+            if (failures.length === 1) throw failures[0];
+            if (failures.length > 1) throw new AggregateError(failures, 'Failed to close child session resources');
           } finally {
             state.childMcp.delete(registry);
           }
