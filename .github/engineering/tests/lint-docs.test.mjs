@@ -138,3 +138,26 @@ test('a centred HTML header and its badges are not counted as paragraphs', () =>
   });
   assert.doesNotMatch(output, /zh-en-parity/);
 });
+
+test('paired bilingual docs under docs/ check heading parity per pair', () => {
+  const matched = run({
+    'docs/guide.zh-CN.md': '## 用法\n\n### 示例\n\n一段说明。\n',
+    'docs/guide.en.md': '## Usage\n\n### Examples\n\nOne paragraph.\n\nSecond paragraph.\n',
+    'docs/testing.zh-CN.md': '## 测试\n\n### 单元\n',
+    'docs/testing.en.md': '## Testing\n\n### Unit\n',
+  });
+  assert.doesNotMatch(matched.output, /zh-en-parity/);
+  assert.match(matched.output, /已检查 4 个文件，跳过 0 个文件/);
+
+  const mismatched = run({
+    'docs/guide.zh-CN.md': '## 用法\n\n### 第一节\n',
+    'docs/guide.en.md': '## Usage\n',
+  });
+  assert.match(mismatched.output, /zh-en-parity/);
+  assert.match(mismatched.output, /三级标题 1 \/ 0/);
+  assert.equal(mismatched.status, 0);
+  assert.equal(run({
+    'docs/guide.zh-CN.md': '## 用法\n\n### 第一节\n',
+    'docs/guide.en.md': '## Usage\n',
+  }, ['--strict']).status, 1);
+});

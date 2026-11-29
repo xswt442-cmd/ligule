@@ -22,7 +22,7 @@
     "verify-install": "pnpm --filter ligule run verify-install",
     "check:dependencies": "node scripts/check-dependencies.mjs",
     "check:syntax": "node scripts/check-js-syntax.ts",
-    "check:docs": "node .agents/skills/mydocs/scripts/lint-docs.mjs README.md README.en.md docs && node .agents/skills/myshuohua/scripts/lint-shuohua.mjs README.md README.en.md docs && node .github/engineering/scripts/sync-community.mjs --check . && node .github/engineering/scripts/skills.mjs --check .",
+    "check:docs": "node .agents/skills/mydocs/scripts/lint-docs.mjs --strict README.md README.en.md docs core/README.md core/README.en.md tui/README.md tui/README.en.md desktop/README.md desktop/README.en.md && node .agents/skills/myshuohua/scripts/lint-shuohua.mjs --strict README.md README.en.md docs core/README.md tui/README.md desktop/README.md tui/CHANGELOG.md desktop/CHANGELOG.md && node .github/engineering/scripts/sync-community.mjs --check . && node .github/engineering/scripts/skills.mjs --check .",
     "prepare-runtime": "pnpm --filter ligule-desktop run prepare-runtime",
     "registry-version": "node scripts/registry-version.js"
   },

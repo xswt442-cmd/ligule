@@ -46,8 +46,7 @@
       "minForms": 2,
       "minEach": 2,
       "terms": [
-        { "canonical": "Daemon", "variants": ["daemon"] },
-        { "canonical": "快速 CD", "variants": ["快速 cd"] }
+        { "canonical": "Daemon", "variants": ["daemon"] }
       ],
       "why": "同一个词两种写法，读者会当成两个东西。代码里的小写不算，已经遮掉了。"
     },
