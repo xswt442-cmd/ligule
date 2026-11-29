@@ -20,6 +20,7 @@ import type { Host, HostOptions } from '../../dist/host/host.js';
 import { providerFromConfig } from '../../dist/host/provider.js';
 import { modeDirectories } from '../../dist/kernel/modes.js';
 import { listenFetchable } from './port.ts';
+import { pollUntil } from './wait.ts';
 
 type ChatMessage = { role: string; content?: unknown };
 
@@ -108,12 +109,9 @@ export async function waitFor(condition: () => boolean | Promise<boolean>, {
   every = 30,
   read = () => '',
 }: { within?: number; every?: number; read?: () => string } = {}): Promise<void> {
-  const deadline = Date.now() + within;
-  for (;;) {
-    if (await condition()) return;
-    if (Date.now() >= deadline) throw new Error(`等的条件没有成立\n${read().slice(-1_500)}`);
-    await delay(every);
-  }
+  await pollUntil(async () => await condition() ? true : undefined, {
+    within, every, timeoutMessage: () => `等的条件没有成立\n${read().slice(-1_500)}`,
+  });
 }
 
 function requestedCallsOf(operation: ToolOperation | undefined): RequestedCall[] {

@@ -24,6 +24,7 @@ import { historyPathOf, rememberHistory } from '../core/dist/kernel/input-histor
 import { prefsPathOf, savePrefs } from '../core/dist/kernel/desktop-prefs.js';
 import { listProjectFiles } from '../core/dist/host/paths.js';
 import { listenFetchable } from './helpers/port.ts';
+import { pollUntil } from '../core/tests/helpers/wait.ts';
 import { readJsonBody } from './helpers/request-body.ts';
 import { testHostProvider } from '../core/tests/helpers/provider.ts';
 
@@ -209,11 +210,9 @@ async function stop(host: HostProcess) {
 
 // 轮询跨进程可观察的状态，直到条件满足或超时。
 async function waitFor(what: string, done: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 500; attempt += 1) {
-    if (done()) return;
-    await delay(20);
-  }
-  throw new Error(`timed out waiting for ${what}`);
+  await pollUntil(() => done() ? true : undefined, {
+    within: 10_000, every: 20, timeoutMessage: () => `timed out waiting for ${what}`,
+  });
 }
 
 test('a client over stdio drives one round, answers one approval and watches the events arrive', async () => {
