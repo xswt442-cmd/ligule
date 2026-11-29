@@ -48,7 +48,8 @@
   "scripts": {
     "build": "tsc -b tsconfig.json",
     "typecheck:test": "tsc --noEmit -p tests/tsconfig.json",
-    "test": "pnpm run build && pnpm run typecheck:test && node --experimental-strip-types --test --test-reporter=../scripts/test-summary-reporter.mjs --test-concurrency=1 --import ../tests/hooks/isolated-data-root.ts tests/*.test.js tests/*.test.ts"
+    "test": "pnpm run build && pnpm run typecheck:test && pnpm run test:built",
+    "test:built": "node ../scripts/run-node-suite.mjs core"
   },
   "engines": {
     "node": ">=24"
