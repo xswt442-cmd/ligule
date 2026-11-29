@@ -27,7 +27,7 @@
     "registry-version": "node scripts/registry-version.js"
   },
   "devDependencies": {
-    "@types/node": "^24.19.1",
+    "@types/node": "^26.6.11",
     "cross-spawn": "7.0.6",
     "dependency-cruiser": "18.7.0",
     "typescript": "^5.9.3"

@@ -86,7 +86,7 @@
   "devDependencies": {
     "@modelcontextprotocol/server-filesystem": "^2026.8.31",
     "@types/cross-spawn": "^6.0.6",
-    "@types/node": "^24.19.1",
+    "@types/node": "^26.6.11",
     "@types/proper-lockfile": "^4.1.4",
     "@types/yauzl": "3.4.0",
     "docx": "9.5.1",
