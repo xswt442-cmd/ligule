@@ -89,11 +89,11 @@
     "@types/node": "^24.19.1",
     "@types/proper-lockfile": "^4.1.4",
     "@types/yauzl": "3.4.0",
-    "docx": "9.5.1",
+    "docx": "9.16.1",
     "exceljs": "4.4.0",
     "jszip": "3.10.2",
     "pdf-lib": "1.17.1",
-    "pdfkit": "0.17.2",
+    "pdfkit": "0.21.0",
     "pptxgenjs": "4.0.1",
     "typescript": "^5.9.3"
   }
