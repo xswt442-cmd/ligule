@@ -1,6 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "../../.cache/typescript/tui-tests.tsbuildinfo",
     "composite": true,
     "noEmit": true,
     "allowImportingTsExtensions": true

@@ -37,6 +37,7 @@ __pycache__/
 dist-tarball/
 dist-release/
 .cache/electron/
+.cache/typescript/
 
 # Environment & secrets
 .env
