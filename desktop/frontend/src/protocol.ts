@@ -28,10 +28,10 @@ export type Frame = {
 export type Transport = {
   notifications?: NotificationBridge;
   send: (frame: string) => void;
-  onFrame: (handle: (text: string) => void) => void;
-  onLog: (handle: (text: string) => void) => void;
+  onFrame: (handle: (text: string) => void) => () => void;
+  onLog: (handle: (text: string) => void) => () => void;
   // 传输层错误，例如无法发送协议帧；这类错误不属于协议响应。
-  onFault?: (handle: (reason: string) => void) => void | (() => void);
+  onFault?: (handle: (reason: string) => void) => () => void;
   // 重启后端进程；生产环境由 Electron 壳处理，开发测试传输可自行实现。
   restart?: () => Promise<void>;
   // 首次使用时由 Electron 壳返回默认工作区，必要时创建该目录。
@@ -39,11 +39,12 @@ export type Transport = {
   defaultWorkspace?: () => Promise<string>;
   // 托盘退出、macOS Cmd+Q 和关闭最后一个窗口都会触发此请求。
   // 界面列出受影响的会话并等待用户确认，再调用 `quit` 完成退出；不支持确认的传输不会自行退出。
-  onQuit?: (handle: () => void) => void | (() => void);
+  onQuit?: (handle: () => void) => () => void;
   quit?: () => Promise<void>;
 };
 
 export type Client = {
+  connect: () => () => void;
   // `timeoutMs` 仅限制当前请求，避免全局超时中断长时间模型轮次。
   // 返回按 `HostMethodMap` 推导的协议结果；外部传输仍需在边界做结构校验。
   call: <M extends HostMethodName>(method: M, params: HostMethodParamsOf<M>, timeoutMs?: number) => Promise<HostMethodResultOf<M>>;
@@ -117,9 +118,6 @@ export function createClient(transport: Transport): Client {
     return { kind: 'unknown', message };
   }
 
-  transport.onFrame((text) => receive(text));
-  transport.onFault?.((reason) => discard(reason || 'host_closed'));
-
   function discard(reason: string): number {
     let dropped = 0;
     for (const [id, waiter] of [...pending]) {
@@ -132,6 +130,15 @@ export function createClient(transport: Transport): Client {
   }
 
   return {
+    connect() {
+      const stopFrames = transport.onFrame(receive);
+      const stopFaults = transport.onFault?.((reason) => discard(reason || 'host_closed'));
+      return () => {
+        stopFrames();
+        stopFaults?.();
+        discard('host_closed');
+      };
+    },
     call<M extends HostMethodName>(method: M, params: HostMethodParamsOf<M>, timeoutMs = 0): Promise<HostMethodResultOf<M>> {
       counter += 1;
       const id = String(counter);

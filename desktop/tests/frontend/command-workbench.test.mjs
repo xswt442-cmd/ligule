@@ -74,8 +74,8 @@ const transport = {
       window.hostReply(message.id, message.result);
     }
   },
-  onFrame(handle) { deliver = handle; },
-  onLog() {},
+  onFrame(handle) { deliver = handle; return () => { deliver = undefined; }; },
+  onLog() { return () => {}; },
   defaultWorkspace: async () => window.projectRoot(),
 };
 window.deliverHostFrame = frame => deliver(JSON.stringify(frame));

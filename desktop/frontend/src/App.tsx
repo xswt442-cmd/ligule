@@ -258,6 +258,7 @@ const railPanels: Panel<PanelProps>[] = [
 
 export function App({ transport }: { transport: Transport }) {
   const client = useMemo(() => createClient(transport), [transport]);
+  useLayoutEffect(() => client.connect(), [client]);
   const registry = useMemo(() => {
     const created = createSlotRegistry<PanelProps>(SLOTS);
     for (const panel of menuPanels) created.register('rail.menu', panel);
@@ -804,7 +805,7 @@ export function App({ transport }: { transport: Transport }) {
       connectionLost.current = true;
     });
     const timer = sessionId === null ? undefined : setInterval(() => void beat(), 3_000);
-    return () => { if (timer !== undefined) clearInterval(timer); if (typeof removeFault === 'function') removeFault(); };
+    return () => { if (timer !== undefined) clearInterval(timer); removeFault?.(); };
   }, [beat, notify, sessionId, transport]);
 
   const jumpToLatest = useCallback(() => {
@@ -997,10 +998,11 @@ export function App({ transport }: { transport: Transport }) {
     });
 
     // 显示 Host 进程的标准错误输出；它不属于协议帧。
-    transport.onLog((line) => setDiagnosticLogs((current) => [...current, line].slice(-50)));
+    const stopLogs = transport.onLog((line) => setDiagnosticLogs((current) => [...current, line].slice(-50)));
     return () => {
       stopNotifications();
       stopRequests();
+      stopLogs();
     };
   }, [client, notify, receiveDelta, receiveInteraction, receiveRecord, transport]);
 

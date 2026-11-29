@@ -19,7 +19,6 @@ export function electronTransport(): Transport {
   const api = window.liguleDesktop;
   if (api === undefined) throw new Error('desktop_bridge_unavailable');
   const faults = new Set<(reason: string) => void>();
-  api.onHostFault(reason => { for (const handle of faults) handle(reason); });
   return {
     notifications: {
       permission: api.notificationPermission,
@@ -31,7 +30,11 @@ export function electronTransport(): Transport {
     send: frame => { void api.sendHostFrame(frame).catch((error: unknown) => { const reason = sendErrorReason(error); for (const handle of faults) handle(reason); }); },
     onFrame: api.onHostFrame,
     onLog: api.onHostLog,
-    onFault: handle => { faults.add(handle); return () => { faults.delete(handle); }; },
+    onFault: handle => {
+      faults.add(handle);
+      const stop = api.onHostFault(handle);
+      return () => { faults.delete(handle); stop(); };
+    },
     restart: api.restartHost,
     defaultWorkspace: api.defaultWorkspace,
     onQuit: api.onQuitRequested,

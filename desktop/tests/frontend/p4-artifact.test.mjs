@@ -97,10 +97,10 @@ const client = createClient({
       error => receive(JSON.stringify({ id: frame.id, error: { code: error.message } })),
     );
   },
-  onFrame: handle => { receive = handle; },
-  onLog: () => {},
+  onFrame: handle => { receive = handle; return () => { receive = undefined; }; },
+  onLog: () => () => {},
 });
-receive = text => client.receive(text);
+client.connect();
 const root = createRoot(document.getElementById('root'));
 window.showArtifact = index => { const item = fixture.items[index]; root.render(<LocaleProvider language="en"><ResultRow row={{ id: index + 1, kind: 'result', text: 'present', deliveries: [item.file] }} verbosity="standard" client={client} sessionId={item.sessionId} projectRoot={fixture.projectRoot} /></LocaleProvider>); };
 window.showArtifact(0);`;

@@ -100,8 +100,8 @@ const transport = {
       error => deliver(JSON.stringify({ id: request.id, error: { code: error?.code ?? error?.message ?? 'host_request_failed' } })),
     );
   },
-  onFrame(handle) { deliver = handle; },
-  onLog() {},
+  onFrame(handle) { deliver = handle; return () => { deliver = undefined; }; },
+  onLog() { return () => {}; },
   defaultWorkspace: async () => window.projectRoot(),
 };
 createRoot(document.getElementById('root')).render(<App transport={transport} />);

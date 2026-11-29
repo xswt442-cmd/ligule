@@ -7,10 +7,14 @@ const sent: Frame[] = [];
 const handlers: Array<(text: string) => void> = [];
 const transport: Transport = {
   send: (text: string) => sent.push(JSON.parse(text) as Frame),
-  onFrame: (handle: (text: string) => void) => handlers.push(handle),
-  onLog: () => undefined,
+  onFrame: handle => {
+    handlers.push(handle);
+    return () => { handlers.splice(handlers.indexOf(handle), 1); };
+  },
+  onLog: () => () => {},
 };
 const client = createClient(transport);
+const disconnect = client.connect();
 
 const reply = (frame: Frame) => handlers[0](JSON.stringify(frame));
 
@@ -134,5 +138,11 @@ await assert.rejects(
   { code: 'prefs_version_conflict' },
 );
 assert.equal(readSettings().fontUi, 15, 'updateSettings 冲突时不得提前写入 localStorage');
+
+const pendingAtDisconnect = client.call('status.get', { sessionId: 's1' });
+disconnect();
+await assert.rejects(pendingAtDisconnect, { code: 'host_closed' });
+assert.equal(handlers.length, 0);
+assert.equal(client.waiting(), 0);
 
 console.log('桌面前端的协议检查通过');

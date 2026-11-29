@@ -128,11 +128,11 @@ const transport = {
       error => deliver(JSON.stringify({ id: request.id, error: { code: error?.code ?? error?.message ?? 'host_request_failed' } })),
     );
   },
-  onFrame(handle) { deliver = handle; },
-  onLog() {},
+  onFrame(handle) { deliver = handle; return () => { deliver = undefined; }; },
+  onLog() { return () => {}; },
 };
 client = createClient(transport);
-deliver = raw => client.receive(raw);
+client.connect();
 createRoot(document.getElementById('root')).render(
   <LocaleProvider language="zh"><BranchPanel client={client} sessionId={fixture.sessionId} activeRunId={fixture.activeRunId}
     runStatusKnown={fixture.runStatusKnown} verbosity="standard" /></LocaleProvider>,

@@ -154,8 +154,8 @@ const transport = {
       error => deliver(JSON.stringify({ id: request.id, error: { code: error?.code ?? error?.message ?? 'host_request_failed' } })),
     );
   },
-  onFrame(handle) { deliver = handle; },
-  onLog() {},
+  onFrame(handle) { deliver = handle; return () => { deliver = undefined; }; },
+  onLog() { return () => {}; },
   defaultWorkspace: async () => window.projectRoot(),
 };
 createRoot(document.getElementById('root')).render(<App transport={transport} />);
@@ -347,17 +347,18 @@ window.pushHostFrame = frame => deliver(JSON.stringify(frame));
       await page.getByRole('button', { name: 'Subtasks', exact: true }).click();
       await page.getByRole('button', { name: 'Help', exact: true }).click();
       await page.getByRole('menuitem', { name: 'Diagnostics', exact: true }).click();
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Help');
       const subtasksTab = page.getByRole('tab', { name: 'Subtasks' });
       const diagnosticsTab = page.getByRole('tab', { name: 'Diagnostics' });
-      await diagnosticsTab.waitFor();
-      assert.equal(await diagnosticsTab.getAttribute('aria-selected'), 'true');
+      const activeWorkbenchTab = name => page.getByRole('tab', { name, selected: true });
+      await activeWorkbenchTab('Diagnostics').waitFor();
       await subtasksTab.focus();
       await page.keyboard.press('ArrowRight');
-      assert.equal(await diagnosticsTab.getAttribute('aria-selected'), 'true');
+      await activeWorkbenchTab('Diagnostics').waitFor();
       await page.keyboard.press('ArrowLeft');
-      assert.equal(await subtasksTab.getAttribute('aria-selected'), 'true');
+      await activeWorkbenchTab('Subtasks').waitFor();
       await page.keyboard.press('ArrowRight');
-      assert.equal(await diagnosticsTab.getAttribute('aria-selected'), 'true');
+      await activeWorkbenchTab('Diagnostics').waitFor();
       await page.getByRole('button', { name: 'Command workspace' }).click();
       await page.getByRole('region', { name: 'Command workspace' }).waitFor();
       const welcomeBounds = await page.getByRole('heading', { name: 'Start with an idea' }).boundingBox();
