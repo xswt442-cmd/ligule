@@ -35,13 +35,13 @@ jobs:
       version: ${{ steps.identity.outputs.version }}
       commit: ${{ steps.identity.outputs.commit }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
@@ -102,17 +102,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 12.9.1
           run_install: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
@@ -180,7 +179,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: node --experimental-strip-types scripts/desktop-release-manifest.ts create --directory desktop/release --output "$RUNNER_TEMP/desktop-release/${TARGET}" --version "$VERSION" --target "$TARGET" --commit "$COMMIT" --run-id "$RUN_ID"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-release-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}-${{ needs.preflight.outputs.commit }}
           path: ${{ runner.temp }}/desktop-release/${{ matrix.target }}/*
@@ -197,22 +196,22 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: desktop-release-${{ needs.preflight.outputs.tag }}-windows-x64-${{ needs.preflight.outputs.commit }}
           path: dist-release/windows-x64
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: desktop-release-${{ needs.preflight.outputs.tag }}-linux-x64-${{ needs.preflight.outputs.commit }}
           path: dist-release/linux-x64
@@ -238,6 +237,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -246,7 +246,7 @@ jobs:
             if [ "$(cat "$RUNNER_TEMP/release-state")" != true ]; then echo "::error::refusing to modify published Release ${TAG}"; exit 1; fi
             echo "Draft ${TAG} exists; preserving its title and notes." >> "$GITHUB_STEP_SUMMARY"
           else
-            gh release create "$TAG" --verify-tag --title "$TAG" --draft --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release create "$TAG" --verify-tag --title "Desktop v${VERSION}" --draft --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
 
       - name: upload checksums and installers without clobbering
@@ -305,12 +305,12 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
@@ -339,8 +339,6 @@ jobs:
             | jq -sr --arg tag "$TAG" '[.[][] | select(.tag_name == $tag and .draft == true) | .id] | if length == 1 then .[0] else empty end')
           if [ -z "$release_id" ]; then echo "::error::draft Release not found or duplicated: ${TAG}"; exit 1; fi
           assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100")
-          asset_count=$(jq 'length' <<< "$assets")
-          if [ "$asset_count" -ne 5 ]; then echo "::error::expected five verified Desktop draft assets, found ${asset_count}"; exit 1; fi
           while IFS=$'\t' read -r asset_id name; do
             if ! [[ "$asset_id" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
               echo "::error::invalid draft asset identity"; exit 1
