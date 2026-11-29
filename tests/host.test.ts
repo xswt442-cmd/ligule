@@ -55,11 +55,9 @@ type Write = {
   applies: { sessionId: string; when: string }[]; rules: { tool: string; decision: string }[];
 };
 type Round = { text: string; iterations: number };
-type Cancelled = { cancelled: boolean };
 type Listing = { sessions: { id: string; name: string; archived: boolean }[] };
 type Search = { hits: { sessionId: string; kind: string; seq: number; text: string }[] };
 type Branch = { sessionId: string; parentSessionId: string; at: number };
-type Label = { sessionId: string; name: string; archived: boolean };
 type Compact = { fromSeq: number; toSeq: number; tokensAfter: number; tokensBefore: number };
 type Paths = { paths: string[]; projectRoot: string; stopped: string };
 type PolicyReply = { policy: string; policyDefault: string; policySource: string };

@@ -1274,7 +1274,7 @@ test('operator tools configure real sessions, answer Host interactions, and run 
     toolData(await context.client.callTool({ name: 'ligule_session_configure', arguments: { sessionId, changes: { outputTokens: 1024 } } }), 'queue_restore_budget');
     const cancelRun = toolData(await context.client.callTool({ name: 'ligule_run_start', arguments: { sessionId, input: 'MCP_OPERATOR_CANCEL_GATE' } }), 'queue_cancel_run');
     await cancelGate.entered;
-    const remainsQueued = toolData(await context.client.callTool({ name: 'ligule_session_send', arguments: { sessionId, input: 'continue after cancellation' } }), 'queue_cancel_pending');
+    toolData(await context.client.callTool({ name: 'ligule_session_send', arguments: { sessionId, input: 'continue after cancellation' } }), 'queue_cancel_pending');
     const cancelledRun = toolData(await context.client.callTool({ name: 'ligule_run_cancel', arguments: { operationId: cancelRun.operationId } }), 'queue_cancel_active');
     assert.equal(cancelledRun.state, 'cancelled');
     assert.equal(cancelledRun.queuePaused, true);

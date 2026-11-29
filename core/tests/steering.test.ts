@@ -166,7 +166,7 @@ test('P10 refuses steering in a version 2 Session while ordinary Runs remain ava
   let holdFirstResponse = true;
   const legacySessionId = 'legacy-steering-session';
 
-  await withTuiHost(async ({ client, sessionDirectory, projectDirectory }) => {
+  await withTuiHost(async ({ client, projectDirectory }) => {
     await client.request('session.open', { sessionId: legacySessionId, projectRoot: projectDirectory });
     const running = client.request('run.start', { sessionId: legacySessionId, input: 'continue the old session' })
       .then(() => undefined, (error: unknown) => error);

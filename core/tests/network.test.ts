@@ -391,7 +391,7 @@ test('a page that never answers is stopped by the timeout', async () => {
 });
 
 test('the session record shows which host and which addresses were fetched', async () => {
-  const server = createServer((request, response) => {
+  const server = createServer((_request, response) => {
     response.writeHead(200, { 'content-type': 'text/plain' });
     response.end('hello from the note');
   });

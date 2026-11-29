@@ -372,7 +372,7 @@ test('session filtering stays out of the draft and resumes the selected Host ses
 });
 
 test('complete history opens in a bounded viewport and keyboard navigation reaches both ends', async () => {
-  await withTuiHost(async (context) => withApp(context, async ({ frame, output, stdin, type, wait }) => {
+  await withTuiHost(async (context) => withApp(context, async ({ frame, stdin, type, wait }) => {
     const text = Array.from({ length: 60 }, (_, index) => `历史行 ${index}`).join('\n');
     await type(text);
     await wait(() => context.notifications.some((notice) => (notice.event as { kind?: string } | undefined)?.kind === 'assistant'));

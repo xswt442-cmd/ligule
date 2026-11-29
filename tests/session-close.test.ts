@@ -5,7 +5,6 @@ import { createServer } from 'node:http';
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
 import { connectMcp } from './helpers/mcp-control.mjs';
 import { requestAgentControl } from '../core/dist/host/agent-control-runtime.js';
 import { setTrusted } from '../core/dist/kernel/workspace-trust.js';
@@ -129,16 +128,6 @@ async function createFixture(onRequest: (body: ChatBody, response: ServerRespons
 
 async function call(context: Awaited<ReturnType<typeof createFixture>>['context'], name: string, args: Record<string, unknown>) {
   return await context.client.callTool({ name, arguments: args });
-}
-
-async function waitFor(check: () => Promise<unknown>, label: string, within = 10_000) {
-  const until = Date.now() + within;
-  while (Date.now() < until) {
-    const result = await check();
-    if (result) return result;
-    await delay(20);
-  }
-  throw new Error(`session_close_wait_timeout:${label}`);
 }
 
 test('real MCP close releases the 64-session limit, retains history and operation status, and takeover cannot be reclaimed', { timeout: 120_000 }, async () => {

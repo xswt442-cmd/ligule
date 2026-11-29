@@ -534,7 +534,6 @@ test('summary usage is counted but never calibrates the context estimate', async
 test('unknown summary usage stays unknown after reopening the record', async () => {
   await withSession(async ({ directory, id, session }) => {
     const provider = fakeProvider([], SUMMARY);
-    const compaction = createCompaction({ provider, session, directory, id, limits });
     await session.append({
       kind: 'usage', ignorable: true, purpose: 'agent', source: 'summary', input: null, output: null, estimated: 900, measurement: 'request-v1',
     });

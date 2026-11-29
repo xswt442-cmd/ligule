@@ -621,7 +621,7 @@ test('a tool reads the configuration snapshot and the logger from the context it
     },
   });
   kernel.register(makeTool('read', {
-    run: async (args, context) => {
+    run: async (_args, context) => {
       context.logger.log('reading');
       return (context.config.sandbox as Record<string, unknown>).network;
     },
@@ -635,7 +635,7 @@ test('a fresh kernel hands tools an empty read-only snapshot and a silent logger
   let logger!: Logger;
   const kernel = createKernel();
   kernel.register(makeTool('read', {
-    run: async (args, context) => {
+    run: async (_args, context) => {
       snapshot = context.config;
       logger = context.logger;
       return 'ok';

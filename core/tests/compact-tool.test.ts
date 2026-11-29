@@ -174,7 +174,7 @@ test('a spilled tool result identifies compact and can be read in pages', async 
 });
 
 test('a summary over the byte cap spills to a file the spill action can return', async () => {
-  await seededSession(async ({ directory, id, session, compaction, tool }) => {
+  await seededSession(async ({ directory, id, session, compaction }) => {
     // 追加一段足够长的完整历史，让截断后的摘要仍小于被压区间，压缩才能通过净收缩闸。
     const long = 'y'.repeat(2000);
     for (let round = 0; round < 6; round += 1) {

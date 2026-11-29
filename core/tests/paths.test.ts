@@ -65,7 +65,7 @@ test('relative paths use an unrestricted anchor while targets stay within the bo
 });
 
 test('relativePathWithin keeps a linked workspace path lexical and rejects traversal', async () => {
-  await withFixture(async ({ workspace, outside }) => {
+  await withFixture(async ({ workspace }) => {
     const linkedBoundary = join(await realpath(workspace), '..', 'workspace-link');
     await symlink(workspace, linkedBoundary, linkType);
     await resolveWithin(linkedBoundary, 'note.txt', { cwd: linkedBoundary });

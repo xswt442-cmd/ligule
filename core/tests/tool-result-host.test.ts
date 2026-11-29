@@ -134,7 +134,7 @@ test('Host tool.result reports a call waiting for approval without treating acti
 test('Host tool.result distinguishes schema rejection from an executed tool failure', { timeout: 20_000 }, async () => {
   let step = 0;
   let denyNextApproval = false;
-  await withTuiHost(async ({ client, sessionId, projectDirectory }) => {
+  await withTuiHost(async ({ client, sessionId }) => {
     client.onRequest((message) => {
       if (message.method !== 'approval.request') return undefined;
       if (denyNextApproval) { denyNextApproval = false; return { decision: 'deny' }; }

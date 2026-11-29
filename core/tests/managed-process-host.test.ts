@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -412,7 +412,7 @@ test('revoking the owning Agent Control Grant stops the Session server and relea
   timeout: 45_000,
 }, async () => {
   let grant!: { id: string; storePath: string };
-  await withTuiHost(async ({ client, sessionId, projectDirectory, directory }) => {
+  await withTuiHost(async ({ client, sessionId, projectDirectory }) => {
     const port = await availableLoopbackPort();
     const serverPath = join(projectDirectory, 'server.mjs');
     const url = `http://127.0.0.1:${port}/`;

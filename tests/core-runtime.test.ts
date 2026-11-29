@@ -110,7 +110,7 @@ test('accepts a deployed Core workspace link inside its package tree and compare
 });
 
 test('rejects a Core workspace link escaping its staged package tree', async () => {
-  await withCoreTrees(async ({ source, deployed }) => {
+  await withCoreTrees(async ({ deployed }) => {
     const packageRoot = join(dirname(deployed), 'package');
     const linkedCore = join(packageRoot, 'node_modules', '@ligule', 'core');
     const outsideTarget = join(dirname(packageRoot), 'outside-core');

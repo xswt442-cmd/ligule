@@ -20,7 +20,7 @@ for (const api of ['chat-completions', 'messages']) {
       }
       const before = await readFile(join(directory, `${id}.jsonl`));
       const server = createServer(async (request, response) => {
-        for await (const chunk of request) { /* consume actual HTTP input */ }
+        for await (const _chunk of request) { /* consume actual HTTP input */ }
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const frames = api === 'messages'
           ? [

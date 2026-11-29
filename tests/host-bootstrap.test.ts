@@ -20,7 +20,6 @@ type View = {
 };
 type Listing = { sessions: { id: string }[] };
 type Prefs = { settings: Record<string, unknown>; version: string };
-type Write = { version: string };
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 const cli = join(repository, 'tui', 'dist', 'cli.js');

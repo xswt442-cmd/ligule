@@ -6,7 +6,7 @@ function recordingLogger() {
   const seen: Record<string, unknown>[] = [];
   return {
     seen,
-    logger: { debug: () => {}, log: () => {}, error: (message: string, fields: Record<string, unknown>) => seen.push(fields) },
+    logger: { debug: () => {}, log: () => {}, error: (_message: string, fields: Record<string, unknown>) => seen.push(fields) },
   };
 }
 

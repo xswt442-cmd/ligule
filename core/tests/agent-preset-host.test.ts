@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { waitFor, withTuiHost } from './helpers/tui-host.ts';
+import { withTuiHost } from './helpers/tui-host.ts';
 
 test('an invalid project preset rejects child start before creating a child Session', { timeout: 20_000 }, async () => {
   let releaseParent!: () => void;
