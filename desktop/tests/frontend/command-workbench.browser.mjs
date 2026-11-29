@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRequire } from 'node:module';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { loadBrowserTools } from './browser-tools.mjs';
 import { createPermissionContext } from '../../../core/dist/kernel/permission.js';
 import { withTuiHost } from '../../../core/tests/helpers/tui-host.ts';
 
-const playwrightModule = process.env.LIGULE_PLAYWRIGHT_MODULE;
-const browserExecutable = process.env.LIGULE_BROWSER_EXE;
-const skipReason = playwrightModule === undefined || browserExecutable === undefined
-  ? 'Set LIGULE_PLAYWRIGHT_MODULE and LIGULE_BROWSER_EXE to run the optional Desktop browser regressions.'
-  : false;
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const frontend = join(repositoryRoot, 'desktop', 'frontend');
 const testDirectory = process.env.LIGULE_TEST_DIRECTORY ?? join(repositoryRoot, 'testplace', 'tmp');
@@ -20,7 +15,6 @@ const fullAccess = createPermissionContext('full-access', 'unrestricted', {
 });
 
 test('the command workspace keeps the source conversation unchanged and answers approval on its real owner', {
-  skip: skipReason,
   timeout: 45_000,
 }, async () => {
   await withTuiHost(async ({ client: initialClient, sessionId, projectDirectory, sessionDirectory, providerRequests, restart }) => {
@@ -53,9 +47,7 @@ test('the command workspace keeps the source conversation unchanged and answers 
     assert.equal(savedPreferences.settings.workbench.bottomOpen, true);
     const sourceBytesBefore = await readFile(join(sessionDirectory, `${sessionId}.jsonl`));
 
-    const requireFrontend = createRequire(join(frontend, 'package.json'));
-    const { createServer } = await import(pathToFileURL(requireFrontend.resolve('vite')).href);
-    const { chromium } = await import(pathToFileURL(playwrightModule).href);
+    const { createServer, chromium, browserExecutable } = await loadBrowserTools(frontend);
     const entryPath = join(frontend, '__command-workbench-entry.tsx').replaceAll('\\', '/');
     const entry = `
 import { createRoot } from 'react-dom/client';
@@ -85,7 +77,7 @@ createRoot(document.getElementById('root')).render(<App transport={transport} />
     const vite = await createServer({
       root: frontend,
       configFile: join(frontend, 'vite.config.ts'),
-      server: { port: 5187, strictPort: false, host: '127.0.0.1' },
+      server: { port: 0, host: '127.0.0.1' },
       plugins: [{
         name: 'command-workbench-entry',
         enforce: 'pre',

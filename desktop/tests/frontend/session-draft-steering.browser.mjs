@@ -4,15 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { loadBrowserTools } from './browser-tools.mjs';
 import { createPermissionContext } from '../../../core/dist/kernel/permission.js';
 import { waitFor, withTuiHost } from '../../../core/tests/helpers/tui-host.ts';
 
-const playwrightModule = process.env.LIGULE_PLAYWRIGHT_MODULE;
-const browserExecutable = process.env.LIGULE_BROWSER_EXE;
-const skipReason = playwrightModule === undefined || browserExecutable === undefined
-  ? 'Set LIGULE_PLAYWRIGHT_MODULE and LIGULE_BROWSER_EXE to run the optional Desktop browser regressions.'
-  : false;
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const frontend = join(repositoryRoot, 'desktop', 'frontend');
 const testDirectory = join(repositoryRoot, 'testplace', 'tmp');
@@ -36,7 +32,6 @@ const fullAccess = createPermissionContext('full-access', 'unrestricted', {
 });
 
 test('background steering and new conversations preserve session-owned drafts', {
-  skip: skipReason,
   timeout: 60_000,
 }, async () => {
   let releaseProvider;
@@ -133,9 +128,7 @@ test('background steering and new conversations preserve session-owned drafts', 
       return result;
     };
 
-    const requireFrontend = createRequire(join(frontend, 'package.json'));
-    const { createServer } = await import(pathToFileURL(requireFrontend.resolve('vite')).href);
-    const { chromium } = await import(pathToFileURL(playwrightModule).href);
+    const { createServer, chromium, browserExecutable } = await loadBrowserTools(frontend);
     const entryPath = join(frontend, '__session-draft-steering-entry.tsx').replaceAll('\\', '/');
     const entry = `
 import { createRoot } from 'react-dom/client';
@@ -165,7 +158,7 @@ window.pushHostFrame = frame => deliver(JSON.stringify(frame));
     const vite = await createServer({
       root: frontend,
       configFile: join(frontend, 'vite.config.ts'),
-      server: { port: 5190, strictPort: false, host: '127.0.0.1' },
+      server: { port: 0, host: '127.0.0.1' },
       plugins: [{
         name: 'session-draft-steering-entry',
         enforce: 'pre',

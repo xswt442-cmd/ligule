@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRequire } from 'node:module';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { loadBrowserTools } from './browser-tools.mjs';
 import { createPermissionContext } from '../../../core/dist/kernel/permission.js';
 import { waitFor, withTuiHost } from '../../../core/tests/helpers/tui-host.ts';
 
-const playwrightModule = process.env.LIGULE_PLAYWRIGHT_MODULE;
-const browserExecutable = process.env.LIGULE_BROWSER_EXE;
-const skipReason = playwrightModule === undefined || browserExecutable === undefined
-  ? 'Set LIGULE_PLAYWRIGHT_MODULE and LIGULE_BROWSER_EXE to run the optional Desktop browser regressions.'
-  : false;
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const frontend = join(repositoryRoot, 'desktop', 'frontend');
 const testDirectory = join(repositoryRoot, 'testplace', 'tmp');
@@ -107,9 +102,7 @@ async function withChildRun(run, { childCount = 1, holdParent = false } = {}) {
 }
 
 async function withBranchPanel(sessionId, branch, hostCall, run, activeRunId = null, runStatusKnown = true) {
-  const requireFrontend = createRequire(join(frontend, 'package.json'));
-  const { createServer } = await import(pathToFileURL(requireFrontend.resolve('vite')).href);
-  const { chromium } = await import(pathToFileURL(playwrightModule).href);
+  const { createServer, chromium, browserExecutable } = await loadBrowserTools(frontend);
   const entryPath = join(frontend, '__subrun-controls-entry.tsx').replaceAll('\\', '/');
   const entry = `
 import { createRoot } from 'react-dom/client';
@@ -142,7 +135,7 @@ createRoot(document.getElementById('root')).render(
   const vite = await createServer({
     root: frontend,
     configFile: join(frontend, 'vite.config.ts'),
-    server: { port: 5191, strictPort: false, host: '127.0.0.1' },
+    server: { port: 0, host: '127.0.0.1' },
     plugins: [{
       name: 'subrun-controls-entry',
       enforce: 'pre',
@@ -186,7 +179,7 @@ createRoot(document.getElementById('root')).render(
   }
 }
 
-test('opening a child Session during wait leaves the child controls usable', { skip: skipReason, timeout: 30_000 }, async () => {
+test('opening a child Session during wait leaves the child controls usable', { timeout: 30_000 }, async () => {
   await withChildRun(async ({ client, sessionId, parentRunId, branch }) => {
     let markWaitStarted;
     let markWaitFinished;
@@ -217,7 +210,7 @@ test('opening a child Session during wait leaves the child controls usable', { s
   });
 });
 
-test('typing a new child message during send preserves that unsent draft', { skip: skipReason, timeout: 30_000 }, async () => {
+test('typing a new child message during send preserves that unsent draft', { timeout: 30_000 }, async () => {
   await withChildRun(async ({ client, sessionId, branch }) => {
     let markMessageAccepted;
     let releaseMessageReply;
@@ -251,7 +244,7 @@ test('typing a new child message during send preserves that unsent draft', { ski
   });
 });
 
-test('refreshing one child preserves its newer status and another child first status read', { skip: skipReason, timeout: 30_000 }, async () => {
+test('refreshing one child preserves its newer status and another child first status read', { timeout: 30_000 }, async () => {
   await withChildRun(async ({ client, sessionId, parentRunId, branches, branch }) => {
     const other = branches[1];
     assert.ok(other);
@@ -299,7 +292,7 @@ test('refreshing one child preserves its newer status and another child first st
   }, { childCount: 2 });
 });
 
-test('the Workbench previews and starts a preset under the exact active parent Run, then reloads the child record', { skip: skipReason, timeout: 35_000 }, async () => {
+test('the Workbench previews and starts a preset under the exact active parent Run, then reloads the child record', { timeout: 35_000 }, async () => {
   await withChildRun(async ({ client, sessionId, parentRunId, branch }) => {
     const calls = [];
     const hostCall = async (method, params) => {
@@ -349,7 +342,7 @@ test('the Workbench previews and starts a preset under the exact active parent R
   }, { holdParent: true });
 });
 
-test('a started child whose follow-up read fails stays visible as accepted and cannot be duplicated accidentally', { skip: skipReason, timeout: 35_000 }, async () => {
+test('a started child whose follow-up read fails stays visible as accepted and cannot be duplicated accidentally', { timeout: 35_000 }, async () => {
   await withChildRun(async ({ client, sessionId, parentRunId, branch }) => {
     let readAfterStart = false;
     let startCount = 0;
@@ -385,7 +378,7 @@ test('a started child whose follow-up read fails stays visible as accepted and c
   }, { holdParent: true });
 });
 
-test('preset preview waits until the current parent Run status is known', { skip: skipReason, timeout: 30_000 }, async () => {
+test('preset preview waits until the current parent Run status is known', { timeout: 30_000 }, async () => {
   await withChildRun(async ({ client, sessionId, branch }) => {
     const calls = [];
     await withBranchPanel(sessionId, branch, async (method, params) => {
@@ -400,7 +393,7 @@ test('preset preview waits until the current parent Run status is known', { skip
   });
 });
 
-test('a failed refresh leaves an explicit status and a successful retry clears its error', { skip: skipReason, timeout: 30_000 }, async () => {
+test('a failed refresh leaves an explicit status and a successful retry clears its error', { timeout: 30_000 }, async () => {
   await withChildRun(async ({ client, sessionId, branches, branch }) => {
     const other = branches[1];
     assert.ok(other);

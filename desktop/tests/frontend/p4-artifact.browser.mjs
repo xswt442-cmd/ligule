@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { loadBrowserTools } from './browser-tools.mjs';
 import {
   createConfig, createDecisionChain, createSessionLog, createMemoryConnectionPair,
   createConnection, providerFromConfig, serveHost,
@@ -17,21 +18,14 @@ const files = [
   { name: 'other.md', body: '# Other report\nSecond session.' },
   { name: 'noise.png', image: true },
 ];
-const playwrightModule = process.env.LIGULE_PLAYWRIGHT_MODULE;
-const browserExecutable = process.env.LIGULE_BROWSER_EXE;
-const skipReason = playwrightModule === undefined || browserExecutable === undefined
-  ? 'Set LIGULE_PLAYWRIGHT_MODULE and LIGULE_BROWSER_EXE to run the optional real-host headless browser probe.'
-  : false;
 
-test('Desktop artifact card uses the real Host for preview and status transitions', { skip: skipReason }, async () => {
-  const { chromium } = await import(pathToFileURL(playwrightModule).href);
+test('Desktop artifact card uses the real Host for preview and status transitions', async () => {
   const desktop = fileURLToPath(new URL('../../', import.meta.url));
   const frontend = join(desktop, 'frontend');
   const core = fileURLToPath(new URL('../../../core/', import.meta.url));
   const testplace = join(desktop, 'testplace');
-  const requireFrontend = createRequire(join(frontend, 'package.json'));
   const requireCore = createRequire(join(core, 'package.json'));
-  const { createServer } = await import(pathToFileURL(requireFrontend.resolve('vite')).href);
+  const { createServer, chromium, browserExecutable } = await loadBrowserTools(frontend);
   const sharp = requireCore('sharp');
   await mkdir(testplace, { recursive: true });
   const root = await mkdtemp(join(testplace, 'p4-artifact-'));
@@ -106,7 +100,7 @@ window.showArtifact = index => { const item = fixture.items[index]; root.render(
 window.showArtifact(0);`;
   const entryId = join(frontend, '__p4-artifact-entry.tsx').replaceAll('\\', '/');
   vite = await createServer({ root: frontend, configFile: join(frontend, 'vite.config.ts'),
-    html: { cspNonce: `${'a'.repeat(43)}=` }, server: { port: 5189, strictPort: false, host: '127.0.0.1' },
+    html: { cspNonce: `${'a'.repeat(43)}=` }, server: { port: 0, host: '127.0.0.1' },
     plugins: [{ name: 'p4-artifact-fixture', enforce: 'pre',
       resolveId(id) { if (id === '/__p4-artifact-entry.tsx') return entryId; },
       load(id) { if (id === entryId) return entry; },
