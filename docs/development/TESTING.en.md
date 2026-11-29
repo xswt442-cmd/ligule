@@ -36,6 +36,7 @@ pnpm run build:core
 pnpm run prepare-runtime
 pnpm --filter ligule-desktop exec install-electron
 pnpm exec tsc -p desktop/electron/tsconfig.json
+pnpm run typecheck:electron-tests
 node --experimental-strip-types --test desktop/electron/tests/host.test.ts desktop/electron/tests/security.test.ts
 pnpm --filter ligule-desktop-frontend run check
 pnpm --filter ligule-desktop-frontend run build
@@ -43,6 +44,8 @@ pnpm --filter ligule-desktop run dev
 ```
 
 Desktop frontend check scripts live under `desktop/frontend/tests/checks/`; development support stays under `desktop/frontend/dev/`. Cross-platform installers, real-window checks, and native acceptance require the matching Electron runtime. Confirm that the build target and runtime architecture match the operating system, and report platform coverage from checks actually run.
+
+To run the browser regressions, set `LIGULE_PLAYWRIGHT_MODULE` to the absolute path of Playwright’s module entry and `LIGULE_BROWSER_EXE` to the absolute path of its Chromium executable. Build Core first, then run `pnpm --filter ligule-desktop-frontend run test:browser`. The command fails if either path is unset.
 
 ## Benchmarks
 

@@ -36,6 +36,7 @@ pnpm run build:core
 pnpm run prepare-runtime
 pnpm --filter ligule-desktop exec install-electron
 pnpm exec tsc -p desktop/electron/tsconfig.json
+pnpm run typecheck:electron-tests
 node --experimental-strip-types --test desktop/electron/tests/host.test.ts desktop/electron/tests/security.test.ts
 pnpm --filter ligule-desktop-frontend run check
 pnpm --filter ligule-desktop-frontend run build
@@ -43,6 +44,8 @@ pnpm --filter ligule-desktop run dev
 ```
 
 桌面前端检查脚本位于 `desktop/frontend/tests/checks/`，开发辅助文件位于 `desktop/frontend/dev/`。跨平台安装包、真实窗口和平台原生验收使用对应平台的 Electron 运行时。运行验收前确认构建目标、运行时架构与当前操作系统一致，并只按实际执行结果记录平台覆盖情况。
+
+运行浏览器回归前，将 `LIGULE_PLAYWRIGHT_MODULE` 设为 Playwright 模块入口的绝对路径，将 `LIGULE_BROWSER_EXE` 设为其 Chromium 可执行文件的绝对路径。先构建 Core，再执行 `pnpm --filter ligule-desktop-frontend run test:browser`。任一路径未设置时，命令会报错退出。
 
 ## 基准测试
 
