@@ -126,6 +126,8 @@ jobs:
         run: pnpm check:syntax
       - name: enforce source dependency boundaries
         run: pnpm check:dependencies
+      - name: check documentation and installed engineering rules
+        run: pnpm check:docs
       - name: test
         run: pnpm test
       - name: preserve shared test diagnostics on failure
@@ -265,7 +267,9 @@ jobs:
       - name: build the Host runtime tree
         run: pnpm run build:core
       - name: test Electron Host and security contracts
-        run: node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs desktop/electron/tests/host.test.ts desktop/electron/tests/security.test.ts
+        run: |
+          pnpm run typecheck:electron-tests
+          node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs desktop/electron/tests/host.test.ts desktop/electron/tests/security.test.ts
       - name: check and build the frontend
         run: |
           pnpm --filter ligule-desktop-frontend run check

@@ -9,6 +9,7 @@
     "build:tui": "pnpm --filter ligule run build",
     "test:core": "pnpm --filter @ligule/core run test",
     "test:tui": "pnpm --filter ligule run test",
+    "typecheck:electron-tests": "tsc -p desktop/electron/tests/tsconfig.json",
     "test:integration": "node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs --test-concurrency=1 --import ./tests/hooks/isolated-data-root.ts tests/*.test.js tests/*.test.ts",
     "test:bench": "node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs --test-concurrency=1 --import ./tests/hooks/isolated-data-root.ts evals/perf/*.test.ts evals/agent/*.test.ts evals/agent/*.test.mjs",
     "test:engineering": "node scripts/test-summary-reporter-check.mjs && node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs .github/engineering/tests/*.test.mjs .github/engineering/tests/*.test.ts",
@@ -20,6 +21,7 @@
     "verify-install": "pnpm --filter ligule run verify-install",
     "check:dependencies": "node scripts/check-dependencies.mjs",
     "check:syntax": "node scripts/check-js-syntax.ts",
+    "check:docs": "node .agents/skills/mydocs/scripts/lint-docs.mjs README.md README.en.md docs && node .agents/skills/myshuohua/scripts/lint-shuohua.mjs README.md README.en.md docs && node .github/engineering/scripts/sync-community.mjs --check . && node .github/engineering/scripts/skills.mjs --check .",
     "prepare-runtime": "pnpm --filter ligule-desktop run prepare-runtime",
     "registry-version": "node scripts/registry-version.js"
   },
