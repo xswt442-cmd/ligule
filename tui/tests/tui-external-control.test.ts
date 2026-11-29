@@ -419,7 +419,8 @@ test('external control Ctrl+O uses session.observe and incoming approval closes 
       await runtime.register(sessionId);
       await withApp(context, async ({ stdin, wait, frame, type }) => {
         await type(`/resume ${sessionId}`);
-        await wait(() => frame().includes('External session connected') || frame().includes('外控会话已连接'));
+        await wait(() => actions.some((action) => action.action === 'status')
+          && (frame().includes('External agent is running') || frame().includes('外控 Agent 正在运行')));
 
         // Ctrl+O 打开完整历史时应调用 session.observe（而非 session.read）
         const observeBefore = context.requests.filter((r) => r.method === 'session.observe').length;
