@@ -22,8 +22,8 @@
   "devDependencies": {
     "@electron/fuses": "2.1.3",
     "electron": "44.7.0",
-    "electron-builder": "26.15.3",
-    "builder-util": "26.15.3"
+    "electron-builder": "26.18.0",
+    "builder-util": "26.16.0"
   },
   "dependencies": {
     "@ligule/core": "workspace:*"
