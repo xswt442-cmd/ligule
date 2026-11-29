@@ -41,9 +41,9 @@ function progressProvider(provider: HostProvider, onProgress: (event: LoopProgre
 }
 
 export function createSessionCompaction({ config, provider, state, session, reportProgress, ...options }: CompactionContext) {
-  function rebuild(model: Record<string, unknown>) {
+  function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options) {
     const selectedModel = resolveModel(model);
-    const outputTokens = state.generation.options.outputTokens ?? selectedModel.outputTokens;
+    const outputTokens = generationOptions.outputTokens ?? selectedModel.outputTokens;
     const limits = compactionLimitsOf(config, selectedModel.serviceContextTokens, outputTokens);
     return limits === undefined ? null : createCompaction({
       ...options, provider: progressProvider(provider, reportProgress), session, limits,

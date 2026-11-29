@@ -2426,7 +2426,7 @@ export function createHost({
     const before = JSON.stringify({ model: previous.model, explicit: previous.explicit === true, options: previous.options });
     const after = JSON.stringify({ model, explicit, options: generationOptions });
     if (before === after) return { ...(await sessionConfiguration(state, bridge)), applies: 'unchanged' };
-    const compaction = state.running === undefined ? state.rebuildCompaction(model) : undefined;
+    const compaction = state.running === undefined ? state.rebuildCompaction(model, generationOptions) : undefined;
     await state.session.append(sessionGenerationEvent(generation));
     if (state.running === undefined) {
       state.generation = generation;

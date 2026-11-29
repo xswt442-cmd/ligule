@@ -240,7 +240,7 @@ export interface HostSessionState extends HostSessionBase {
   readonly subagents: SubagentRuntime;
   readonly runDelegated: (input: string, options: DelegatedRunOptions) => Promise<DelegatedRunResult>;
   compaction: ReturnType<typeof createCompaction> | null;
-  readonly rebuildCompaction: (model: Record<string, unknown>) => ReturnType<typeof createCompaction> | null;
+  readonly rebuildCompaction: (model: Record<string, unknown>, options?: HostGenerationOptions) => ReturnType<typeof createCompaction> | null;
 }
 
 interface DelegatedRunOptions {
