@@ -1,6 +1,7 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "../.cache/typescript/scripts.tsbuildinfo",
     "composite": true,
     "noEmit": true
   },

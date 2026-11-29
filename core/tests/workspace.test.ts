@@ -10,7 +10,6 @@ import { tmpdir } from 'node:os';
 
 const execFile = promisify(callbackExecFile);
 import { listWorkspaceSessions, MESSAGES_CAPABILITIES, createConfig, createConnection, createMemoryConnectionPair, createSessionLog, serveHost, sessionDirectory } from '../dist/index.js';
-import { listSessions } from '../dist/session/list.js';
 import type { Connection } from '../dist/host/connection.js';
 import type { Host, HostOptions } from '../dist/host/host.js';
 import type { SessionEvent } from '../dist/session/format.js';
@@ -189,7 +188,7 @@ async function withHost(
 
 // 宿主那一条路：真的建了一份会话，那一具工作区就进了登记，位置在应用数据根里，记录首行也带上身份与来源。
 test('建会话的那一侧把这一具工作区登记进应用数据根，并把身份与来源写进首行', async () => {
-  await withHost(async ({ connection, project, home, headerOf }) => {
+  await withHost(async ({ connection, project, headerOf }) => {
     const { sessionId } = await connection.request('session.create', {}) as { sessionId: string };
     await connection.request('run.start', { sessionId, input: '第一轮' });
     const registry = await readRegistry();

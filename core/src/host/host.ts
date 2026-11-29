@@ -4,381 +4,138 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
 import { mkdirSync } from 'node:fs';
 import { access, readFile, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../kernel/error.js';
 import { SETTLE_GRACE_MS, settleWithin } from '../kernel/settle.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
-import { rememberRunSummary } from '../kernel/run-summary.js';
 import {
   assertDelegationCompletion, createOutputSchemaContract, DELEGATION_RESULT_TOOL, MAX_DELEGATION_SCHEMA_BYTES, outputSchemaInstructions,
   registerDelegationResultTool, completedRunResult, failedRunResult, structuredOutputDigest,
-  type DelegationSpec, type RunValidation,
+  type DelegationSpec,
 } from '../delegation.js';
 import {
-  assertDelegationMcpServer, assertDelegationMcpTool, assertDelegationMode, assertDelegationModelSelection, assertDelegationPermission,
+  assertDelegationMode, assertDelegationModelSelection, assertDelegationPermission,
   assertDelegationPolicy, boundedOutputTokens, createDelegationGrant, delegationPathOf,
   listDelegationGrants, recordDelegationEvent, revokeDelegationGrant,
   type CreateDelegationGrantInput, type DelegationGrant, type DelegationPolicy,
 } from './agent-control.js';
-import { listMcpTrust, mcpServerTrust, mcpTrustPathOf, setMcpServerTrust, type McpTrustScope } from './mcp-trust.js';
+import { mcpTrustKey } from './mcp-trust.js';
 import { createPermissionContext, DEFAULT_PERMISSION_CONTEXT, permissionDenial, type PermissionContext, type PermissionContextOptions, type PermissionNetwork, type PermissionProfile } from '../kernel/permission.js';
 import { createKernel, type Kernel } from '../kernel/kernel.js';
 import { createFileWriteQueue } from '../kernel/file-write-queue.js';
-import { loadAssembly, type Assembly, type Plugin } from '../kernel/assembly.js';
+import type { Plugin } from '../kernel/assembly.js';
 import {
-  completeExtensionRun, loadExtensions, prepareExtensionRequest,
-  type ExtensionDiagnostic, type ExtensionHookRegistry,
+  completeExtensionRun, prepareExtensionRequest,
+  type ExtensionHookRegistry,
 } from '../kernel/extensions.js';
-import { readExtensionState, writeExtensionState } from '../kernel/extension-state.js';
-import {
-  applyModeToPrompt, DEFAULT_MODE, listModes, loadMode, resolveModeSelection,
-  type ModeDirectories, type ModeFile,
-} from '../kernel/modes.js';
+import { applyModeToPrompt, DEFAULT_MODE, listModes, loadMode, resolveModeSelection } from '../kernel/modes.js';
 import { agentPresetDirectories } from '../kernel/agent-presets.js';
-import { readRegistry, registerWorkspace, setDefaultWorkspace, unregisterWorkspace, workspaceIdentity } from '../kernel/workspace.js';
+import { registerWorkspace, workspaceIdentity } from '../kernel/workspace.js';
 import { isTrusted, setTrusted } from '../kernel/workspace-trust.js';
-import { historyPathOf, loadHistory, rememberHistory } from '../kernel/input-history.js';
-import { parsePrefsJson, prefsPathOf, readPrefs, savePrefs } from '../kernel/desktop-prefs.js';
 import { credentialStatus, deleteCredential, storeCredential } from '../kernel/credentials.js';
 import { modelServices, modelSelection, resolveModel, type ModelSelection } from '../kernel/model-services.js';
-import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyAskResult, type PolicyMode, type PolicyState, type PolicyThresholds } from '../kernel/policy.js';
+import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyMode, type PolicyState } from '../kernel/policy.js';
 import { createPromptAssembly } from '../kernel/prompt.js';
 import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
 import { createSessionLog, type SessionLog } from '../session/session.js';
-import { createRunAcceptance, findRunReceipt, isRunAcceptance, publishRunResult, readRunResult, runPayloadDigest, type DurableRunReceipt, type RunAcceptance } from '../session/run.js';
+import { publishRunResult, type RunAcceptance } from '../session/run.js';
 import type { SessionEvent } from '../session/format.js';
-import { chooseResumeMode, listWorkspaceSessions, sessionDirectories, sessionDirectory } from '../session/list.js';
-import { adoptForSessionDirectory } from '../session/adopt.js';
-import { searchSessionDirectories } from '../session/search.js';
-import { branchSession } from '../session/branch.js';
-import { listProjectFiles } from './paths.js';
-import { listProjectDirectory, readProjectFile, saveProjectFile, searchProjectFiles } from './project-files.js';
-import { projectGitDiffVersion, readProjectGitDiff, readProjectGitStatus } from './project-git.js';
-import { compactionLimitsOf, loopLimitsOf, sessionLoopLimits, taskLimitsOf } from './runtime-limits.js';
+import { chooseResumeMode, sessionDirectory } from '../session/list.js';
+import { readConfig, writeConfig } from './handlers/config.js';
+import { createMcpExtensionHandlers } from './handlers/mcp-extensions.js';
+import { handleProjectRequest } from './handlers/project.js';
+import { createRunSubmissionHandler, handleRunRequest, runOriginOf } from './handlers/run.js';
+import { createSessionHandlers } from './handlers/session.js';
+import { createSessionLifecycle } from './handlers/session-lifecycle.js';
+import { handleSubrunRequest } from './handlers/subrun.js';
+import { createWorkspacePrefsHandlers } from './handlers/workspace-prefs.js';
+import { listProjectDirectory, readProjectFile } from './project-files.js';
+import { projectGitDiffVersion, readProjectGitDiff } from './project-git.js';
+import { loopLimitsOf, sessionLoopLimits, taskLimitsOf } from './runtime-limits.js';
 export { compactionLimitsOf } from './runtime-limits.js';
-import { createCompaction } from '../session/compaction.js';
-import { sessionWriterActive } from '../session/lock.js';
-import { requestAgentControl, TRUSTED_AGENT_CONTROL_ORIGIN, type AgentControlRequest } from './agent-control-runtime.js';
+import { TRUSTED_AGENT_CONTROL_ORIGIN } from './agent-control-runtime.js';
 import { controllerScopeOf, mayRecordHumanRun, maySetPermission, requirePermissionControl, requireTrustedUi, runChannelOf, runOriginBasis, runScopesOf, type ControlTrust } from './capabilities.js';
 import { admitEntry } from './entry.js';
-import { usageEvent } from '../session/usage.js';
 import { summarizeUsage } from '../session/usage-summary.js';
 import { readSessionRecord } from '../session/record.js';
-import { inactiveGrantOutcome, isGrantActive, selectReviewEvidence, staleReviewOutcome } from './review-evidence.js';
-import type { ReviewEvidence } from '../kernel/reviewer.js';
 import { repairUnresolvedCalls } from '../session/repair.js';
-import { foldLabel, readPolicyOverride } from '../session/format.js';
+import { readPolicyOverride } from '../session/format.js';
 import { SPILL_NAME } from '../session/spill.js';
 import { assertNoLegacyTrashConfig, boundaryOf, limitsOf, workingDirectoryOf, type CapabilityConfig } from '../capability/limits.js';
-import { relativePathWithin, resolveWithin } from '../capability/paths.js';
+import { isWithin, resolveWithin } from '../capability/paths.js';
 import { runManagedExec, type ExecControlArguments, type ExecRunContext } from '../capability/exec.js';
 import { createFiniteCommandRegistry, type FiniteCommandOwner } from '../capability/finite-command.js';
 import { createProcessOwnership } from './process-ownership.js';
-import { createManagedProcessRegistry, managedProcessPlugin, type ManagedProcessRegistry } from '../capability/managed-process.js';
-import { loadInstructions, DEFAULT_INSTRUCTION_BYTES } from '../capability/instructions.js';
-import { SKILL_METADATA_BUDGET_BYTES, discoverSkills, formatSkillCatalog, skillDirectories } from '../kernel/skills.js';
+import { createManagedProcessRegistry } from '../capability/managed-process.js';
+import { discoverSkills, skillDirectories } from '../kernel/skills.js';
 import { discoverTemplates, expandTemplate, findTemplate, parseInvocation, templateDirectories } from '../kernel/templates.js';
-import { createLoop, type LoopCompaction, type LoopProgressEvent, type LoopProgressPhase, type LoopResult, type LoopSteeringInbox } from '../kernel/loop.js';
-import { appendRequestDiagnostic, configureRequestDiagnostics, createRequestDiagnosticStore, requestDiagnosticSnapshot, type RequestDiagnosticStore } from '../kernel/request-diagnostics.js';
+import { createLoop, type LoopProgressEvent, type LoopProgressPhase } from '../kernel/loop.js';
+import { appendRequestDiagnostic, configureRequestDiagnostics, createRequestDiagnosticStore, requestDiagnosticSnapshot } from '../kernel/request-diagnostics.js';
 import { minimalPlugin } from '../tools/minimal.js';
 import { networkPlugin } from '../tools/network.js';
-import { createTodoWritePlugin } from '../tools/todo-write.js';
-import { createReadImagePlugin } from '../tools/read-image.js';
-import { createReadDocumentPlugin } from '../tools/read-document.js';
-import { createPresentPlugin, type ViewRequestArguments, type ViewRequestResult } from '../tools/present.js';
+import type { ViewRequestArguments, ViewRequestResult } from '../tools/present.js';
 import { listArtifacts, previewArtifact, inspectArtifact, resolveArtifact, type ArtifactScope } from './artifacts.js';
 import { readToolResult } from './tool-result-view.js';
-import { exportSession } from './session-export.js';
-import { readForClient, readRecordPage, type SessionReadDeps } from './session-read.js';
+import { readRecordPage, type SessionReadDeps } from './session-read.js';
 import { applyStorageCleanup, inspectStorage, previewStorageCleanup, type StoragePlanState, type StorageScanState } from './storage-service.js';
 import { createSessionImagePreview } from './image-preview.js';
 import { browserView, createStatusView, sessionPermissionView } from './status-view.js';
 import { verifySideSelection } from './side-selection.js';
-import { readRunRecord } from './run-read.js';
-import { createSearchSupport, type SearchStatus } from './search.js';
+import { createSearchSupport } from './search.js';
 import { createBrowserSupport, type BrowserSupport } from '../capability/browser.js';
-import { assertBrowserArguments, browserToolPolicy, BROWSER_SERVER } from '../capability/browser-policy.js';
-import { createScreenshotPlugin } from '../tools/screenshot.js';
+import { BROWSER_SERVER } from '../capability/browser-policy.js';
 import { createMediaStore } from '../capability/media.js';
 import { checkedImageReferences } from '../media.js';
 import { createSkillPlugin } from '../tools/skill.js';
-import { createMcpPlugin, type McpAuthorization } from '../tools/mcp.js';
-import { createSubagentPlugin, type SubagentRuntime } from '../tools/subagent.js';
-import { createCompactPlugin } from '../tools/compact.js';
-import { createCustomToolsPlugin, discoverCustomTools, type CustomToolDiagnostic } from '../tools/custom.js';
-import { createAskUserPlugin } from '../tools/ask-user.js';
-import { createMcpRegistry, mcpServerConfigs, type McpRegistry } from '../capability/mcp.js';
-import { createRunSteeringInbox, type RunSteeringInbox } from '../kernel/run-steering.js';
+import { createSubagentPlugin } from '../tools/subagent.js';
+import { createCustomToolsPlugin, discoverCustomTools } from '../tools/custom.js';
+import { mcpServerConfigs } from '../capability/mcp.js';
+import { createRunSteeringInbox } from '../kernel/run-steering.js';
 import { discoverModels } from '../model/discovery.js';
 import { apiRoot } from '../model/http.js';
 import { thinkingCapabilityOf } from '../model/thinking.js';
 import type { ModelRequest, ProviderEvent } from '../kernel/loop.js';
-import { createConnection, type Connection, type HostRequest } from './connection.js';
-import { APPROVAL_METHOD, QUESTION_METHOD, SIDE_SELECTION_MAX_BYTES, VIEW_REQUEST_METHOD, validateCall, type HostMethodParams } from './protocol.js';
-import { createConfig, mergePolicyRules, type ConfigSnapshot } from '../kernel/config.js';
+import { createConnection, type HostRequest } from './connection.js';
+import { SIDE_SELECTION_MAX_BYTES, VIEW_REQUEST_METHOD, requiredString, validateCall, type HostMethodParams } from './protocol.js';
+import { createConfig, mergePolicyRules } from '../kernel/config.js';
 import { dataRoot, loadConfigLayers } from '../kernel/config-file.js';
-import type { LoggerBackend } from '../kernel/log.js';
-import { createTelemetry, currentTelemetryContext, emitTelemetry, telemetryEnabled, type TelemetryOptions } from '../kernel/telemetry.js';
-import type { LoadedLayers, createConfigStore } from '../kernel/config-store.js';
+import { createTelemetry, type TelemetryOptions } from '../kernel/telemetry.js';
 import type { SkillRegistry } from '../kernel/skills.js';
-import type { TemplateRegistry } from '../kernel/templates.js';
 import type { PolicyRule } from '../kernel/config-edit.js';
-import type { ToolDefinition } from '../kernel/kernel.js';
 import { adoptSessionMode, type SessionModeState } from './session-mode.js';
-import { providerFromConfig, hostProviderFromConfig, type HostGenerationOptions, type HostProvider } from './provider.js';
-import { createSessionReviewer, narrowReviewerSettings, reviewerRouteFields, reviewerSettings, type SessionReviewer } from './reviewer.js';
-import type { PolicyReviewRecord, PolicyReviewRequest } from '../kernel/policy.js';
-import type { ReviewFacts } from '../kernel/reviewer.js';
-import { approvalArgsDigest, summarizeApproval } from './approval.js';
-import { runAcceptanceScope, runLivenessOf, runReceiptView } from './run-records.js';
+import { providerFromConfig, modelSelectionOf, type HostGenerationOptions, type HostProvider } from './provider.js';
+import { createSessionReview, trustedReviewerConfig } from './session-review.js';
+import { approvalArgsDigest } from './approval.js';
+import { runAcceptanceScope, runLivenessOf } from './run-records.js';
 import { runResourcesOf } from './run-resources.js';
-import { createFileChangeStore, type FileChangeFact, type FileChangeStore } from '../session/file-changes.js';
+import { createFileChangeStore } from '../session/file-changes.js';
 import { checkedCheckDeclaration, type CheckDeclaration } from '../session/checks.js';
 import { checkedExecutionLogReference } from '../session/execution-log.js';
 import { runEvidenceReferences } from '../session/run-evidence.js';
 import { checkEventOf, sampleCheckScope } from './checks.js';
 import { parseInitialGenerationSettings } from './session-initial-settings.js';
 import { settingsToolCatalog as buildSettingsToolCatalog } from './tool-catalog.js';
+import { createSessionCompaction } from './session-compaction.js';
+import { advanceRunInputRevision, createSessionInteractions, settleRunAsks, type PendingApprovalDetails, type PolicyRememberScope } from './session-interactions.js';
+import { assembleSessionPlugins, installSessionExtensions, installSessionPrompt, type ExtensionPromptFragment } from './session-plugins.js';
+import { createSessionMcp } from './session-mcp.js';
+import type {
+  AdoptionResult, DelegatedRunResult, EnvironmentSeed, Host, HostClientConnection, HostConfigSnapshot, HostOptions,
+  HostProgressSnapshot, HostSessionBase, HostSessionState, InitialSessionSettings, PendingRunAsk, ProjectEnvironment, RuntimeConfig,
+  SessionGeneration,
+} from './types.js';
 export { providerFromConfig, hostProviderFromConfig } from './provider.js';
-
-interface HostConfigSnapshot extends ConfigSnapshot {
-  readonly boundary?: string;
-  readonly workspaceRoot?: string;
-  readonly exec?: { readonly shell?: unknown };
-  readonly model?: Record<string, unknown>;
-  readonly loop?: Record<string, unknown>;
-  readonly limits?: Record<string, unknown>;
-  readonly policy?: Record<string, unknown>;
-  readonly telemetry?: Record<string, unknown>;
-  readonly prompt?: { readonly static?: string };
-  readonly instructions?: Record<string, unknown> & { readonly maxBytes?: number; readonly current?: string };
-}
-
-interface PolicyConfig {
-  readonly mode?: PolicyMode;
-  readonly rules?: PolicyRule[];
-  readonly thresholds?: PolicyThresholds;
-}
-
-interface HostExtensions {
-  readonly paths: string[];
-  readonly ignored: ExtensionDiagnostic[];
-  readonly installedDirectory?: string;
-  // 安装路径（归一后）到安装名的映射；目录包用目录名，单文件用文件主名。
-  readonly installNames?: Record<string, string>;
-  // 安装目录中已被启停登记停用的扩展；配置层显式声明的路径不在此列。
-  readonly disabled?: { name: string; path: string }[];
-}
-
-export interface EnvironmentSeed {
-  readonly config: HostConfigSnapshot;
-  readonly provider: HostProvider;
-  readonly policy?: PolicyConfig;
-  readonly modeName?: string;
-  readonly modePaths?: ModeDirectories;
-  readonly skillRegistry?: SkillRegistry;
-  readonly templateRegistry?: TemplateRegistry;
-  readonly extensions?: HostExtensions;
-  readonly layers?: LoadedLayers;
-  readonly store?: ReturnType<typeof createConfigStore>;
-}
-
-interface ProjectEnvironment extends Omit<EnvironmentSeed, 'layers' | 'store' | 'extensions' | 'config' | 'provider' | 'policy'> {
-  readonly projectRoot: string;
-  readonly config: RuntimeConfig;
-  readonly directory: string;
-  readonly layers: LoadedLayers;
-  readonly store?: ReturnType<typeof createConfigStore>;
-  readonly extensions: HostExtensions;
-  readonly mcpConfigs: ReturnType<typeof mcpServerConfigs>;
-  provider: HostProvider;
-  policy?: PolicyConfig;
-  generation?: SessionGeneration;
-  pendingModel?: Record<string, unknown>;
-  browserSupport?: Promise<BrowserSupport>;
-}
-
-export interface HostOptions {
-  readonly config: HostConfigSnapshot;
-  readonly provider: HostProvider;
-  readonly plugins?: readonly Plugin<Kernel>[];
-  readonly policy?: PolicyConfig;
-  readonly logger?: LoggerBackend;
-  readonly telemetry?: TelemetryOptions;
-  readonly modeName?: string;
-  readonly modePaths?: ModeDirectories;
-  readonly skillRegistry?: SkillRegistry;
-  readonly templateRegistry?: TemplateRegistry;
-  readonly extensions?: HostExtensions;
-  readonly loadEnvironment?: (projectRoot: string) => Promise<EnvironmentSeed>;
-  readonly configStore?: ReturnType<typeof createConfigStore>;
-  readonly configLayers?: LoadedLayers;
-  readonly configStoreFor?: (projectRoot: string, layers: LoadedLayers) => ReturnType<typeof createConfigStore>;
-  readonly deriveProvider?: (config: ConfigSnapshot, generation?: HostGenerationOptions) => HostProvider;
-  readonly interactive?: boolean;
-  readonly permission?: PermissionContext;
-  readonly permissionControl?: boolean;
-  readonly screenCaptureConsent?: boolean;
-  readonly agentControl?: {
-    readonly grantId: string;
-    readonly storePath: string;
-    readonly operator: boolean;
-    validate(): Promise<DelegationGrant>;
-  };
-}
-
-interface RuntimeConfig extends HostConfigSnapshot {
-  readonly boundary: string;
-  readonly workspaceRoot: string;
-}
-
-interface SessionGeneration {
-  readonly provider: HostProvider;
-  readonly model: Record<string, unknown>;
-  readonly explicit?: boolean;
-  readonly options: HostGenerationOptions;
-}
-
-interface InitialSessionSettings {
-  readonly mode?: string;
-  readonly policy?: Exclude<PolicyMode, 'default'>;
-  readonly sessionPolicyRules?: readonly PolicyRule[];
-  readonly operation?: { readonly operationId: string; readonly sourceSessionId: string };
-  readonly permission?: {
-    readonly context: PermissionContext;
-    readonly confirmedFullAccess: boolean;
-    readonly confirmedNetwork: boolean;
-    readonly confirmedPartialWorkspaceWrite: boolean;
-  };
-  readonly loopIterations?: number;
-  readonly persistLoopIterations: boolean;
-  readonly generation: SessionGeneration;
-  readonly persistGeneration: boolean;
-}
-
-interface AdoptionResult {
-  readonly applies: { sessionId: string; when: 'now' | 'round' }[];
-  readonly failure?: { code: string; detail?: string };
-}
+export { shownConfigOf } from './handlers/config.js';
+export type { EnvironmentSeed, Host, HostOptions, HostProgressSnapshot, HostSessionState } from './types.js';
 
 type ModeState = SessionModeState;
-type PolicyRememberScope = 'session' | 'project' | 'user';
-
-function mcpTrustKey(server: string, identityDigest: string): string {
-  return `${server}\u0000${identityDigest}`;
-}
 
 function policyRuleKey(rule: Pick<PolicyRule, 'tool' | 'match' | 'target' | 'path' | 'argsHash'>): string {
   return JSON.stringify([rule.tool, rule.match ?? '', rule.target ?? '', rule.path ?? '', rule.argsHash ?? '']);
 }
 
-/**
- * 把一条 Policy 规则投影成复审事实。作用域字段（target/path/argsHash）必须原样带上，
- * 否则 Reviewer 会把“只对这一条命令生效”的拒绝看成泛化的拒绝。
- */
-function reviewRuleOf(rule: PolicyRule, source: 'session' | 'config'): NonNullable<ReviewFacts['rules']>[number] {
-  return {
-    tool: rule.tool,
-    decision: rule.decision,
-    source,
-    ...(rule.match === undefined ? {} : { match: rule.match }),
-    ...(rule.target === undefined ? {} : { target: rule.target }),
-    ...(rule.path === undefined ? {} : { path: rule.path }),
-    ...(rule.argsHash === undefined ? {} : { argsHash: rule.argsHash }),
-  };
-}
-
-interface HostSessionBase {
-  taskBudget?: TaskBudget;
-  lastTask?: ReturnType<TaskBudget['snapshot']>;
-  /** 复审装配用的可信证据快照（带事件 seq），不参与主 Agent 投影；读取失败时清空并转人工。 */
-  reviewEvidence?: ReviewEvidence;
-  /** 配置启用时才存在；未启用时 `auto` 行为与 P9.5 完全一致。 */
-  reviewer?: SessionReviewer;
-  activeRunId?: string;
-  runSteering?: RunSteeringInbox;
-  runInputRevisions?: Map<string, number>;
-  subagents?: SubagentRuntime;
-  readonly id: string;
-  readonly search: SearchStatus;
-  readonly browser: BrowserSupport;
-  browserPaused: boolean;
-  readonly childMcp: Map<McpRegistry, string>;
-  readonly session: SessionLog;
-  readonly listeners: ((event: SessionEvent) => void)[];
-  readonly asks: Set<PendingRunAsk>;
-  readonly asksByRun: Map<string, Set<PendingRunAsk>>;
-  readonly requestDiagnostics: RequestDiagnosticStore;
-  readonly mcpTrust: Map<string, { readonly source: 'trusted-ui'; readonly trusted: boolean; readonly updatedAt: string }>;
-  sessionPolicyRules: PolicyRule[];
-  operationOnly?: boolean;
-  operationId?: string;
-  operationSourceSessionId?: string;
-  operationRevoked?: boolean;
-  operationFinished?: boolean;
-  readonly environment: ProjectEnvironment;
-  readonly managedProcesses: ManagedProcessRegistry;
-  readonly fileChanges: FileChangeStore;
-  readonly managedGrantId?: string;
-  permission: PermissionContext;
-  readonly screenCapture: { enabled: boolean; source: 'none' | 'startup' | 'trusted-ui' | 'grant'; controller: AbortController };
-  policyOverride: PolicyMode | null;
-  readonly mode: ModeState;
-  loopIterations: number;
-  readonly loopModelCalls: number;
-  readonly loopMaxParallelTools: number;
-  pendingLoopIterations?: number;
-  generation: SessionGeneration;
-  modelCredentialBindings?: Record<string, unknown>;
-  pendingGeneration?: SessionGeneration;
-  pending?: ModeFile;
-  running?: AbortController;
-  permissionChanging?: boolean;
-  compaction?: ReturnType<typeof createCompaction> | null;
-  progress?: HostRunProgress;
-  progressId?: string;
-  waitingForApproval?: number;
-  waitingForInput?: number;
-  progressNotificationAt?: number;
-  operation?: Promise<unknown>;
-  adopt(file: ModeFile): Promise<void>;
-}
-
-interface PendingRunAsk {
-  readonly requestId: string;
-  readonly settle: () => void;
-}
-
-interface HostRunProgress {
-  readonly phase: LoopProgressPhase;
-  readonly startedAt: number;
-  readonly phaseStartedAt: number;
-  readonly lastProgressAt: number;
-  readonly modelCalls: number;
-  readonly toolCalls: number;
-  readonly outputTokens: number | null;
-}
-
 type OperationTerminalState = 'exited' | 'failed' | 'cancelled' | 'unknown';
-
-export type HostProgressSnapshot = HostRunProgress & { readonly task?: ReturnType<TaskBudget['snapshot']> };
-
-export interface HostSessionState extends HostSessionBase {
-  readonly chain: DecisionChain;
-  readonly kernel: Kernel;
-  readonly assembly: Assembly;
-  readonly mcp: McpRegistry;
-  readonly extensions: Awaited<ReturnType<typeof loadExtensions>>;
-  readonly customToolDiagnostics: CustomToolDiagnostic[];
-  readonly customToolNames: string[];
-  readonly templates: TemplateRegistry;
-  readonly loop: ReturnType<typeof createLoop>;
-  readonly subagents: SubagentRuntime;
-  readonly runDelegated: (input: string, options: DelegatedRunOptions) => Promise<DelegatedRunResult>;
-  compaction: ReturnType<typeof createCompaction> | null;
-  readonly rebuildCompaction: (model: Record<string, unknown>) => ReturnType<typeof createCompaction> | null;
-}
 
 interface HostSessionRetirement {
   managedProcessesClosed: boolean;
@@ -389,87 +146,13 @@ interface HostSessionRetirement {
   sessionClosed: boolean;
 }
 
-interface DelegatedRunOptions {
-  readonly signal?: AbortSignal;
-  readonly source?: 'human' | 'controller';
-  readonly user?: Record<string, unknown>;
-  readonly onProgress?: (event: LoopProgressEvent) => void;
-  readonly delegation?: DelegationSpec;
-  readonly acceptance?: RunAcceptance;
-  readonly onAccepted?: (userSeq: number) => void;
-  readonly steering?: LoopSteeringInbox;
-}
-
-interface DelegatedRunResult extends LoopResult {
-  readonly runId?: string;
-  readonly structured?: unknown;
-  readonly validation?: RunValidation;
-}
-
-export interface Host {
-  handle(message: Pick<HostRequest, 'method' | 'params'>, connection: HostClientConnection): Promise<unknown>;
-  release(): Promise<void>;
-}
-
-type HostClientConnection = Pick<Connection, 'notify' | 'request'> & {
-  readonly [TRUSTED_AGENT_CONTROL_ORIGIN]?: true;
-};
-
 interface HostRequestWithParams {
   readonly method: string;
   readonly params: HostMethodParams;
 }
 
-interface ExtensionPromptFragment {
-  readonly name: string;
-  readonly text: string;
-  readonly source: string;
-}
-
-function requiredString(value: unknown, field: string): string {
-  if (typeof value !== 'string') throw new KernelError('protocol_args_invalid', { detail: `${field} must be a string` });
-  return value;
-}
-
-function trackAsk(state: HostSessionBase, pending: PendingRunAsk, runId?: string): void {
-  state.asks.add(pending);
-  if (runId === undefined) return;
-  const asks = state.asksByRun.get(runId) ?? new Set<PendingRunAsk>();
-  asks.add(pending);
-  state.asksByRun.set(runId, asks);
-}
-
-function untrackAsk(state: HostSessionBase, pending: PendingRunAsk, runId?: string): void {
-  state.asks.delete(pending);
-  if (runId === undefined) return;
-  const asks = state.asksByRun.get(runId);
-  asks?.delete(pending);
-  if (asks?.size === 0) state.asksByRun.delete(runId);
-}
-
-function settleRunAsks(state: HostSessionBase, runId: string): string[] {
-  const pending = [...(state.asksByRun.get(runId) ?? [])];
-  for (const ask of pending) ask.settle();
-  return pending.map((ask) => ask.requestId);
-}
-
-function runInputRevisionOf(state: HostSessionBase, runId: string | undefined): number {
-  return runId === undefined ? 0 : state.runInputRevisions?.get(runId) ?? 0;
-}
-
-function advanceRunInputRevision(state: HostSessionBase, runId: string): void {
-  const revisions = state.runInputRevisions ??= new Map();
-  revisions.set(runId, runInputRevisionOf(state, runId) + 1);
-}
-
 function modelConfigOf(config: HostConfigSnapshot): Record<string, unknown> {
   return isRecord(config.model) ? config.model : {};
-}
-
-function modelSelectionOf(model: Record<string, unknown>): ModelSelection | undefined {
-  return isRecord(model.selection) && typeof model.selection.provider === 'string' && typeof model.selection.model === 'string'
-    ? { provider: model.selection.provider, model: model.selection.model }
-    : undefined;
 }
 
 function permissionOptionsOf(
@@ -540,14 +223,7 @@ function sessionGenerationEvent(generation: SessionGeneration): Record<string, u
 }
 
 // 会话名称需要为列表中的时间和条目数留出显示空间。
-export const SESSION_NAME_MAX = 120;
-
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
+export { SESSION_NAME_MAX } from './handlers/session.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -561,14 +237,6 @@ function errorCode(error: unknown): string | undefined {
 function errorMessage(error: unknown): string | undefined {
   if (!isRecord(error)) return undefined;
   return typeof error.message === 'string' ? error.message : undefined;
-}
-
-function runOriginOf(value: unknown, defaultOrigin: 'human' | 'controller', canRecordHuman: boolean): 'human' | 'controller' {
-  if (value !== undefined && value !== 'human' && value !== 'controller') throw new KernelError('protocol_args_invalid');
-  // Only a trusted local UI or the authenticated Agent Control bridge can persist a human source.
-  // External MCP callers cannot self-assert it through request parameters.
-  if (!canRecordHuman) return 'controller';
-  return value ?? defaultOrigin;
 }
 
 /** 由可信通道与作用域派生的 Run 来源证据；请求参数不能指定。 */
@@ -616,24 +284,6 @@ function telemetryOptionsOfUserLayer(layer: Record<string, unknown> | undefined)
   try { mkdirSync(directory, { recursive: true, mode: 0o700 }); }
   catch (cause) { throw new KernelError('telemetry_storage_unavailable', { cause }); }
   return { enabled: true, directory, ...(typeof raw.otlpEndpoint === 'string' ? { otlpEndpoint: raw.otlpEndpoint } : {}) };
-}
-
-function isToolDefinition(value: unknown): value is ToolDefinition {
-  return isRecord(value)
-    && typeof value.name === 'string'
-    && typeof value.description === 'string'
-    && isRecord(value.parameters)
-    && typeof value.run === 'function';
-}
-
-function checkedToolDefinition(value: unknown): ToolDefinition {
-  if (!isRecord(value) || typeof value.name !== 'string' || value.name === '') throw new KernelError('tool_name_required');
-  if (typeof value.description !== 'string' || value.description === '') throw new KernelError('tool_description_required');
-  if (typeof value.run !== 'function') throw new KernelError('tool_run_required');
-  if (!isRecord(value.parameters)) throw new KernelError('tool_parameters_must_be_object');
-  if (value.parameters.type !== 'object') throw new KernelError('tool_parameters_type_not_object');
-  if (!isToolDefinition(value)) throw new KernelError('tool_name_required');
-  return value;
 }
 
 // 将流式事件转发给客户端，同时把原事件交回循环。
@@ -705,31 +355,6 @@ function hasModelCredentialBinding(model: Record<string, unknown>, api: unknown,
     || (typeof model.model === 'string' && matches(model.api, model.baseURL, model.apiKeyEnv ?? 'LIGULE_API_KEY'));
 }
 
-function compactionProgressProvider(provider: HostProvider, onProgress: (event: LoopProgressEvent) => void): HostProvider {
-  return {
-    get name() { return provider.name; },
-    get model() { return provider.model; },
-    get pending() { return provider.pending; },
-    get capabilities() { return provider.capabilities; },
-    get requiresCompletion() { return provider.requiresCompletion; },
-    get outputTokens() { return provider.outputTokens; },
-    get contextTokens() { return provider.contextTokens; },
-    get thinkingCapability() { return provider.thinkingCapability; },
-    get thinkingEffort() { return provider.thinkingEffort; },
-    withModel(model) { return compactionProgressProvider(provider.withModel(model), onProgress); },
-    withGeneration(options) { return compactionProgressProvider(provider.withGeneration(options), onProgress); },
-    async *stream(request, options) {
-      onProgress({ kind: 'phase', phase: 'compaction', modelCalls: 0, toolCalls: 0 });
-      for await (const event of provider.stream(request, options)) {
-        if (event.type === 'text' || event.type === 'reasoning' || event.type === 'tool-call') {
-          onProgress({ kind: 'activity', phase: 'compaction', activity: 'model_output', modelCalls: 0, toolCalls: 0 });
-        }
-        yield event;
-      }
-    },
-  };
-}
-
 // 会话接口将事件写入记录后，再把它转发给客户端。
 function observedSession(session: SessionLog, onEvent: (event: SessionEvent) => void): SessionLog {
   return {
@@ -738,34 +363,6 @@ function observedSession(session: SessionLog, onEvent: (event: SessionEvent) => 
       const stored = await session.append(event);
       onEvent(stored);
       return stored;
-    },
-  };
-}
-
-// 只从明确允许的字符串字段构造公开配置。
-// 删除 URL 中可能包含密钥的用户名、密码、查询参数和片段。
-// 无法解析 URL 时省略该字段，不猜测其内容。
-function shownText(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-export function shownConfigOf(config: ConfigSnapshot) {
-  const model = isRecord(config.model) ? config.model : {};
-  let endpoint = shownText(model.baseURL);
-  if (endpoint !== undefined) {
-    try {
-      const url = new URL(endpoint);
-      endpoint = `${url.protocol}//${url.host}${url.pathname}`;
-    } catch {
-      endpoint = undefined;
-    }
-  }
-  return {
-    model: {
-      api: shownText(model.api),
-      baseURL: endpoint,
-      model: shownText(model.model),
-      apiKeyEnv: shownText(model.apiKeyEnv),
     },
   };
 }
@@ -849,7 +446,7 @@ export function createHost({
   async function assertDelegationProject(grant: DelegationGrant, root: string): Promise<void> {
     let actual: string;
     try { actual = await realpath(root); }
-    catch { throw new KernelError('agent_control_project_forbidden'); }
+    catch (cause) { throw new KernelError('agent_control_project_forbidden', { cause }); }
     const expected = process.platform === 'win32' ? grant.projectRoot.toLowerCase() : grant.projectRoot;
     const found = process.platform === 'win32' ? actual.toLowerCase() : actual;
     if (found !== expected) throw new KernelError('agent_control_project_forbidden');
@@ -877,10 +474,10 @@ export function createHost({
     } catch (error) {
       if (error instanceof KernelError) throw error;
       const reason = errorCode(error);
-      if (reason === 'ENOENT') throw new KernelError('host_project_root_missing', { detail: asked });
+      if (reason === 'ENOENT') throw new KernelError('host_project_root_missing', { detail: asked, cause: error });
       // 区分路径中有文件阻断和目标路径不存在这两种情况。
-      if (reason === 'ENOTDIR') throw new KernelError('host_project_root_not_directory', { detail: asked });
-      throw new KernelError('host_project_root_unreadable', { detail: `${asked}: ${reason ?? String(error)}` });
+      if (reason === 'ENOTDIR') throw new KernelError('host_project_root_not_directory', { detail: asked, cause: error });
+      throw new KernelError('host_project_root_unreadable', { detail: `${asked}: ${reason ?? String(error)}`, cause: error });
     }
   }
 
@@ -1117,7 +714,7 @@ export function createHost({
   const retiringSessions = new Set<string>();
   const retirementProgress = new Map<string, HostSessionRetirement>();
   const retirementTasks = new Map<string, Promise<void>>();
-  const pendingApprovalDetails = new Map<string, { sessionId: string; args: Record<string, unknown>; argumentSha256: string }>();
+  const pendingApprovalDetails: PendingApprovalDetails = new Map();
   const building = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
   async function recordOperationFinished(state: HostSessionState, terminal: {
@@ -1516,11 +1113,6 @@ export function createHost({
     environments.delete(environment.projectRoot);
   }
 
-  // 从记录标签推导当前会话名称和归档状态，让 Host 与客户端使用同一事实来源。
-  async function labelOf(state: HostSessionState): Promise<{ sessionId: string; name: string; archived: boolean }> {
-    return { sessionId: state.id, ...foldLabel(await state.session.read()) };
-  }
-
   function progressSnapshotOf(state: HostSessionState): HostProgressSnapshot | null {
     const progress = state.progress;
     return progress === undefined ? null : {
@@ -1764,20 +1356,7 @@ export function createHost({
   ): Promise<HostSessionState> {
     // 从会话所属的项目环境解析项目级资源。
     const { config, provider, policy, modePaths, directory, mcpConfigs, extensions, skillRegistry, templateRegistry } = env;
-    // 可信层里残留的路由字段从不生效，也不能看起来像生效：明确拒绝，让用户删掉它们。
-    // 校验放在创建任何会话资源之前：否则会先写出一条只含权限事件的残缺记录。
-    // 不可信层（项目配置）写进来的同名字段更不可能生效，只记一条诊断，不阻断会话。
-    const trustedLayers = Object.keys(env.layers).length === 0
-      ? undefined
-      : createConfig({ user: env.layers.user ?? {}, flag: env.layers.flag ?? {} });
-    const trustedRouteFields = trustedLayers === undefined
-      ? reviewerRouteFields(config)
-      : reviewerRouteFields(trustedLayers);
-    if (trustedRouteFields.length > 0) {
-      throw new KernelError('reviewer_route_removed', {
-        detail: `the [reviewer] table still sets ${trustedRouteFields.join(', ')}; the reviewer always uses the session model, so remove those fields`,
-      });
-    }
+    const trustedReviewConfig = trustedReviewerConfig(env);
     // 将已持久化的会话事件同时发送给客户端和已加载扩展。
     const listeners: ((event: SessionEvent) => void)[] = [];
     const asks = new Set<PendingRunAsk>();
@@ -1893,10 +1472,6 @@ export function createHost({
     const cleanup = [];
     try {
     const captureGrant = await activeDelegation();
-    // Grant 会在会话存续期间被撤销或过期：复审前重新读一次，本次复审的事实与证据共用这份快照。
-    let liveGrant: typeof captureGrant = captureGrant;
-    // 重读失败说明授权状态未知：按失效处理，别让空白被读成“没有约束”。
-    let grantCheckFailed = false;
     const initialCapture = agentControl === undefined ? screenCaptureConsent : captureGrant?.allowScreenCapture === true;
     if (initialCapture) {
       if (recover && ((await session.header())?.formatVersion ?? 0) < 1) throw new KernelError('session_screen_capture_format_unsupported');
@@ -2003,285 +1578,28 @@ export function createHost({
               confirmedPartialWorkspaceWrite: initial.permission.confirmedPartialWorkspaceWrite,
             });
     }
-    // 复审只在配置显式启用时存在；未启用时 `auto` 与 P9.5 行为一致。
-    const mergedReviewSettings = reviewerSettings(config);
-    // 项目配置不能自己打开付费请求：`enabled` 只认用户配置与命令行；预算只能被收紧，
-    // 不能被合并后的项目层放大。
-    const trustedReviewSettings = trustedLayers === undefined
-      ? mergedReviewSettings
-      : reviewerSettings(trustedLayers);
-    const reviewSettings = mergedReviewSettings === undefined || trustedReviewSettings === undefined
-      ? undefined
-      : narrowReviewerSettings(mergedReviewSettings, trustedReviewSettings);
-    // 复审不选自己的模型：它用的就是这一轮 Run 的 Session generation（同一个 Provider、
-    // 同一个端点、同一份凭据绑定），只额外压一个输出预算。
-    if (reviewSettings !== undefined) {
-      const ignoredRouteFields = reviewerRouteFields(config);
-      if (ignoredRouteFields.length > 0) {
-        try {
-          logger?.log?.('reviewer ignores route fields from an untrusted configuration layer', {
-            sessionId: id, fields: ignoredRouteFields.join(','),
-          });
-        } catch { /* 记录失败不影响会话 */ }
-      }
-    }
-    const reviewer = reviewSettings === undefined ? undefined : (() => {
-      return createSessionReviewer({
-        settings: reviewSettings,
-        provider: () => state.generation.provider.withGeneration({ outputTokensCeiling: reviewSettings.maxOutputTokens }),
-        factsOf: (request: PolicyReviewRequest): ReviewFacts => ({
-          tool: request.tool,
-          args: request.input,
-          ...(request.command === undefined ? {} : { command: request.command }),
-          policyMode: request.policy,
-          permission: { profile: state.permission.profile, network: state.permission.network },
-          boundary: env.projectRoot,
-          workingDirectory: env.projectRoot,
-          workspaceTrusted,
-          ...(request.reason === undefined ? {} : { reason: request.reason }),
-          // 用户原文只作事实，不会进入主 Agent 的模型投影。
-          // 只有人类写的约束算授权事实；外控写入的“用户原文”只是请求。
-          userInstructions: (state.reviewEvidence?.constraints ?? []).filter((item) => item.source === 'user').map((item) => item.text),
-          ...(state.reviewEvidence === undefined ? {} : { evidence: state.reviewEvidence }),
-          rules: [
-            ...state.sessionPolicyRules.map((rule) => reviewRuleOf(rule, 'session')),
-            ...(policy?.rules ?? []).map((rule) => reviewRuleOf(rule, 'config')),
-          ],
-          ...(liveGrant === undefined ? {} : {
-            grant: {
-              id: liveGrant.id,
-              active: !grantCheckFailed && isGrantActive(liveGrant),
-              scope: liveGrant.projectRoot,
-              ...(liveGrant.allowedPolicies === undefined ? {} : { allowedPolicies: liveGrant.allowedPolicies }),
-            },
-          }),
-        }),
-        logger: (message, detail) => {
-          try { logger?.log?.(message, { ...detail, sessionId: id }); } catch { /* 记录失败不影响审批结果 */ }
-        },
-        onUsage: (event) => {
-          // 复审用量单独成账（purpose=reviewer），与主 Agent 的 usage 事件分开统计。
-          if (event === null) return;
-          void session.append(event).catch((error: unknown) => {
-            try { logger?.log?.('failed to record reviewer usage', { sessionId: id, session_error: String(error) }); } catch { /* 忽略 */ }
-          });
-        },
-      });
-    })();
-
-    if (reviewer !== undefined) state.reviewer = reviewer;
-    // 复审结论写入会话审计（不影响模型投影）：只记录结论、原因码和耗时。
-    // 用量由独立的 `purpose: 'reviewer'` usage 事件记账，审计事件不再重复记 token。
-    const recordReview = reviewer === undefined ? undefined : async (request: PolicyReviewRequest): Promise<PolicyReviewRecord> => {
-      const startedAt = Date.now();
-      // 复审前重新读一次 Grant：会话创建时的那份快照无法反映之后的撤销与到期。
-      // 重读失败说明授权状态未知：保留旧记录但按失效处理，让复审转人工而不是沿用旧放行依据。
-      // 复审期间也要再读一次：撤销之后才到达的 allow 不能沿用复审前的结论。
-      const refreshGrant = async (): Promise<void> => {
-        if (agentControl === undefined) return;
-        try {
-          liveGrant = await activeDelegation();
-          grantCheckFailed = false;
-        } catch {
-          grantCheckFailed = true;
-        }
-      };
-      await refreshGrant();
-      // 每次复审前从原始 Session 事件重建可信证据：早期约束、撤销与收紧、相关历史都带 seq。
-      // Grant 是否有效由 Host 单独判定并可能直接转人工，因此不混进证据列表。
-      const evidence = await selectReviewEvidence(session, { tool: request.tool });
-      const appendAudit = async (record: {
-        readonly decision: 'allow' | 'deny' | 'ask-human';
-        readonly reasonCode?: string;
-        readonly reason?: string;
-        readonly includedSeqs?: readonly number[];
-      }): Promise<void> => {
-        try {
-          await session.append({
-            kind: 'policyReview',
-            ignorable: true,
-            at: new Date().toISOString(),
-            tool: request.tool,
-            review: record.decision,
-            ...(record.reasonCode === undefined ? {} : { reasonCode: record.reasonCode }),
-            make: 'session-reviewer',
-            durationMs: Date.now() - startedAt,
-            // 证据来源可回查：只记真正送进提示词的序号，预算丢掉的历史不冒领。
-            ...(record.includedSeqs === undefined || record.includedSeqs.length === 0 ? {} : { evidenceSeqs: [...record.includedSeqs] }),
-            ...(record.reason === undefined ? {} : { reason: record.reason }),
-          });
-        } catch (error) {
-          logger?.log?.('failed to record the review decision', { sessionId: id, session_error: String(error) });
-        }
-      };
-      if (evidence === undefined) {
-        // 读不到原始日志时不能复用上一轮的约束：自动放行的安全性依赖“证据仍然是当前的”。
-        // 复用旧快照会让撤销或收紧失效，所以本次直接转人工，并把结论写进审计。
-        state.reviewEvidence = undefined;
-        const stale = staleReviewOutcome();
-        await appendAudit(stale);
-        return stale;
-      }
-      state.reviewEvidence = evidence;
-      // Grant 的有效性由 Host 判定，不交给模型：撤销、到期或重读失败都必须直接拦下，
-      // 否则失效的授权只能作为提示词里的一条事实，仍然可能被复审放行。
-      if (grantCheckFailed || (liveGrant !== undefined && !isGrantActive(liveGrant))) {
-        const inactive = inactiveGrantOutcome();
-        await appendAudit(inactive);
-        return inactive;
-      }
-      const outcome = await reviewer.review(request);
-      // 复审是一次真实网络请求，期间 Grant 可能被撤销或到期。撤销之后才到达的 allow
-      // 不能沿用复审前的检查：那会把“授权已经收回”变成“模型同意所以放行”。
-      await refreshGrant();
-      if (outcome.decision === 'allow' && (grantCheckFailed || (liveGrant !== undefined && !isGrantActive(liveGrant)))) {
-        const inactive = inactiveGrantOutcome();
-        await appendAudit(inactive);
-        return inactive;
-      }
-      await appendAudit(outcome);
-      return outcome;
-    };
+    const review = createSessionReview({
+      id, projectRoot: env.projectRoot, config, trustedConfig: trustedReviewConfig, configuredRules: policy?.rules,
+      session, state, workspaceTrusted, logger, initialGrant: captureGrant,
+      refreshGrant: agentControl === undefined ? undefined : activeDelegation,
+    });
+    if (review !== undefined) state.reviewer = review.reviewer;
+    const interactions = createSessionInteractions({
+      state, projectRoot: env.projectRoot, connection, permissionControl, canPersistRules: state.environment.store !== undefined,
+      pendingApprovalDetails, telemetry, logger,
+      recordActivity: (kind, tool, requestId, callId) => appendToolActivity(state as HostSessionState, kind, tool, requestId, callId),
+      setWaiting: (waiting, kind) => updateWaitingForUser(state as HostSessionState, connection, waiting, kind),
+      rememberRule: (tool, input, command, scope, target, digest) =>
+        rememberPolicyRule(state as HostSessionState, tool, input, command, scope, target, digest),
+    });
     const chain = createDecisionChain({
       ...policy,
       rules: mergePolicyRules([
         { source: 'session', rules: state.sessionPolicyRules },
         { source: 'config', rules: policy?.rules ?? [] },
       ]).rules as PolicyRule[],
-      ...(recordReview === undefined ? {} : { review: recordReview }),
-      ask: async ({ tool, input, command, reason, shell, executable, policy, policySource, policyForced, rememberable, scriptBinding, callId, identityDigest }): Promise<PolicyAskResult> => {
-        const telemetryContext = telemetryEnabled(telemetry) ? currentTelemetryContext() : undefined;
-        const telemetryApprovalRunId = telemetryContext?.runId
-          ?? (telemetryContext?.sessionId === undefined || telemetryContext.sessionId === id ? state.activeRunId : undefined);
-        const rememberScopes: PolicyRememberScope[] = permissionControl && rememberable
-          ? ['session', ...(state.environment.store === undefined ? [] : ['project' as const, 'user' as const])]
-          : [];
-        const requestId = randomUUID();
-        const childRunId = currentKernelExecutionContext()?.runId;
-        const interactionRunId = childRunId ?? state.activeRunId;
-        const requestSteeringRevision = runInputRevisionOf(state, interactionRunId);
-        let summary;
-        try {
-          summary = summarizeApproval({
-            requestId, sessionId: id, runId: state.progressId, callId, identityDigest, tool, args: input, command, reason,
-            policy, policySource, policyForced,
-            ...(shell === undefined ? {} : { shell, executable }),
-          });
-        } catch (error) {
-          const failure = error instanceof KernelError ? error : new KernelError('policy_approval_unreviewable', { cause: error });
-          return { decision: 'unavailable' as const, code: failure.code, reason: 'This operation could not be reviewed safely.' };
-        }
-        const approvalArgs = structuredClone(input) as Record<string, unknown>;
-        pendingApprovalDetails.set(requestId, { sessionId: id, args: approvalArgs, argumentSha256: summary.argumentSha256 });
-        let approvalActive = true;
-        let settle = (): void => {};
-        const cancelled = new Promise<{ decision: 'cancelled'; code: string }>((resolve) => {
-          settle = () => { approvalActive = false; resolve({ decision: 'cancelled', code: 'policy_approval_cancelled' }); };
-        });
-        const pendingAsk = { requestId, settle };
-        trackAsk(state, pendingAsk, interactionRunId);
-        if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'approval', true);
-        const endInteraction = state.taskBudget?.startInteraction();
-        updateWaitingForUser(state as HostSessionState, connection, true, 'approval');
-        const approvalStartedAt = telemetryContext === undefined ? 0n : process.hrtime.bigint();
-        if (telemetryContext?.executionId !== undefined) emitTelemetry(telemetry, { type: 'approval.started',
-          executionId: telemetryContext.executionId, ...(telemetryApprovalRunId === undefined ? {} : { runId: telemetryApprovalRunId }),
-          sessionId: telemetryContext.sessionId ?? id,
-          ...(telemetryContext.userSeq === undefined ? {} : { userSeq: telemetryContext.userSeq }),
-          ...(telemetryContext.parentExecutionId === undefined ? {} : { parentExecutionId: telemetryContext.parentExecutionId }),
-          ...(telemetryContext.parentRunId === undefined ? {} : { parentRunId: telemetryContext.parentRunId }),
-          ...(telemetryContext.parentCallId === undefined ? {} : { parentCallId: telemetryContext.parentCallId }),
-          ...(callId === undefined ? {} : { callId }), requestId });
-        try {
-          // 仅在等待事件已经落盘后才向客户端发起审批，避免持久化失败时出现未记账的等待状态。
-          await appendToolActivity(state as HostSessionState, 'awaiting_approval', tool, requestId, callId);
-          const answer = await Promise.race([
-            connection.request(APPROVAL_METHOD, {
-              ...summary,
-              projectRoot: env.projectRoot,
-              rememberable: rememberScopes.length > 0,
-              rememberScopes,
-              ...(state.operationSourceSessionId === undefined ? {} : { sourceSessionId: state.operationSourceSessionId }),
-              ...(scriptBinding === undefined ? {} : { scriptBinding }),
-            }).then(async (value) => {
-              if (!approvalActive || requestSteeringRevision !== runInputRevisionOf(state, interactionRunId)) {
-                return { decision: 'cancelled' as const, code: 'policy_approval_cancelled' };
-              }
-              const response = isRecord(value) ? value : value === true ? { decision: 'allow' } : value === false ? { decision: 'deny' } : {};
-              const source = response.source === 'controller' ? 'controller' as const : 'human' as const;
-              if (response.decision === 'allow') {
-                if (approvalArgsDigest(input) !== summary.argumentSha256) {
-                  return { decision: 'error' as const, code: 'policy_approval_arguments_changed' };
-                }
-                const rememberScope = response.rememberScope;
-                if (rememberScope === undefined) return { decision: 'allow' as const, source };
-                if (source !== 'human') return { decision: 'error' as const, code: 'policy_memory_trusted_user_required' };
-                if (rememberScope !== 'session' && rememberScope !== 'project' && rememberScope !== 'user') {
-                  return { decision: 'error' as const, code: 'policy_memory_unavailable' };
-                }
-                if (!rememberScopes.includes(rememberScope)) return { decision: 'error' as const, code: 'policy_memory_unavailable' };
-                const rememberTarget = response.rememberTarget;
-                if (rememberTarget !== undefined && rememberTarget !== 'file' && rememberTarget !== 'workspace'
-                  && rememberTarget !== 'tool' && rememberTarget !== 'command') {
-                  return { decision: 'error' as const, code: 'policy_memory_target_invalid' };
-                }
-                try {
-                  await rememberPolicyRule(
-                    state as HostSessionState, tool, input, command, rememberScope, rememberTarget, identityDigest,
-                  );
-                } catch (error) {
-                  const failure = error instanceof KernelError ? error : new KernelError('policy_memory_write_failed', { cause: error });
-                  logger?.log?.('approval memory was not saved', { tool, code: failure.code });
-                  return { decision: 'error' as const, code: failure.code, reason: failure.detail ?? 'the remembered rule was not saved' };
-                }
-                return { decision: 'allow' as const, source };
-              }
-              if (response.decision === 'deny') {
-                return {
-                  decision: 'deny' as const,
-                  source,
-                  code: source === 'human' ? 'ask_declined' : 'controller_declined',
-                  reason: source === 'human' ? 'the user declined' : 'the controller declined',
-                };
-              }
-              if (response.decision === 'unavailable' || response.decision === 'error'
-                || response.decision === 'cancelled' || response.decision === 'timeout') {
-                const decision = response.decision as 'unavailable' | 'error' | 'cancelled' | 'timeout';
-                return {
-                  decision,
-                  code: typeof response.code === 'string' ? response.code : 'policy_approval_channel_error',
-                  ...(typeof response.reason === 'string' ? { reason: response.reason } : {}),
-                };
-              }
-              return { decision: 'error' as const, code: 'policy_approval_response_invalid' };
-            }, (error) => {
-              const code = errorCode(error) ?? 'policy_approval_channel_error';
-              logger?.log?.(`approval failed for ${tool}`, { tool, code });
-              return { decision: 'error' as const, code, reason: 'approval channel failed' };
-            }),
-            cancelled,
-          ]);
-          if (telemetryContext?.executionId !== undefined) emitTelemetry(telemetry, { type: 'approval.finished', executionId: telemetryContext.executionId,
-            ...(telemetryApprovalRunId === undefined ? {} : { runId: telemetryApprovalRunId }), sessionId: telemetryContext.sessionId ?? id,
-            ...(telemetryContext.userSeq === undefined ? {} : { userSeq: telemetryContext.userSeq }),
-            ...(telemetryContext.parentExecutionId === undefined ? {} : { parentExecutionId: telemetryContext.parentExecutionId }),
-            ...(telemetryContext.parentRunId === undefined ? {} : { parentRunId: telemetryContext.parentRunId }),
-            ...(telemetryContext.parentCallId === undefined ? {} : { parentCallId: telemetryContext.parentCallId }),
-            ...(callId === undefined ? {} : { callId }), requestId,
-            durationMs: Number((process.hrtime.bigint() - approvalStartedAt) / 1_000_000n),
-            decision: answer.decision === 'allow' ? 'allow' : answer.decision === 'deny' ? 'deny'
-              : answer.decision === 'cancelled' ? 'cancelled' : 'error',
-            ...(answer.decision === 'error' || answer.decision === 'cancelled' ? { errorCode: answer.code } : {}) });
-          return answer;
-        } finally {
-          approvalActive = false;
-          endInteraction?.();
-          pendingApprovalDetails.delete(requestId);
-          untrackAsk(state, pendingAsk, interactionRunId);
-          if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'approval', false);
-          updateWaitingForUser(state as HostSessionState, connection, false, 'approval');
-        }
-      },
+      ...(review === undefined ? {} : { review: review.recordReview }),
+      ask: interactions.askApproval,
     });
     const grant = await activeDelegation();
     if (grant !== undefined) chain.setMode(grant.defaultPolicy);
@@ -2389,59 +1707,26 @@ export function createHost({
       // 在加载诊断和提示词摘要中报告格式错误或被同名技能覆盖的技能。
       logger?.log?.('skill is not loaded', { code: diagnostic.code, path: diagnostic.path, reason: diagnostic.detail });
     }
-    // 只有配置了 MCP Server 时才注册 MCP 工具。
-    const assertMcpAccess = (server: string): void => {
-      if (server !== BROWSER_SERVER) return;
-      if (state.permissionChanging) throw new KernelError('permission_change_in_progress');
-      const denied = permissionDenial(state.permission, 'external');
-      if (denied !== undefined) throw new KernelError(denied.code, { detail: denied.reason });
-      if (state.browserPaused) throw new KernelError('browser_stopped');
-    };
-    const sessionMcpConfigs = await Promise.all(mcpConfigs.map(server => server.name === BROWSER_SERVER ? browser.session(id) : server));
-    const mcp = createMcpRegistry(sessionMcpConfigs, { toolPolicy: browserToolPolicy, assertServerAccess: assertMcpAccess,
-      afterCall: name => name === BROWSER_SERVER ? browser.clearSession(id) : Promise.resolve() });
+    const sessionMcp = createSessionMcp({
+      projectRoot: env.projectRoot,
+      configuredServers: mcpConfigs,
+      browser,
+      state,
+      async currentServers() {
+        const current = await currentMcpConfigs(env);
+        await stopMcpServersWithChangedConfig(env, current);
+        return current;
+      },
+      async activeProjectGrant() {
+        const grant = await activeDelegation();
+        if (grant !== undefined) await assertDelegationProject(grant, env.projectRoot);
+        return grant;
+      },
+      supportsImages: () => live.imageInput === true,
+    });
+    const mcp = await sessionMcp.registryFor(id);
     cleanup.push(() => browser.closeSession(id));
     cleanup.push(() => mcp.close());
-    const authorizeMcpServer = async (server: string): Promise<void> => {
-      if (server === BROWSER_SERVER) {
-        assertMcpAccess(server);
-        await browser.verify();
-      }
-      const configured = mcpConfigs.find((entry) => entry.name === server);
-      if (configured === undefined) throw new KernelError('mcp_server_unknown', { detail: server });
-      const currentServers = await currentMcpConfigs(env);
-      await stopMcpServersWithChangedConfig(env, currentServers);
-      const current = currentServers.find((entry) => entry.name === server);
-      if (current === undefined || current.identityDigest !== configured.identityDigest) {
-        throw new KernelError('mcp_server_config_changed', { detail: server });
-      }
-      const sessionTrust = state.mcpTrust.get(mcpTrustKey(server, configured.identityDigest));
-      const trust = sessionTrust ?? await mcpServerTrust(mcpTrustPathOf(), env.projectRoot, server, configured.identityDigest);
-      if (trust?.trusted !== true) throw new KernelError('mcp_server_untrusted', { detail: server });
-      const grant = await activeDelegation();
-      if (grant !== undefined) {
-        await assertDelegationProject(grant, env.projectRoot);
-        assertDelegationMcpServer(grant, server);
-      }
-    };
-    const authorizeMcpTool = async (server: string, tool: string): Promise<void> => {
-      await authorizeMcpServer(server);
-      if (server === BROWSER_SERVER) {
-        if (browserToolPolicy(server, tool, { type: 'object', properties: {} }) === undefined) throw new KernelError('browser_tool_denied');
-        if (tool === 'browser_take_screenshot' && live.imageInput !== true) throw new KernelError('model_image_input_unsupported');
-      }
-      const grant = await activeDelegation();
-      if (grant !== undefined) {
-        await assertDelegationProject(grant, env.projectRoot);
-        assertDelegationMcpTool(grant, `mcp:${server}/${tool}`);
-      }
-    };
-    const mcpAuthorization: McpAuthorization = {
-      authorizeArguments: (server, tool, args) => { if (server === BROWSER_SERVER) assertBrowserArguments(tool, args); },
-      authorizeServer: authorizeMcpServer,
-      authorizeTool: authorizeMcpTool,
-      identityDigest: (server) => mcpConfigs.find((entry) => entry.name === server)?.identityDigest,
-    };
     // 用户在数据根 tools/ 声明的命令工具与技能同源：发现于用户目录，加载不授予额外权限，
     // 执行仍按 exec 能力走 Permission 与 Policy 判定链。
     const customTools = await discoverCustomTools(join(dataRoot(), 'tools'));
@@ -2467,50 +1752,6 @@ export function createHost({
     const basePlugins = [...loaded, ...(search.plugin === undefined ? [] : [search.plugin])];
     // 提问属于父会话，因为派生执行没有客户端可以回答。
     // 提问和审批走不同流程；只有支持交互回答的客户端才注册提问工具。
-    const asked = interactive === false ? [] : [createAskUserPlugin({
-      ask: async (questions) => {
-        const childRunId = currentKernelExecutionContext()?.runId;
-        const interactionRunId = childRunId ?? state.activeRunId;
-        const questionSteeringRevision = runInputRevisionOf(state, interactionRunId);
-        const requestId = randomUUID();
-        let settle = (): void => {};
-        const cancelled = new Promise<'cancelled'>((resolve) => {
-          settle = () => resolve('cancelled');
-        });
-        const pendingAsk = { requestId, settle };
-        trackAsk(state, pendingAsk, interactionRunId);
-        if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'question', true);
-        const endInteraction = state.taskBudget?.startInteraction();
-        updateWaitingForUser(state as HostSessionState, connection, true, 'input');
-        try {
-          await appendToolActivity(state as HostSessionState, 'awaiting_user', 'ask_user', requestId);
-          const outcome = await Promise.race([
-            // 交互等待受整次任务累计等待预算约束。
-            connection.request(QUESTION_METHOD, { requestId, sessionId: id, projectRoot: env.projectRoot, questions }).then((value) => {
-              if (questionSteeringRevision !== runInputRevisionOf(state, interactionRunId)) {
-                throw new KernelError('ask_user_cancelled', { detail: `${id}: the question was superseded by steering input` });
-              }
-              return value;
-            }),
-            cancelled,
-          ]);
-          if (outcome === 'cancelled') {
-            throw new KernelError('ask_user_cancelled', { detail: `${id}: the round was cancelled while the question waited for an answer` });
-          }
-          return outcome;
-        } catch (error) {
-          if (error instanceof KernelError) throw error;
-          // 明确返回客户端答复失败或通道断开；Host 不能代替用户编造答案。
-          logger?.log?.('ask user request failed', { sessionId: id, code: errorCode(error), reason: errorMessage(error) ?? String(error) });
-          throw new KernelError('ask_user_host_gone', { detail: `${id}: ${errorMessage(error) ?? String(error)}` });
-        } finally {
-          endInteraction?.();
-          untrackAsk(state, pendingAsk, interactionRunId);
-          if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'question', false);
-          updateWaitingForUser(state as HostSessionState, connection, false, 'input');
-        }
-      },
-    })];
     const subagents = createSubagentPlugin({
       config,
       fileWriteQueue,
@@ -2531,15 +1772,7 @@ export function createHost({
       requestDiagnosticsEnabled: () => state.requestDiagnostics.enabled,
       onRequestDiagnostic: (diagnostic) => appendRequestDiagnostic(state.requestDiagnostics, diagnostic),
       onSubrunMessageAccepted: (runId) => settleRunAsks(state, runId),
-      createMcp: async (childId, childMedia) => {
-        const servers = await Promise.all(mcpConfigs.map(server => server.name === BROWSER_SERVER ? browser.session(childId) : server));
-        const childRegistry = createMcpRegistry(servers, { toolPolicy: browserToolPolicy, assertServerAccess: assertMcpAccess,
-          afterCall: name => name === BROWSER_SERVER ? browser.clearSession(childId) : Promise.resolve() });
-        state.childMcp.set(childRegistry, childId);
-        return { plugin: createMcpPlugin(childRegistry, mcpAuthorization, { media: childMedia,
-          sourceFor: server => server === BROWSER_SERVER ? 'browser' : undefined }),
-          close: async () => { try { await childRegistry.close(); await browser.closeSession(childId); } finally { state.childMcp.delete(childRegistry); } } };
-      },
+      createMcp: sessionMcp.child,
       modePaths,
       ...(modePaths === undefined ? {} : {
         presetDirectories: agentPresetDirectories(env.projectRoot, join(dirname(modePaths.shipped), 'agents'), dirname(modePaths.user)),
@@ -2639,104 +1872,16 @@ export function createHost({
       connection.notify({ notify: 'view.ready', sessionId: id, requestId });
       return { status: 'sent', opened: false, read: false };
     } : undefined;
-    const assembly = loadAssembly(kernel, [...basePlugins, createMcpPlugin(mcp, mcpAuthorization, { media,
-      sourceFor: server => server === BROWSER_SERVER ? 'browser' : undefined }), createTodoWritePlugin({ session }),
-      createReadImagePlugin({ media, supportsImages: () => live.imageInput === true }),
-      createReadDocumentPlugin({ media, supportsImages: () => live.imageInput === true }),
-      createPresentPlugin({ sessionId: id, workspaceRoot: env.projectRoot, session,
-        ...(requestView === undefined ? {} : { requestView }) }),
-      createScreenshotPlugin({ media, supportsImages: () => live.imageInput === true, authorize: authorizeScreenCapture }),
-      managedProcessPlugin(managedProcesses), ...asked, createCompactPlugin({
-      // 压缩实例随所选模型重建；工具经取值函数读取当前实例。派生子会话不注册此工具，
-      // 子会话仍由自身构建的自动压缩管理预算。
+    const assembly = assembleSessionPlugins({
+      kernel, base: basePlugins, mcp: sessionMcp.pluginFor(mcp, media), customTool: customToolPlugin, subagents,
+      session, id, directory, projectRoot: env.projectRoot, media, managedProcesses, requestView, authorizeScreenCapture,
+      ask: interactive === false ? undefined : interactions.askQuestion,
+      supportsImages: () => live.imageInput === true,
       compaction: () => state.compaction ?? null,
-      session,
-      directory,
-      id,
-    }),
-      ...(customToolPlugin === undefined ? [] : [customToolPlugin]),
-      subagents]);
+    });
     cleanup.push(() => assembly.dispose());
-    // 加载器已按字节预算处理项目指令片段，这里直接登记，避免重复截断。
-    const maxBytes = config.instructions?.maxBytes ?? DEFAULT_INSTRUCTION_BYTES;
-    const instructions = await loadInstructions({
-      ...config.instructions,
-      boundary: env.projectRoot,
-      current: resolve(env.projectRoot, config.instructions?.current ?? '.'),
-    });
-    prompt.fragment({ name: 'instructions', anchor: 0, text: instructions.text, maxBytes });
-    // 根据预算完整加入技能元数据，或改用简短的技能发现说明。
-    // 所有模式都保留技能披露工具。
-    if (skills.skills.length > 0) {
-      prompt.fragment({ name: 'skills', anchor: 1, text: formatSkillCatalog(skills), maxBytes: SKILL_METADATA_BUDGET_BYTES });
-    }
-    // 按加载器解析的来源顺序加载扩展，只提供声明过的注册、事件和能力接口。
-    // 每个已注册工具仍须经过 Kernel 参数校验和权限判定。
-    const extensionsEnabled = state.permission.profile === 'full-access' && state.permission.network === 'unrestricted';
-    const extensionDiagnostics = extensionsEnabled ? extensions.ignored : [
-      ...extensions.ignored,
-      ...extensions.paths.map((path) => ({
-        code: 'extension_requires_full_access', path,
-        detail: 'extensions run inside the Host process and require full-access with unrestricted network permission',
-      })),
-    ];
-    for (const diagnostic of extensionDiagnostics) {
-      logger?.log?.('extension source is not loaded', { code: diagnostic.code, path: diagnostic.path, reason: diagnostic.detail });
-    }
-    const installedExtensions = await loadExtensions(extensionsEnabled ? extensions.paths : [], {
-      registerTool: (tool) => {
-        return kernel.register(checkedToolDefinition(tool));
-      },
-      registerFragment: (fragment) => {
-        // 拒绝重复的提示片段名称，确保模式选择只会命中一个扩展。
-        if (fragments.some((entry) => entry.name === fragment.name)) throw new KernelError('extension_fragment_duplicate', { detail: fragment.name });
-        fragments.push(fragment);
-        return () => {
-          const index = fragments.indexOf(fragment);
-          if (index >= 0) fragments.splice(index, 1);
-        };
-      },
-      addEventListener: (handler) => {
-        state.listeners.push(handler);
-        return () => {
-          const index = state.listeners.indexOf(handler);
-          if (index >= 0) state.listeners.splice(index, 1);
-        };
-      },
-      // 能力请求通过 Kernel 执行，以应用参数校验、权限判定和会话记录。
-      request: async (tool, args) => {
-        const parent = currentKernelExecutionContext();
-        if (parent === undefined || !parent.scope.active) throw new KernelError('extension_request_context_unavailable');
-        if (parent.signal.aborted) {
-          const reason = parent.signal.reason;
-          throw reason instanceof KernelError ? reason : new KernelError('loop_cancelled', { cause: reason });
-        }
-        if (parent.extensionHookPhase === 'beforeTool' || parent.extensionHookPhase === 'afterTool') {
-          throw new KernelError('extension_hook_request_unavailable');
-        }
-        if (parent.extensionHookPhase === 'prepareRequest' || parent.extensionHookPhase === 'completeRun') {
-          if (parent.extensionRequest === undefined) throw new KernelError('extension_request_context_unavailable');
-          return await parent.extensionRequest(tool, args);
-        }
-        const callId = randomUUID();
-        const child = { ...parent, callId, parentCallId: parent.callId, scope: { active: true } };
-        try {
-          return await withKernelExecutionContext(child, () => kernel.call(tool, args, {
-            signal: parent.signal,
-            callId,
-            parentCallId: parent.callId,
-            ...(parent.sessionId === undefined ? {} : { sessionId: parent.sessionId }),
-            ...(parent.runId === undefined ? {} : { runId: parent.runId }),
-            ...(parent.executionId === undefined ? {} : { executionId: parent.executionId }),
-            ...(parent.userSeq === undefined ? {} : { userSeq: parent.userSeq }),
-            ...(parent.parentRunId === undefined ? {} : { parentRunId: parent.parentRunId }),
-            ...(parent.parentExecutionId === undefined ? {} : { parentExecutionId: parent.parentExecutionId }),
-          }));
-        } finally {
-          child.scope.active = false;
-        }
-      },
-    });
+    await installSessionPrompt(prompt, env.projectRoot, config.instructions, skills);
+    const installedExtensions = await installSessionExtensions(kernel, extensions, state.permission, fragments, state.listeners, logger);
     extensionHookRegistry = installedExtensions.hooks;
     cleanup.push(() => installedExtensions.dispose());
     for (const diagnostic of installedExtensions.diagnostics) {
@@ -2783,42 +1928,14 @@ export function createHost({
     if (initial?.persistLoopIterations === true && initial.loopIterations !== undefined) {
       await session.append({ kind: 'sessionLoopIterations', ignorable: true, iterations: initial.loopIterations });
     }
-    // 压缩属于会话。摘要请求使用底层提供方，不向客户端转发流式内容。
-    // 未配置模型上下文窗口时关闭压缩。
-    const rebuildCompaction = (model: Record<string, unknown>) => {
-      const selectedModel = resolveModel(model);
-      // 会话显式设置的输出预算优先于模型声明；两者都缺省时不预留。
-      const override = state.generation.options.outputTokens;
-      const limits = compactionLimitsOf(config, selectedModel.serviceContextTokens, override ?? selectedModel.outputTokens);
-      return limits === undefined ? null : createCompaction({
-        provider: compactionProgressProvider(live, (event) => {
-          if (state.progressId !== undefined) observeLoopProgress(state as HostSessionState, connection, state.progressId, event);
-        }),
-        session,
-        directory,
-        id,
-        limits,
-        logger,
-        requestPrefix: () => ({ system: prompt.render(), tools: kernel.manifest() }),
-      });
-    };
-    const compaction = rebuildCompaction(state.generation.model ?? {});
-    const loopCompaction: LoopCompaction = {
-      prepare: (request, signal, collectDiagnostics) => state.compaction?.prepare(request, signal, collectDiagnostics) ?? Promise.resolve(request.messages),
-      recover: (error, request, signal, collectDiagnostics) => state.compaction?.recover(error, request, signal, collectDiagnostics) ?? Promise.resolve(null),
-      observe: async (request, events) => {
-        const current = state.compaction;
-        if (current !== undefined && current !== null) await current.observe(request, events);
-        else {
-          // 端点没报用量也要留一条：否则会话看起来一次请求都没发生过。
-          const usage = usageEvent(request, events, 'agent', { unknownWhenUnreported: true });
-          if (usage !== null) await session.append(usage);
-        }
+    const { rebuild: rebuildCompaction, loop: loopCompaction } = createSessionCompaction({
+      config, provider: live, state, session, directory, id, logger,
+      requestPrefix: () => ({ system: prompt.render(), tools: kernel.manifest() }),
+      reportProgress(event) {
+        if (state.progressId !== undefined) observeLoopProgress(state as HostSessionState, connection, state.progressId, event);
       },
-      diagnostics: () => state.compaction?.diagnostics(),
-      seedDiagnostics: (diagnostics) => state.compaction?.seedDiagnostics(diagnostics),
-      resetDiagnostics: () => state.compaction?.resetDiagnostics(),
-    };
+    });
+    const compaction = rebuildCompaction(state.generation.model ?? {});
     const loop = createLoop({
       kernel,
       provider: observedProvider(live, (event) => connection.notify({ notify: 'delta', sessionId: id, event })),
@@ -3309,7 +2426,7 @@ export function createHost({
     const before = JSON.stringify({ model: previous.model, explicit: previous.explicit === true, options: previous.options });
     const after = JSON.stringify({ model, explicit, options: generationOptions });
     if (before === after) return { ...(await sessionConfiguration(state, bridge)), applies: 'unchanged' };
-    const compaction = state.running === undefined ? state.rebuildCompaction(model) : undefined;
+    const compaction = state.running === undefined ? state.rebuildCompaction(model, generationOptions) : undefined;
     await state.session.append(sessionGenerationEvent(generation));
     if (state.running === undefined) {
       state.generation = generation;
@@ -3469,43 +2586,6 @@ export function createHost({
     };
   }
 
-  type PendingSubmission = { scope: string; key?: string; digest: string; receipt: Promise<DurableRunReceipt> };
-  type DeferredReceipt = { promise: Promise<DurableRunReceipt>;
-    resolve: (value: DurableRunReceipt | PromiseLike<DurableRunReceipt>) => void; reject: (reason?: unknown) => void };
-  const pendingSubmissions = new Map<string, PendingSubmission>();
-
-  // 一次模型 Run 的提交只在这里登记：同一会话同时挂一个 pending；重复请求按 requestKey 与 payload digest 复用。
-  function beginSubmission(sessionId: string, scope: string, key: string | undefined, digest: string):
-    { readonly kind: 'pending'; readonly pending: PendingSubmission } |
-    { readonly kind: 'started'; readonly accepted: DeferredReceipt; readonly cleanup: () => void } {
-    const pending = pendingSubmissions.get(sessionId);
-    if (pending !== undefined) return { kind: 'pending', pending };
-    const accepted: DeferredReceipt = deferred<DurableRunReceipt>();
-    void accepted.promise.catch(() => undefined);
-    const current: PendingSubmission = { scope, key, digest, receipt: accepted.promise };
-    pendingSubmissions.set(sessionId, current);
-    return {
-      kind: 'started', accepted,
-      cleanup: () => { if (pendingSubmissions.get(sessionId) === current) pendingSubmissions.delete(sessionId); },
-    };
-  }
-
-  function requireMatchingSubmission(pending: PendingSubmission, scope: string, key: string | undefined, digest: string): void {
-    if (key === undefined || pending.key !== key || pending.scope !== scope) throw new KernelError('run_already_running');
-    if (pending.digest !== digest) throw new KernelError('run_request_conflict');
-  }
-
-  // 已落盘的同一 requestKey 提交只有在 payload 完全一致时才复用；不一致视为客户端冲突。
-  function replaySubmission(events: readonly SessionEvent[], sessionId: string, scope: string,
-    key: string | undefined, digest: string): DurableRunReceipt | undefined {
-    if (key === undefined) return undefined;
-    const previous = findRunReceipt(events, sessionId, scope, { requestKey: key });
-    if (previous === undefined) return undefined;
-    const user = events.find(event => event.kind === 'user' && event.seq === previous.userSeq);
-    if (!user || !isRunAcceptance(user.run) || user.run.payloadDigest !== digest) throw new KernelError('run_request_conflict');
-    return previous;
-  }
-
   async function executeRun(state: HostSessionState, input: string, origin: 'human' | 'controller',
     delegation: DelegationSpec | undefined, acceptance: RunAcceptance, connection: HostClientConnection,
     onAccepted?: (userSeq: number) => void): Promise<DelegatedRunResult> {
@@ -3538,13 +2618,57 @@ export function createHost({
     }
   }
 
+  const workspacePrefs = createWorkspacePrefsHandlers({
+    classifyProjectRoot,
+    isWorkspaceRunning(identity) {
+      for (const state of sessions.values()) {
+        if (workspaceIdentity(state.environment.projectRoot) === identity && state.running !== undefined) return true;
+      }
+      return false;
+    },
+  });
+  const sessionHandlers = createSessionHandlers({
+    defaultEnvironment,
+    imagePreview: previewSessionImage,
+    record: sessionReadDeps,
+    open,
+    opened: id => sessions.get(id),
+    environmentFor,
+    readOnlyConfig: readOnlySessionConfig,
+  });
+  const submitRun = createRunSubmissionHandler({
+    open,
+    serialize: serializeSessionConfiguration,
+    validate: runContextOf,
+  });
+  const sessionLifecycle = createSessionLifecycle<ProjectEnvironment, HostSessionState>({
+    environmentFor,
+    open,
+    opened: id => sessions.get(id),
+    recordPathOf,
+    initialSettings: initialSessionSettings,
+    build: buildSession,
+    noteWorkspace,
+    recordGrantUsed: grant => recordDelegationEvent(agentControl!.storePath, { kind: 'grant.used', grantId: grant.id }),
+    retire,
+    evictEnvironment,
+  });
+  const mcpExtensions = createMcpExtensionHandlers({
+    environmentFor,
+    open,
+    sessions: () => sessions.values(),
+    currentMcpConfigs,
+    stopMcpServersWithChangedConfig,
+    revokeSessionMcp,
+  });
+
   const host: Host = {
     async handle(rawMessage: Pick<HostRequest, 'method' | 'params'>, connection: HostClientConnection): Promise<unknown> {
       if (closing !== undefined) throw new KernelError('host_closed');
       const rawParams = rawMessage.params;
       validateCall(rawMessage.method, rawParams);
       const message: HostRequestWithParams = { ...rawMessage, params: rawParams };
-      const { sessionId = '', input = '' } = message.params;
+      const { sessionId = '' } = message.params;
       const grant = await activeDelegation();
       if (grant !== undefined) {
         await assertDelegationProject(grant, message.params.projectRoot ?? defaultEnvironment.projectRoot);
@@ -3566,14 +2690,6 @@ export function createHost({
         assertGrantSessionScope(activeGrant, state);
         assertDelegationPermission(activeGrant, state.permission.profile, state.permission.network);
         if (writing && !activeGrant.allowOperator) throw new KernelError('agent_control_operator_required');
-      };
-      // 项目文件与 Git inspection 共同判定“这个会话此刻能否使用项目文件”：
-      // 通道能力/委派 Grant、权限变化中的拒绝与读写权限档位只比较这一处。
-      const requireProjectFileUse = async (state: HostSessionState, use: 'read' | 'write'): Promise<void> => {
-        await requireProjectFileAccess(state, use === 'write');
-        if (use === 'write' && state.permissionChanging) throw new KernelError('permission_change_in_progress');
-        const denied = permissionDenial(state.permission, use);
-        if (denied !== undefined) throw new KernelError(denied.code, { detail: denied.reason });
       };
       // 目标 Run 的可见性只在这里判定：接受记录里的作用域、调用方可见范围与 Grant 作用域。
       // 处理器只拿得到已经通过判定的会话事件，不再各自复制同一段判定。
@@ -3604,9 +2720,6 @@ export function createHost({
         assertVisibleRunScope(scope);
         if (grant !== undefined) assertGrantSessionScope(grant, state);
       };
-      const requireSubrunParent = async (state: HostSessionState, parentRunId: string): Promise<void> => {
-        await requireRunReference(state, parentRunId);
-      };
 
       // 方法级准入只在分派前判定一次：Operation Session 能做什么（capabilities.ts）与
       // 哪些方法整方法要求可信本地 UI（entry.ts）各自只有一份声明，业务分支不再重复。
@@ -3630,27 +2743,10 @@ export function createHost({
           if (!message.params.trusted) await processOwnership.stopAfterTrustChange(identity, affectedSessions);
           return { projectRoot: environment.projectRoot, trusted: message.params.trusted };
         }
-        case 'session.create': {
-          const id = randomUUID();
-          const origin = message.params.workspaceOrigin;
-          // 保留客户端是否明确选择项目这一信息；只看路径无法区分显式选择和默认项目。
-          if (origin !== undefined && origin !== 'explicit' && origin !== 'default') {
-            throw new KernelError('workspace_origin_unknown', { detail: `${origin}; the call takes 'explicit' or 'default', or nothing at all` });
-          }
-          const env = await environmentFor(message.params.projectRoot);
-          const initial = await initialSessionSettings(env, message.params, grant);
-          const created = await buildSession(id, connection, false, undefined, env,
-            origin ?? (message.params.projectRoot === undefined ? 'default' : 'explicit'), initial);
-          if (grant !== undefined) await recordDelegationEvent(agentControl!.storePath, { kind: 'grant.used', grantId: grant.id });
-          await noteWorkspace(env);
-          const hasInitialSettings = message.params.initialMode !== undefined || message.params.initialPolicy !== undefined
-            || message.params.initialPermissionProfile !== undefined || message.params.initialPermissionNetwork !== undefined
-            || message.params.confirmInitialWorkspaceTrust !== undefined
-            || message.params.initialProvider !== undefined || message.params.initialModel !== undefined
-            || message.params.initialThinkingEffort !== undefined || message.params.initialOutputTokens !== undefined
-            || message.params.initialLoopIterations !== undefined;
-          return hasInitialSettings ? { ...created, settingsApplied: true } : created;
-        }
+        case 'session.create':
+        case 'session.open':
+        case 'session.close':
+          return await sessionLifecycle(message.method, sessionId, message.params, connection, grant);
         case 'session.side.create': {
           const source = open(sessionId);
           if (source.operationOnly === true) throw new KernelError('side_session_source_invalid');
@@ -3743,80 +2839,6 @@ export function createHost({
             createdAt: new Date().toISOString() });
           return { requestId, action, recorded: true };
         }
-        case 'session.open': {
-          // 按会话所属项目定位已打开的会话，与 `session.read` 使用相同规则。
-          // 未指定项目根目录时，可能会在错误目录中查找其他项目创建的会话。
-          if (sessions.has(sessionId)) {
-            // 重新打开当前 Host 已拥有的会话只读状态，不得打断正在运行的轮次。
-            // 会话空闲时立即应用新模式；轮次运行期间则等到边界再应用。
-            const state = open(sessionId);
-            if (grant !== undefined) await recordDelegationEvent(agentControl!.storePath, { kind: 'grant.used', grantId: grant.id });
-            if (message.params.mode !== undefined) {
-              if (state.environment.modePaths === undefined) throw new KernelError('host_mode_paths_required');
-              const requested = await loadMode(requiredString(message.params.mode, 'mode'), state.environment.modePaths);
-              if (state.running === undefined) await state.adopt(requested);
-              else state.pending = requested;
-            }
-            return { sessionId };
-          }
-          // 从明确选择的项目环境中解析会话记录目录和工具访问边界。
-          const env = await environmentFor(message.params.projectRoot);
-          // 派生会话记录是只读历史，不能恢复为可写会话；通过 `session.read` 读取。
-          const branch = /^(.+)\.sub-(\d+)$/.exec(sessionId);
-          if (branch !== null) {
-            throw new KernelError('session_is_branch', { detail: `${sessionId} is a derived branch of ${branch[1]}; open the parent, or read that record with session.read` });
-          }
-          // 会话不存在时不要创建空记录，避免把打开失败误报为恢复成功。
-          // 先校验编号，保留格式错误对应的错误码。
-          const path = recordPathOf(sessionId, env);
-          try {
-            await access(path);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            const filename = `${sessionId}.jsonl`;
-            const legacy = sessionDirectories(env.config).slice(1);
-            let legacyRecord = false;
-            for (const directory of legacy) {
-              try {
-                await access(join(directory, filename));
-                legacyRecord = true;
-                break;
-              } catch (legacyError) {
-                if ((legacyError as NodeJS.ErrnoException).code !== 'ENOENT') throw legacyError;
-              }
-            }
-            if (!legacyRecord) throw new KernelError('session_not_found', { detail: sessionId });
-            const adopted = await adoptForSessionDirectory(env.config, env.directory, env.projectRoot, sessionId);
-            if (adopted?.busy.includes(filename)) throw new KernelError('session_locked', { detail: sessionId });
-            if (adopted?.conflicts.includes(filename)) {
-              throw new KernelError('session_adoption_write_failed', { detail: `${sessionId}: existing legacy records conflict` });
-            }
-            try {
-              await access(path);
-            } catch (adoptionError) {
-              if ((adoptionError as NodeJS.ErrnoException).code !== 'ENOENT') throw adoptionError;
-              throw new KernelError('session_not_found', { detail: sessionId });
-            }
-          }
-          // 新打开的会话也在轮次边界应用模式变更。
-          const opened = await buildSession(sessionId, connection, true,
-            message.params.mode === undefined ? undefined : requiredString(message.params.mode, 'mode'), env);
-          if (grant !== undefined) await recordDelegationEvent(agentControl!.storePath, { kind: 'grant.used', grantId: grant.id });
-          await noteWorkspace(env);
-          return opened;
-        }
-        case 'session.close': {
-          const state = sessions.get(sessionId);
-          if (state === undefined) throw new KernelError('session_not_open', { detail: sessionId });
-          // 关闭前必须等整个轮次（含最终化）结束，确保结果和待应用配置都已记录。
-          if (state.permissionChanging) throw new KernelError('permission_change_in_progress', { detail: sessionId });
-          if (state.running !== undefined || state.operation !== undefined) {
-            throw new KernelError('run_already_running', { detail: sessionId });
-          }
-          await retire(state);
-          evictEnvironment(state.environment);
-          return { sessionId };
-        }
         case 'screen-capture.set': {
           const state = open(sessionId);
           const enabled = message.params.enabled === true;
@@ -3847,142 +2869,26 @@ export function createHost({
             return { sessionId, enabled: state.screenCapture.enabled, source: state.screenCapture.source };
           } finally { if (enabled) state.permissionChanging = false; }
         }
-        case 'session.label': {
-          const state = open(sessionId);
-          const { name, archived } = message.params;
-          // 请求没有造成变化时不写入会话事件。
-          if (name === undefined && archived === undefined) throw new KernelError('session_label_empty', { detail: sessionId });
-          const trimmed = name?.trim() ?? '';
-          // 会话名称会显示在列表中，因此拒绝控制字符和纯空白名称。
-          if (name !== undefined && (trimmed === '' || trimmed.length > SESSION_NAME_MAX || /[\u0000-\u001f\u007f]/.test(name))) {
-            throw new KernelError('session_name_invalid', { detail: `wanted 1-${SESSION_NAME_MAX} visible characters` });
-          }
-          await state.session.append({
-            kind: 'label',
-            ignorable: true,
-            ...(name === undefined ? {} : { name: trimmed }),
-            ...(archived === undefined ? {} : { archived }),
+        case 'session.label':
+        case 'session.branch':
+        case 'sessions.list':
+        case 'sessions.search':
+        case 'session.read':
+        case 'session.observe':
+        case 'session.image.preview':
+        case 'session.control':
+        case 'session.export':
+          return await sessionHandlers[message.method](sessionId, message.params);
+        case 'paths.list':
+        case 'project.files.list':
+        case 'project.files.search':
+        case 'project.file.read':
+        case 'project.file.save':
+        case 'project.git.status':
+        case 'project.git.diff':
+          return await handleProjectRequest(message.method, message.params, sessionId, {
+            environmentFor, open, requireFileAccess: requireProjectFileAccess, serializeSessionConfiguration, fileWriteQueue,
           });
-          return await labelOf(state);
-        }
-        case 'session.branch': {
-          // 分支只复制已经写入的记录；父会话之后产生的事件仍留在父记录中。
-          // 新分支首次打开时，在自己的记录锁内恢复未完成调用。
-          const state = sessions.get(sessionId);
-          assertSessionId(sessionId);
-          const env = state?.environment ?? await environmentFor(message.params.projectRoot);
-          return await branchSession(env.directory, sessionId, { at: message.params.at, projectRoot: env.projectRoot });
-        }
-        case 'sessions.list': {
-          // 当前与旧目录都只读扫描；迁移只在用户明确打开旧会话时发生。
-          const { projectRoot, limit } = message.params;
-          const scope = projectRoot ?? defaultEnvironment.projectRoot;
-          const config = await readOnlySessionConfig(scope);
-          return { sessions: await listWorkspaceSessions(config, { projectRoot: scope, limit }) };
-        }
-        case 'sessions.search': {
-          // 搜索会话列表使用的同一目录，并在扫描记录前拒绝空查询。
-          const { projectRoot, sessionId: scoped, limit } = message.params;
-          const needle = requiredString(message.params.query, 'query').trim();
-          if (needle === '') throw new KernelError('search_query_empty', { detail: 'a search query has to say what to look for' });
-          // 在所选会话的项目目录中搜索完整记录，包括溢出文件。
-          // 解析记录路径前先校验会话编号。
-          if (scoped !== undefined) assertSessionId(scoped);
-          const open = scoped === undefined ? undefined : sessions.get(scoped);
-          const scope = projectRoot ?? defaultEnvironment.projectRoot;
-          const config = open?.environment.config ?? await readOnlySessionConfig(scope);
-          return {
-            hits: await searchSessionDirectories(sessionDirectories(config), {
-              query: needle,
-              sessionId: scoped,
-              projectRoot: open === undefined ? scope : undefined,
-              limit,
-            }),
-          };
-        }
-        case 'paths.list': {
-          // 由 Host 查找 `@` 文件候选，前端不直接扫描项目文件。
-          // 加载所选项目环境；无法加载时返回 `host_project_root_unsupported`。
-          const { projectRoot, query, limit } = message.params;
-          const env = await environmentFor(projectRoot);
-          return await listProjectFiles(env.projectRoot, typeof query === 'string' ? query : '', limit);
-        }
-        case 'project.files.list': {
-          const state = open(sessionId);
-          await requireProjectFileAccess(state);
-          const denied = permissionDenial(state.permission, 'read');
-          if (denied !== undefined) throw new KernelError(denied.code, { detail: denied.reason });
-          return await listProjectDirectory(state.environment.config, message.params.path, message.params.offset, message.params.limit);
-        }
-        case 'project.files.search': {
-          const state = open(sessionId);
-          await requireProjectFileAccess(state);
-          const denied = permissionDenial(state.permission, 'read');
-          if (denied !== undefined) throw new KernelError(denied.code, { detail: denied.reason });
-          return await searchProjectFiles(state.environment.config, message.params.query, message.params.path,
-            message.params.offset, message.params.limit);
-        }
-        case 'project.file.read': {
-          const state = open(sessionId);
-          await requireProjectFileUse(state, 'read');
-          return await readProjectFile(state.environment.config, state.id, message.params.path, message.params.offsetBytes,
-            message.params.limitBytes);
-        }
-        case 'project.file.save': {
-          return await serializeSessionConfiguration(sessionId, async () => {
-            const state = open(sessionId);
-            await requireProjectFileUse(state, 'write');
-            const result = await saveProjectFile(state.environment.config, state.id, message.params.path,
-              message.params.expectedVersion, message.params.text, fileWriteQueue, async () => {
-                const current = open(sessionId);
-                if (current !== state) throw new KernelError('project_file_session_changed');
-                await requireProjectFileUse(current, 'write');
-              }, async mutation => {
-                const path = relativePathWithin(boundaryOf(state.environment.config), mutation.path,
-                  { cwd: workingDirectoryOf(state.environment.config) });
-                const fileChanges: FileChangeFact[] = [];
-                await state.fileChanges.forCall(fileChanges).record({
-                  path,
-                  target: mutation.target,
-                  operation: 'write',
-                  outcome: mutation.outcome,
-                  beforeExists: true,
-                  beforeBytes: mutation.beforeBytes,
-                  expectedAfterExists: true,
-                  expectedAfterBytes: mutation.expectedAfterBytes,
-                  allowReadback: true,
-                });
-                if (fileChanges.length !== 1) return false;
-                await state.session.append({ kind: 'workspaceFileChange', ignorable: true, source: 'desktop', fileChanges });
-                return true;
-              });
-            return {
-              saved: result.saved,
-              changed: result.changed,
-              version: result.version,
-              recorded: result.recorded,
-              outcome: result.outcome,
-              ...(result.errorCode === undefined ? {} : { errorCode: result.errorCode }),
-            };
-          });
-        }
-        case 'project.git.status': {
-          const state = open(sessionId);
-          await requireProjectFileUse(state, 'read');
-          return await readProjectGitStatus(state.environment.projectRoot, boundaryOf(state.environment.config));
-        }
-        case 'project.git.diff': {
-          const state = open(sessionId);
-          await requireProjectFileUse(state, 'read');
-          const diff = await readProjectGitDiff(state.environment.projectRoot, boundaryOf(state.environment.config), message.params.path);
-          const version = projectGitDiffVersion(diff);
-          return { ...diff, ...(version === undefined ? {} : { version }) };
-        }
-        case 'session.read': {
-          // 返回已持久化记录，让客户端重连后可以恢复会话内容。
-          // `limit` 和 `before` 用于分页，`at` 指定一条事件；派生会话也走同一读取流程。
-          return await readRecordPage(sessionId, message.params, sessionReadDeps);
-        }
         case 'tool.result': {
           // 结果读模型在 tool-result-view.ts：入口只校验调用属于哪个 Run，并传入已可见的事件。
           const state = open(sessionId);
@@ -3994,26 +2900,6 @@ export function createHost({
             directory: state.session.directory, activeRunId: state.activeRunId,
             liveness: target => runLivenessOf(state, target),
           });
-        }
-        case 'session.observe': {
-          const env = await environmentFor(requiredString(message.params.projectRoot, 'projectRoot'));
-          const path = recordPathOf(sessionId, env);
-          try { await access(path); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new KernelError('session_not_found', { detail: sessionId });
-            throw error;
-          }
-          const opened = sessions.get(sessionId);
-          const snapshot = await readForClient(opened?.session ?? createSessionLog({ directory: env.directory, id: sessionId }), sessionId, {
-            fullResults: message.params.fullResults,
-            ...(message.params.limit === undefined ? {} : { limit: message.params.limit as number }),
-            ...(message.params.before === undefined ? {} : { before: message.params.before as number }),
-            ...(message.params.at === undefined ? {} : { at: message.params.at as number }),
-          }, { env, fillSpills });
-          return { ...snapshot, writerActive: opened?.running !== undefined || await sessionWriterActive(path) };
-        }
-        case 'session.image.preview': {
-          return await previewSessionImage(sessionId, message.params);
         }
         case 'browser.stop':
         case 'browser.resume': {
@@ -4031,10 +2917,6 @@ export function createHost({
             return { sessionId, browser: browserView(state, permissionControl) };
           });
         }
-        case 'session.control': {
-          const env = await environmentFor(requiredString(message.params.projectRoot, 'projectRoot'));
-          return await requestAgentControl(env.projectRoot, sessionId, message.params.request as AgentControlRequest);
-        }
         case 'approval.details': {
           const state = open(sessionId);
           const requestId = requiredString(message.params.requestId, 'requestId');
@@ -4048,68 +2930,17 @@ export function createHost({
             args: structuredClone(pending.args),
           };
         }
-        case 'session.export': {
-          // 导出的读取、排版与逐文件写出在 session-export.ts；入口只解析目标路径与运行环境。
-          return await exportSession({
-            sessionId, path: requiredString(message.params.path, 'path'),
-            environmentOf: id => sessions.get(id)?.environment,
-            defaultEnvironment,
-            branchOwner,
-            unfinished: sessions.get(sessionId)?.running !== undefined,
-            readRecord: (id, params) => readRecordPage(id, params, sessionReadDeps),
+        case 'run.start':
+        case 'run.submit':
+          return await submitRun(message.method, sessionId, message.params, {
+            controllerScope,
+            canRecordHuman: mayRecordHumanRun(controlTrust, bridge),
+            authorize(state) { if (grant !== undefined) assertGrantSessionScope(grant, state); },
+            provenance: (origin, scope) => runProvenanceOf(controlTrust, bridge, origin, scope),
+            execute: (state, input, origin, delegation, run, onAccepted) =>
+              executeRun(state, input, origin, delegation, run, connection, onAccepted),
+            waitForPersisted: (runId, origin) => host.handle({ method: 'run.wait', params: { sessionId, runId, origin } }, connection),
           });
-        }
-        case 'run.start': {
-          const started = await serializeSessionConfiguration(sessionId, async () => {
-            const state = open(sessionId);
-            const origin = runOriginOf(message.params.origin, 'human', mayRecordHumanRun(controlTrust, bridge));
-            const scope = origin === 'controller' ? controllerScope : 'human';
-            if (grant !== undefined) assertGrantSessionScope(grant, state);
-            const requestKey = message.params.requestKey;
-            const digest = runPayloadDigest(input, message.params.delegation);
-            const waitForOriginal = async (receipt: DurableRunReceipt) => {
-              if (state.activeRunId === receipt.runId && state.operation !== undefined) return await state.operation;
-              if (receipt.state === 'accepted' || receipt.state === 'interrupted') throw new KernelError('run_not_active');
-              return await host.handle({ method: 'run.wait', params: {
-                sessionId, runId: receipt.runId, origin: origin ?? 'human',
-              } }, connection);
-            };
-            const begun = beginSubmission(sessionId, scope, requestKey, digest);
-            if (begun.kind === 'pending') {
-              requireMatchingSubmission(begun.pending, scope, requestKey, digest);
-              return { wait: (async () => await waitForOriginal(await begun.pending.receipt))() };
-            }
-            const { accepted, cleanup: cleanupSubmission } = begun;
-            try {
-              if (requestKey !== undefined) {
-                const existing = replaySubmission(await state.session.read(), sessionId, scope, requestKey, digest);
-                if (existing !== undefined) {
-                  accepted.resolve(existing);
-                  return { wait: waitForOriginal(existing), cleanup: cleanupSubmission };
-                }
-              }
-              runContextOf(state, message.params.delegation);
-              const run = createRunAcceptance(sessionId, input, message.params.delegation, scope, requestKey,
-                runProvenanceOf(controlTrust, bridge, origin ?? 'human', scope));
-              // executeRun synchronously claims the Session before returning its Promise. The
-              // configuration queue is released only after this point, so Mode commits cannot
-              // race a new round into their persistence window.
-              const work = executeRun(state, input, origin ?? 'human', message.params.delegation, run, connection, userSeq => {
-                accepted.resolve({ runId: run.runId, sessionId, userSeq, state: 'accepted', acceptedAt: run.acceptedAt,
-                  ...(requestKey === undefined ? {} : { requestKey }),
-                  ...(run.via === undefined ? {} : { via: run.via, resolvedBy: run.resolvedBy }) });
-              });
-              void work.catch(error => accepted.reject(error));
-              return { wait: work, cleanup: cleanupSubmission };
-            } catch (error) {
-              accepted.reject(error);
-              cleanupSubmission();
-              throw error;
-            }
-          });
-          try { return await started.wait; }
-          finally { started.cleanup?.(); }
-        }
         case 'storage.inspect':
         case 'storage.cleanup.preview':
         case 'storage.cleanup.apply': {
@@ -4144,109 +2975,26 @@ export function createHost({
           if (message.method === 'artifact.resolve') return await resolveArtifact(scope, {}, artifactKey, controlTrust);
           return await inspectArtifact(scope, {}, artifactKey);
         }
-        case 'run.submit': {
-          const submission = await serializeSessionConfiguration(sessionId, async () => {
-            const state = open(sessionId);
-            const origin = runOriginOf(message.params.origin, 'controller', mayRecordHumanRun(controlTrust, bridge));
-            const scope = origin === 'controller' ? controllerScope : 'human';
-            if (grant !== undefined) assertGrantSessionScope(grant, state);
-            const key = message.params.requestKey;
-            const digest = runPayloadDigest(input, message.params.delegation);
-            const begun = beginSubmission(sessionId, scope, key, digest);
-            if (begun.kind === 'pending') {
-              requireMatchingSubmission(begun.pending, scope, key, digest);
-              return {
-                wait: begun.pending.receipt.then((receipt) => ({ ...runReceiptView(receipt, runLivenessOf(state, receipt.runId)), reused: true })),
-              };
-            }
-            const { accepted, cleanup: cleanupSubmission } = begun;
-            try {
-              const previous = replaySubmission(await state.session.read(), sessionId, scope, key, digest);
-              if (previous !== undefined) {
-                accepted.resolve(previous);
-                const live = runLivenessOf(state, previous.runId);
-                return { wait: Promise.resolve({ ...runReceiptView(previous, live), reused: true }), cleanup: cleanupSubmission };
-              }
-              runContextOf(state, message.params.delegation);
-              const run = createRunAcceptance(sessionId, input, message.params.delegation, scope, key,
-                runProvenanceOf(controlTrust, bridge, origin, scope));
-              const work = executeRun(state, input, origin, message.params.delegation, run, connection, userSeq => {
-                accepted.resolve({ runId: run.runId, sessionId, userSeq, state: 'accepted', acceptedAt: run.acceptedAt,
-                  ...(run.requestKey === undefined ? {} : { requestKey: run.requestKey }),
-                  ...(run.via === undefined ? {} : { via: run.via, resolvedBy: run.resolvedBy }) });
-              });
-              void work.catch(error => accepted.reject(error));
-              return {
-                wait: accepted.promise.then((receipt) => ({ ...runReceiptView(receipt, runLivenessOf(state, receipt.runId)), reused: false })),
-                cleanup: cleanupSubmission,
-              };
-            } catch (error) {
-              accepted.reject(error);
-              cleanupSubmission();
-              throw error;
-            }
-          });
-          try { return await submission.wait; }
-          finally { submission.cleanup?.(); }
-        }
-        case 'run.wait': {
-          const state = open(sessionId);
-          const runId = requiredString(message.params.runId, 'runId');
-          // origin 仅作为旧客户端的兼容字段保留，不参与授权；真实来源取自持久 Acceptance。
-          if (message.params.origin !== undefined && message.params.origin !== 'human' && message.params.origin !== 'controller') {
-            throw new KernelError('protocol_args_invalid');
-          }
-          const { events, scope } = await requireRunReference(state, runId);
-          const receipt = findRunReceipt(events, sessionId, scope, { runId });
-          if (receipt === undefined) throw new KernelError('run_not_found');
-          if (state.activeRunId === runId && state.operation !== undefined) return await state.operation;
-          if (receipt.state === 'accepted' || receipt.state === 'interrupted') throw new KernelError('run_not_active');
-          const result = await readRunResult(state.session.directory, workspaceIdentity(state.environment.projectRoot), sessionId, receipt);
-          if (result.state === 'completed') return {
-            runId, text: result.output.text ?? '', iterations: result.usage.iterations, modelCalls: result.usage.modelCalls,
-            ...(result.stopReason === 'tool_completed' ? { completedBy: DELEGATION_RESULT_TOOL } : {}),
-            ...(result.userSeq === undefined ? {} : { userSeq: result.userSeq }),
-            ...(result.task === undefined ? {} : { task: result.task }),
-            ...(result.artifactsTruncated === true ? { artifactsTruncated: true } : {}),
-            artifacts: result.artifacts.filter(item => item.kind === 'file'),
-            ...(Object.hasOwn(result.output, 'structured') ? { structured: result.output.structured } : {}),
-            validation: result.validation,
-          };
-          const error = new KernelError(result.diagnostic?.code ?? 'run_failed', { diagnostics: result.diagnostic?.provider });
-          if (result.usage.iterations !== null && result.usage.modelCalls !== null) {
-            rememberRunSummary(error, {
-              text: result.output.text ?? '', iterations: result.usage.iterations, modelCalls: result.usage.modelCalls,
-              ...(result.userSeq === undefined ? {} : { userSeq: result.userSeq }),
-              ...(result.task === undefined ? {} : { task: result.task }),
-              ...(result.artifactsTruncated === true ? { artifactsTruncated: true as const } : {}),
-              artifacts: result.artifacts.filter(item => item.kind === 'file'),
-            });
-          }
-          throw error;
-        }
+        case 'run.wait':
         case 'run.receipt':
         case 'run.receipts':
-        case 'run.result': {
-          // Run 记录读模型在 run-read.ts；入口只解析环境、打开记录并绑定可见性与存活判定。
-          const env = await environmentFor(requiredString(message.params.projectRoot, 'projectRoot'));
-          assertSessionId(sessionId);
-          const opened = sessions.get(sessionId);
-          return await readRunRecord(message.method, message.params, {
-            sessionId, env, recordPath: recordPathOf(sessionId, env),
-            openedRoot: opened?.environment.projectRoot,
-            log: opened?.session ?? createSessionLog({ directory: env.directory, id: sessionId }),
-            runScopes,
-            live: runId => runLivenessOf(sessions.get(sessionId), runId),
+        case 'run.result':
+        case 'run.cancel':
+        case 'run.steer':
+          return await handleRunRequest(message.method, message.params, sessionId, {
+            open,
+            opened: id => sessions.get(id),
+            environmentFor,
+            recordPathOf,
+            requireRunReference,
+            stopRun: state => processOwnership.stopRun(state, 'run_cancel'),
+            acceptInput(state, runId) {
+              advanceRunInputRevision(state, runId);
+              return settleRunAsks(state, runId);
+            },
+            source: runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge)),
+            scopes: runScopes,
           });
-        }
-        case 'run.cancel': {
-          const state = open(sessionId);
-          if (state.running === undefined) throw new KernelError('run_not_running', { detail: sessionId });
-          // 通过当前循环处理取消，让工具和模型请求收到同一个取消信号。
-          state.running.abort();
-          await processOwnership.stopRun(state, 'run_cancel');
-          return { cancelled: true };
-        }
         case 'operation.start': {
           const command = requiredString(message.params.command, 'command');
           const cwd = message.params.cwd === undefined ? undefined : requiredString(message.params.cwd, 'cwd');
@@ -4334,147 +3082,21 @@ export function createHost({
           }
           return await finiteCommands.cancel(owner, executionId);
         }
-        case 'run.steer': {
-          const state = open(sessionId);
-          const runId = requiredString(message.params.runId, 'runId');
-          if (state.activeRunId !== runId) throw new KernelError('run_steer_target_mismatch');
-          await requireRunReference(state, runId);
-          const header = await state.session.header();
-          if (header?.formatVersion === undefined || header.formatVersion < 3) throw new KernelError('run_steer_session_format_unsupported');
-          const steering = state.runSteering;
-          if (steering === undefined) throw new KernelError('run_steer_not_ready');
-          const source = runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge));
-          let cancelledInteractionIds: string[] = [];
-          const accepted = await steering.accept(source, requiredString(message.params.input, 'input'), () => {
-            advanceRunInputRevision(state, runId);
-            cancelledInteractionIds = settleRunAsks(state, runId);
-          });
-          return { ...accepted, cancelledInteractions: cancelledInteractionIds.length, cancelledInteractionIds };
-        }
-        case 'subrun.start': {
-          const state = open(sessionId);
-          const parentRunId = requiredString(message.params.parentRunId, 'parentRunId');
-          await requireSubrunParent(state, parentRunId);
-          if (state.activeRunId !== parentRunId || state.running === undefined) throw new KernelError('subagent_parent_not_active');
-          const source = runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge));
-          const task = requiredString(message.params.task, 'task');
-          const presetId = message.params.presetId === undefined ? undefined : requiredString(message.params.presetId, 'presetId');
-          const child = await state.subagents.start({
-            task,
-            ...(presetId === undefined ? {} : { presetId }),
-            ...(message.params.mode === undefined ? {} : { mode: message.params.mode as Parameters<SubagentRuntime['start']>[0]['mode'] }),
-            ...(message.params.outputTokens === undefined ? {} : { outputTokens: message.params.outputTokens }),
-            ...(message.params.thinkingEffort === undefined ? {} : { thinkingEffort: message.params.thinkingEffort as Parameters<SubagentRuntime['start']>[0]['thinkingEffort'] }),
-            ...(message.params.loopIterations === undefined ? {} : { loopIterations: message.params.loopIterations }),
-            ...(message.params.modelCalls === undefined ? {} : { modelCalls: message.params.modelCalls }),
-            ...(message.params.outputSchema === undefined ? {} : { outputSchema: message.params.outputSchema }),
-          }, {
-            signal: state.running.signal,
-            permission: state.permission,
-            runId: parentRunId,
-          }, source);
-          const taskLabel = Array.from(task.trim()).slice(0, 256).join('');
-          try {
-            await state.session.append({ kind: 'subrunStarted', ignorable: true, source, parentRunId,
-              subrunId: child.subrunId, childSessionId: child.sessionId, childRunId: child.runId,
-              ...(presetId === undefined ? {} : { presetId }), taskLabel, startedAt: new Date().toISOString() });
-          } catch (cause) {
-            let cleanup = 'not_confirmed';
-            try {
-              const cancellation = await state.subagents.cancel({
-                subrunId: child.subrunId, runId: child.runId, parentRunId,
-              });
-              cleanup = cancellation.cancelRequested ? 'requested' : cancellation.state;
-              if (cancellation.cancelRequested) {
-                const settled = await state.subagents.wait([child.subrunId], parentRunId, 30_000);
-                cleanup = settled.timedOut ? 'pending' : settled.subruns[0]?.state ?? 'unknown';
-              }
-            } catch {
-              cleanup = 'failed';
-            }
-            logger?.log?.('subrun relationship could not be recorded', {
-              code: 'subrun_activity_record_failed', sessionId, parentRunId,
-              subrunId: child.subrunId, childRunId: child.runId, cleanup,
-            });
-            throw new KernelError('subrun_activity_record_failed', {
-              cause, detail: `child=${child.subrunId}; cleanup=${cleanup}`,
-            });
-          }
-          return child;
-        }
-        case 'subrun.list': {
-          const state = open(sessionId);
-          const parentRunId = requiredString(message.params.parentRunId, 'parentRunId');
-          await requireSubrunParent(state, parentRunId);
-          return await state.subagents.list(parentRunId, {
-            ...(message.params.cursor === undefined ? {} : { cursor: requiredString(message.params.cursor, 'cursor') }),
-            ...(message.params.limit === undefined ? {} : { limit: message.params.limit as number }),
-          });
-        }
-        case 'preset.list': {
-          const state = open(sessionId);
-          if (grant !== undefined) assertGrantSessionScope(grant, state);
-          return await state.subagents.listPresets({
-            ...(message.params.cursor === undefined ? {} : { cursor: requiredString(message.params.cursor, 'cursor') }),
-            ...(message.params.limit === undefined ? {} : { limit: message.params.limit as number }),
-          });
-        }
-        case 'preset.preview': {
-          const state = open(sessionId);
-          if (grant !== undefined) assertGrantSessionScope(grant, state);
-          const parentRunId = message.params.parentRunId === undefined
-            ? state.activeRunId : requiredString(message.params.parentRunId, 'parentRunId');
-          if (parentRunId !== undefined) {
-            await requireSubrunParent(state, parentRunId);
-            if (state.activeRunId !== parentRunId) throw new KernelError('subagent_parent_not_active');
-          }
-          return await state.subagents.previewPreset(requiredString(message.params.presetId, 'presetId'), {
-            ...(message.params.mode === undefined ? {} : { mode: message.params.mode as Parameters<SubagentRuntime['previewPreset']>[1]['mode'] }),
-            ...(message.params.outputTokens === undefined ? {} : { outputTokens: message.params.outputTokens as number }),
-            ...(message.params.thinkingEffort === undefined ? {} : { thinkingEffort: message.params.thinkingEffort as Parameters<SubagentRuntime['previewPreset']>[1]['thinkingEffort'] }),
-            ...(message.params.loopIterations === undefined ? {} : { loopIterations: message.params.loopIterations as number }),
-            ...(message.params.modelCalls === undefined ? {} : { modelCalls: message.params.modelCalls as number }),
-            ...(message.params.outputSchema === undefined ? {} : { outputSchema: message.params.outputSchema as Record<string, unknown> }),
-          }, {
-            permission: state.permission,
-            ...(parentRunId === undefined ? {} : { runId: parentRunId }),
-          });
-        }
-        case 'subrun.status': {
-          const state = open(sessionId);
-          const parentRunId = requiredString(message.params.parentRunId, 'parentRunId');
-          await requireSubrunParent(state, parentRunId);
-          return await state.subagents.status(requiredString(message.params.subrunId, 'subrunId'), parentRunId);
-        }
-        case 'subrun.message': {
-          const state = open(sessionId);
-          const parentRunId = requiredString(message.params.parentRunId, 'parentRunId');
-          await requireSubrunParent(state, parentRunId);
-          const source = runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge));
-          const runId = requiredString(message.params.runId, 'runId');
-          return await state.subagents.message({
-            subrunId: requiredString(message.params.subrunId, 'subrunId'),
-            runId,
-            parentRunId,
-            input: requiredString(message.params.input, 'input'),
-          }, source, () => settleRunAsks(state, runId));
-        }
-        case 'subrun.wait': {
-          const state = open(sessionId);
-          const parentRunId = requiredString(message.params.parentRunId, 'parentRunId');
-          await requireSubrunParent(state, parentRunId);
-          const subrunIds = message.params.subrunIds;
-          if (!Array.isArray(subrunIds)) throw new KernelError('protocol_args_invalid');
-          return await state.subagents.wait(subrunIds as string[], parentRunId, message.params.timeoutMs ?? 30_000);
-        }
+        case 'subrun.start':
+        case 'subrun.list':
+        case 'preset.list':
+        case 'preset.preview':
+        case 'subrun.status':
+        case 'subrun.message':
+        case 'subrun.wait':
         case 'subrun.cancel': {
           const state = open(sessionId);
-          const parentRunId = requiredString(message.params.parentRunId, 'parentRunId');
-          await requireSubrunParent(state, parentRunId);
-          return await state.subagents.cancel({
-            subrunId: requiredString(message.params.subrunId, 'subrunId'),
-            runId: requiredString(message.params.runId, 'runId'),
-            parentRunId,
+          return await handleSubrunRequest(message.method, message.params, sessionId, state, {
+            requireParent: (parentRunId) => requireRunReference(state, parentRunId),
+            assertPresetScope() { if (grant !== undefined) assertGrantSessionScope(grant, state); },
+            settleAsks: (runId) => settleRunAsks(state, runId),
+            source: runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge)),
+            logger,
           });
         }
         case 'policy.set': {
@@ -4525,8 +3147,8 @@ export function createHost({
           const path = recordPathOf(sessionId, env);
           try {
             await access(path);
-          } catch {
-            throw new KernelError('session_not_found', { detail: sessionId });
+          } catch (error) {
+            throw new KernelError('session_not_found', { detail: sessionId, cause: error });
           }
           const record = await readSessionRecord(path);
           return { sessionId, summary: summarizeUsage(record.events) };
@@ -4555,32 +3177,13 @@ export function createHost({
           return await serializeSessionConfiguration(sessionId, () => configureSession(open(sessionId), message.params, bridge));
         }
         case 'workspaces.list':
-          // 返回持久工作区登记表及默认工作区身份，供客户端显示。
-          return await readRegistry();
-        case 'workspace.default.set': {
-          // 空身份用于清除默认工作区。校验指定路径，并分别报告路径不存在、目标不是目录和目录不可读。
-          const directory = String(message.params.directory).trim();
-          if (directory === '') return await setDefaultWorkspace(null);
-          await classifyProjectRoot(resolve(directory));
-          return await setDefaultWorkspace(directory, { name: message.params.name });
-        }
-        case 'workspace.remove': {
-          const directory = message.params.directory;
-          if (typeof directory !== 'string' || directory.trim() === '') throw new KernelError('workspace_directory_required');
-          const identity = workspaceIdentity(directory);
-          // 运行中的会话继续使用原工作区；先等该轮结束，再从登记表移除。
-          const running = [...sessions.values()].find((state) => workspaceIdentity(state.environment.projectRoot) === identity && state.running !== undefined);
-          if (running !== undefined) throw new KernelError('workspace_in_use', { detail: directory });
-          return await unregisterWorkspace(directory);
-        }
+        case 'workspace.default.set':
+        case 'workspace.remove':
         case 'history.read':
-          // 偏好文件路径由 Host 管理，客户端不能指定数据根目录下的任意文件。
-          return { entries: await loadHistory() };
-        case 'history.append': {
-          // 将最新发送的输入放在最前面，删除重复项，并裁剪到配置的条数上限。
-          // 返回在锁内完成读—改—写后的结果。
-          return { entries: await rememberHistory(historyPathOf(), [String(message.params.text)]) };
-        }
+        case 'history.append':
+        case 'prefs.read':
+        case 'prefs.write':
+          return await workspacePrefs[message.method](message.params);
         case 'model.select': {
           const selection = modelSelection({ provider: message.params.provider, model: message.params.model });
           return await serializeSessionConfiguration(sessionId, async () => {
@@ -4615,13 +3218,6 @@ export function createHost({
           return await credentialStatus(requiredString(message.params.reference, 'reference'));
         case 'credentials.delete':
           return { deleted: await deleteCredential(requiredString(message.params.reference, 'reference')) };
-        case 'prefs.read':
-          // 桌面草稿和偏好文件由 Host 管理。
-          return await readPrefs();
-        case 'prefs.write': {
-          const value = parsePrefsJson(String(message.params.json));
-          return await savePrefs(prefsPathOf(), value, { version: requiredString(message.params.version, 'version') });
-        }
         case 'agent-control.list': {
           return await listDelegationGrants(delegationPathOf());
         }
@@ -4684,42 +3280,11 @@ export function createHost({
             [...sessions.values()].filter((state) => state.managedGrantId === grantId));
           return result;
         }
-        case 'mcp.trust.list': {
-          const env = await environmentFor(message.params.projectRoot);
-          const session = message.params.sessionId === undefined ? undefined : open(requiredString(message.params.sessionId, 'sessionId'));
-          if (session !== undefined && session.environment !== env) throw new KernelError('session_project_forbidden');
-          const configuredServers = await currentMcpConfigs(env);
-          await stopMcpServersWithChangedConfig(env, configuredServers);
-          const store = await listMcpTrust(mcpTrustPathOf());
-          const servers = await Promise.all(configuredServers.map(async (server) => {
-            const sessionTrust = session?.mcpTrust.get(mcpTrustKey(server.name, server.identityDigest));
-            const projectIdentity = workspaceIdentity(await realpath(env.projectRoot));
-            const projectTrust = store.entries.find((entry) => entry.scope === 'project' && entry.projectIdentity === projectIdentity
-              && entry.server === server.name && entry.identityDigest === server.identityDigest);
-            const userTrust = store.entries.find((entry) => entry.scope === 'user'
-              && entry.server === server.name && entry.identityDigest === server.identityDigest);
-            const scopes = {
-              session: sessionTrust === undefined ? null : { source: sessionTrust.source, trusted: sessionTrust.trusted, updatedAt: sessionTrust.updatedAt },
-              project: projectTrust === undefined ? null : { source: projectTrust.source, trusted: projectTrust.trusted, updatedAt: projectTrust.updatedAt },
-              user: userTrust === undefined ? null : { source: userTrust.source, trusted: userTrust.trusted, updatedAt: userTrust.updatedAt },
-            };
-            const trust = scopes.session !== null ? { scope: 'session' as const, ...scopes.session }
-              : scopes.project !== null ? { scope: 'project' as const, ...scopes.project }
-                : scopes.user !== null ? { scope: 'user' as const, ...scopes.user }
-                  : undefined;
-            return {
-              name: server.name,
-              command: server.command,
-              args: server.args,
-              cwd: server.cwd,
-              environmentNames: server.environmentNames,
-              identityDigest: server.identityDigest,
-              trustScopes: scopes,
-              trust: trust === undefined ? null : { scope: trust.scope, source: trust.source, trusted: trust.trusted, updatedAt: trust.updatedAt },
-            };
-          }));
-          return { version: store.version, servers };
-        }
+        case 'mcp.trust.list':
+        case 'mcp.trust.set':
+        case 'mcp.trust.tools':
+        case 'extensions.set':
+          return await mcpExtensions[message.method](message.params);
         case 'settings.catalog': {
           const env = await environmentFor(message.params.projectRoot);
           const session = message.params.sessionId === undefined ? undefined : open(requiredString(message.params.sessionId, 'sessionId'));
@@ -4744,17 +3309,17 @@ export function createHost({
           const skills = env.skillRegistry ?? await discoverSkills(directories);
           const sourceLabels = ['project (.ligule/skills)', 'project (.agents/skills)', 'user (.ligule/skills)', 'user (~/.agents/skills)'];
           const skillSource = (root: string) => sourceLabels[directories.findIndex((directory) => {
-            const child = relative(resolve(directory), resolve(root));
-            return child !== '' && child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+            const resolvedDirectory = resolve(directory);
+            const resolvedRoot = resolve(root);
+            return resolvedRoot !== resolvedDirectory && isWithin(resolvedDirectory, resolvedRoot);
           })] ?? 'unknown';
           const environmentSessions = [...sessions.values()].filter((state) => state.environment === env);
           const extensionStates = environmentSessions.flatMap((state) => state.extensions.loaded);
           const installName = (path: string) => env.extensions.installNames?.[resolve(path)] ?? basename(path, '.js');
           const extensions = env.extensions.paths.map((path) => {
             const installedDirectory = env.extensions.installedDirectory;
-            const installedPath = installedDirectory === undefined ? '..' : relative(resolve(installedDirectory), resolve(path));
-            const installed = installedPath !== '..' && !installedPath.startsWith(`..${process.platform === 'win32' ? '\\\\' : '/'}`)
-              && !isAbsolute(installedPath);
+            const installed = installedDirectory !== undefined
+              && isWithin(resolve(installedDirectory), resolve(path));
             return {
               name: installName(path),
               source: installed ? 'user-installed' : 'user-configured',
@@ -4813,213 +3378,21 @@ export function createHost({
             customToolDiagnostics: customTools.diagnostics.map((diagnostic) => ({ code: diagnostic.code, source: basename(diagnostic.path) })),
           };
         }
-        case 'mcp.trust.set': {
-          const env = await environmentFor(message.params.projectRoot);
-          const serverName = requiredString(message.params.server, 'server');
-          const expectedIdentity = requiredString(message.params.identityDigest, 'identityDigest');
-          const configuredServers = await currentMcpConfigs(env);
-          await stopMcpServersWithChangedConfig(env, configuredServers);
-          const server = configuredServers.find((item) => item.name === serverName);
-          if (server === undefined) throw new KernelError('mcp_server_unknown', { detail: serverName });
-          if (server.identityDigest !== expectedIdentity) throw new KernelError('mcp_server_config_changed', { detail: serverName });
-          const scope = requiredString(message.params.scope, 'scope');
-          if (scope !== 'session' && scope !== 'project' && scope !== 'user') throw new KernelError('mcp_trust_scope_invalid');
-          if (typeof message.params.trusted !== 'boolean') throw new KernelError('protocol_args_invalid', { detail: 'trusted must be a boolean' });
-          if (message.params.trusted && (message.params.confirmTrust !== true || message.params.confirmExternalAccess !== true)) {
-            throw new KernelError('mcp_trust_confirmation_required');
-          }
-          if (scope === 'session') {
-            const sessionId = requiredString(message.params.sessionId, 'sessionId');
-            const state = open(sessionId);
-            if (state.environment !== env) throw new KernelError('session_project_forbidden');
-            const sessionServer = state.environment.mcpConfigs.find((item) => item.name === serverName);
-            if (sessionServer?.identityDigest !== server.identityDigest) throw new KernelError('mcp_session_config_stale');
-            const updatedAt = new Date().toISOString();
-            await state.session.append({
-              kind: 'sessionMcpTrust', ignorable: true, server: serverName, identityDigest: server.identityDigest,
-              source: 'trusted-ui', trusted: message.params.trusted, updatedAt,
-            });
-            state.mcpTrust.set(mcpTrustKey(serverName, server.identityDigest), { source: 'trusted-ui', trusted: message.params.trusted, updatedAt });
-            if (!message.params.trusted) await revokeSessionMcp(state, serverName);
-            return { scope, server: serverName, trusted: message.params.trusted, updatedAt };
-          }
-
-          const store = await setMcpServerTrust(mcpTrustPathOf(), {
-            scope: scope as McpTrustScope,
-            projectRoot: env.projectRoot,
-            server: serverName,
-            identityDigest: server.identityDigest,
-            trusted: message.params.trusted,
-          }, requiredString(message.params.version, 'version'));
-          if (!message.params.trusted) {
-            for (const state of sessions.values()) {
-              const current = state.environment.mcpConfigs.find((item) => item.name === serverName);
-              if (current === undefined) continue;
-              if (scope === 'project' && state.environment !== env) continue;
-              if (scope === 'user' && current.identityDigest !== server.identityDigest) continue;
-              const sessionTrust = state.mcpTrust.get(mcpTrustKey(serverName, current.identityDigest));
-              const effective = sessionTrust ?? await mcpServerTrust(mcpTrustPathOf(), state.environment.projectRoot, serverName, current.identityDigest);
-              if (effective?.trusted !== true) await revokeSessionMcp(state, serverName);
-            }
-          }
-          return { version: store.version, scope, server: serverName, trusted: message.params.trusted };
-        }
-        case 'extensions.set': {
-          // 启停登记是用户范围的持久状态；只有可信界面可以修改。
-          const env = await environmentFor(message.params.projectRoot);
-          const name = requiredString(message.params.name, 'name');
-          if (typeof message.params.enabled !== 'boolean') {
-            throw new KernelError('protocol_args_invalid', { detail: 'enabled must be a boolean' });
-          }
-          // 名称必须对应安装目录中的扩展；配置层显式声明的路径不受登记管理。
-          const known = new Set([
-            ...Object.values(env.extensions.installNames ?? {}),
-            ...(env.extensions.disabled ?? []).map((entry) => entry.name),
-          ]);
-          if (!known.has(name)) {
-            throw new KernelError('extensions_set_unknown', { detail: `${name} is not an extension installed in the user extensions directory` });
-          }
-          const state = await readExtensionState();
-          // 登记存在但读不出来时停用名单不可信：中止写入，避免以空名单覆盖真实停用记录。
-          if (state.unavailable !== undefined) {
-            throw new KernelError('extensions_set_state_unavailable', { detail: state.unavailable });
-          }
-          const disabled = new Set(state.disabled);
-          if (message.params.enabled) disabled.delete(name);
-          else disabled.add(name);
-          await writeExtensionState(undefined, [...disabled]);
-          // 登记在下一次 Host 启动时生效；当前已加载的会话不受影响。
-          return { name, enabled: message.params.enabled, applies: 'next-start' };
-        }
-        case 'mcp.trust.tools': {
-          const env = await environmentFor(message.params.projectRoot);
-          const serverName = requiredString(message.params.server, 'server');
-          const configuredServers = await currentMcpConfigs(env);
-          await stopMcpServersWithChangedConfig(env, configuredServers);
-          const server = configuredServers.find((item) => item.name === serverName);
-          if (server === undefined) throw new KernelError('mcp_server_unknown', { detail: serverName });
-          const session = message.params.sessionId === undefined ? undefined : open(requiredString(message.params.sessionId, 'sessionId'));
-          if (session !== undefined && session.environment !== env) throw new KernelError('session_project_forbidden');
-          if (session !== undefined) {
-            const sessionServer = session.environment.mcpConfigs.find((item) => item.name === serverName);
-            if (sessionServer?.identityDigest !== server.identityDigest) throw new KernelError('mcp_session_config_stale');
-          }
-          const sessionTrust = session?.mcpTrust.get(mcpTrustKey(serverName, server.identityDigest));
-          const trust = sessionTrust ?? await mcpServerTrust(mcpTrustPathOf(), env.projectRoot, serverName, server.identityDigest);
-          if (trust?.trusted !== true) throw new KernelError('mcp_server_untrusted', { detail: serverName });
-          if (serverName === BROWSER_SERVER) {
-            if (session === undefined) throw new KernelError('browser_session_required');
-            const denied = permissionDenial(session.permission, 'external');
-            if (denied !== undefined) throw new KernelError(denied.code, { detail: denied.reason });
-            if (session.browserPaused) throw new KernelError('browser_stopped');
-            await session.browser.verify();
-            const tools = await session.mcp.toolsOf(serverName, AbortSignal.timeout(25_000));
-            return { server: serverName, identityDigest: server.identityDigest, tools: tools.map(({ name, description, digest }) => ({ name, description, digest })) };
-          }
-          const registry = createMcpRegistry([server]);
-          try {
-            const tools = await registry.toolsOf(serverName, AbortSignal.timeout(25_000));
-            return { server: serverName, identityDigest: server.identityDigest, tools: tools.map(({ name, description, digest }) => ({ name, description, digest })) };
-          } finally {
-            await registry.close();
-          }
-        }
-        case 'config.get': {
-          // 使用明确的允许字段构造响应；参数模式本身允许出现未声明的属性。
-          // 项目配置是不可信输入，可能包含凭据或其他私密内容。
-          // 同一遍读取值、来源和文件版本，确保客户端得到一致快照。
-          // 只读取所选项目的可写配置层。请求携带项目身份，响应不返回项目路径。
-          const env = await environmentFor(message.params.projectRoot);
-          if (env.store === undefined) return {
-            ...shownConfigOf(env.config),
-            services: modelServices(env.config.model?.services),
-            selection: env.config.model?.selection === undefined ? null : modelSelection(env.config.model.selection),
-            layers: [], sources: {},
-          };
-          const { layers, sources, values, rules, ruleSources, ruleLayers, rulesSource } = await env.store.read();
-          return {
-            ...shownConfigOf(values),
-            services: modelServices(values.model?.services),
-            selection: values.model?.selection === undefined ? null : modelSelection(values.model.selection),
-            // 返回配置中的默认策略；`status.get` 返回会话当前生效的策略。
-            // 带语义标记的文件按新语义展示；没有标记的历史 none/never 仍按旧语义降级，避免界面显示成可用的新档位。
-            policyMode: values.policy.mode === undefined
-              ? undefined
-              : readPersistedPolicyMode(values.policy.mode, values.policy.semantics),
-            layers,
-            sources,
-            rules,
-            ruleSources,
-            ruleLayers,
-            rulesSource,
-          };
-        }
-        case 'config.set': {
-          // 配置存储负责允许字段、值校验和配置层到文件的映射；Host 只转发这些字段。
-          if (defaultEnvironment.store === undefined) throw new KernelError('config_write_unsupported');
-          const { value, op, index, ruleTool, ruleDecision, ruleMatch, ruleReason, ruleTarget, rulePath, ruleArgsHash,
-            serverName, serverCommand, serverArgs, serverEnv, serverCwd } = message.params;
-          const field = requiredString(message.params.field, 'field');
-          const layer = requiredString(message.params.layer, 'layer');
-          const version = requiredString(message.params.version, 'version');
-          // 协议层校验字段类型，`checkedRule` 校验规则内容。
-          const given = {
-            tool: ruleTool, decision: ruleDecision, match: ruleMatch, reason: ruleReason,
-            target: ruleTarget, path: rulePath, argsHash: ruleArgsHash,
-          };
-          const rule = Object.values(given).every((item) => item === undefined) ? undefined : given;
-          const serverGiven = { name: serverName, command: serverCommand, args: serverArgs, env: serverEnv, cwd: serverCwd };
-          const server = Object.values(serverGiven).every((item) => item === undefined) ? undefined : serverGiven;
-          const env = await environmentFor(message.params.projectRoot);
-          if (env.store === undefined) throw new KernelError('config_write_unsupported');
-          const { key, table, shadowed, shadowedBy, changed, effective, layers, ...saved } = await env.store.write({ layer, field, value, version, op, index, rule, server }, async (candidate, editedLayer) => {
-            if (!field.startsWith('model.')) return;
-            if (layer === 'user') hostProviderFromConfig(createConfig({ user: editedLayer }));
-            for (const target of layer === 'user' ? [...environments.values()] : [env]) {
-              if (target.store === undefined) continue;
-              const own = target === env ? candidate : await target.store.preview(layer, editedLayer);
-              const config = { ...target.config, ...own };
-              // 首次设置允许逐项填写未完成的模型配置；完整配置中的能力错误必须在写入前拒绝。
-              hostProviderFromConfig(config);
-              if (field === 'model.selection') deriveProvider(config);
-              if (field === 'model.services' && isRecord(config.model)) {
-                if (config.model.selection !== undefined) resolveModel(config.model);
-                for (const service of modelServices(config.model.services)) {
-                  for (const setting of service.modelSettings ?? []) {
-                    deriveProvider({
-                      ...config,
-                      model: { ...config.model, selection: { provider: service.id, model: setting.id } },
-                    });
-                  }
-                }
-              }
-              if (field !== 'model.outputTokens' && field !== 'model.services') continue;
+        case 'config.get':
+          return await readConfig(await environmentFor(message.params.projectRoot));
+        case 'config.set':
+          return await writeConfig(message.params, {
+            defaultStore: defaultEnvironment.store,
+            environmentFor,
+            environments: () => environments.values(),
+            *sessionsIn(environment) {
               for (const state of sessions.values()) {
-                if (state.environment !== target) continue;
-                const generation = state.pendingGeneration ?? state.generation;
-                if (generation.explicit !== true) continue;
-                if (field === 'model.services' && modelSelectionOf(generation.model)?.provider === 'legacy') continue;
-                const key = field === 'model.outputTokens' ? 'outputTokens' : 'services';
-                const effective = isRecord(config.model) ? config.model[key] : undefined;
-                deriveProvider({ ...config, model: { ...generation.model, [key]: effective } }, generation.options);
+                if (state.environment === environment) yield state.pendingGeneration ?? state.generation;
               }
-            }
+            },
+            deriveProvider,
+            adoptWritten,
           });
-          // 按配置层优先级计算写入后的有效模型服务设置。
-          // 返回立即采用变更的会话；其他会话在下一轮边界采用。
-          // 更高优先级配置覆盖本次写入时，不改变会话，并说明覆盖来源。
-          // 策略和审批规则变更从下一次判定开始生效。
-          const adoption = await adoptWritten(env, layer, table, key, effective, changed);
-          return {
-            ...saved,
-            shadowed,
-            ...(shadowedBy === undefined ? {} : { shadowedBy }),
-            changed,
-            ...adoption,
-            ...(key === 'rules' ? { rules: effective } : {}),
-            layers,
-          };
-        }
         case 'session.compact': {
           const state = open(sessionId);
           // 压缩只影响下一次请求的上下文，无法改变已经发出的请求。

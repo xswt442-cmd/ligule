@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { measuredPermissionContext, waitFor, withTuiHost } from './helpers/tui-host.ts';
+import { measuredPermissionContext, withTuiHost } from './helpers/tui-host.ts';
 
 test('required P13 checks gate a preset child without extension completion hooks and reject stale or failing attempts', {
   timeout: 45_000,

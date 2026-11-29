@@ -684,7 +684,7 @@ test('legacy sessions reject permission changes before appending an unsupported 
     await writeFile(path, legacy);
     await client.request('session.open', { sessionId });
     const openedBytes = await readFile(path, 'utf8');
-    const openedEvents = ((await client.request('session.read', { sessionId })) as SessionReadView).events.length;
+    await client.request('session.read', { sessionId });
     await assert.rejects(client.request('permission.set', { sessionId, permissionProfile: 'workspace-write' }), {
       code: 'session_permission_format_unsupported',
     });

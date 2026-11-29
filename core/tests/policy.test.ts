@@ -618,7 +618,7 @@ test('the kernel runs every call through the decision chain and reports the code
     permission: createPermissionContext('full-access', 'unrestricted', {
       filesystemRead: 'full', filesystemWrite: 'full', network: 'full', process: 'full',
     }),
-    logger: { debug: () => {}, log: (message, fields) => seen.push(fields), error: () => {} },
+    logger: { debug: () => {}, log: (_message, fields) => seen.push(fields), error: () => {} },
   });
   kernel.register({
     name: 'exec',

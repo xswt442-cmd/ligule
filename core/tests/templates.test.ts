@@ -124,7 +124,7 @@ test('an unknown command names what is loaded instead of failing quietly', async
 test('the two placeholder forms expand and everything else stays as written', async () => {
   await withTemplates(async ({ directories, place }) => {
     const all = await place('project', 'all.md', `${head('all of them')}Run: $ARGUMENTS\n`);
-    const first = await place('project', 'first.md', `${head('one position')}Target: $1 twice: $1\n`);
+    await place('project', 'first.md', `${head('one position')}Target: $1 twice: $1\n`);
     const plain = await place('project', 'plain.md', `${head('no placeholder at all')}Fixed text.\n`);
     const registry: TemplateRegistry = await discoverTemplates(directories);
     const templateOf = (command: string) => registry.templates.find((template) => template.command === command)!;

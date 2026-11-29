@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Icon, type IconName } from './Icon';
 import { HoldSheet } from './HoldSheet';
 import { ModelPanel } from './ModelPanel';
-import { AgentControlPanel } from './AgentControlPanel';
 import { NotificationPanel } from './NotificationPanel';
 import { SecuritySettings } from './settings/SecuritySettings';
 import { ToolsSettings } from './settings/ToolsSettings';
@@ -17,6 +16,8 @@ import { GeneralSettings } from './settings/GeneralSettings';
 import { AppearanceSettings } from './settings/AppearanceSettings';
 import { KeyboardSettings } from './settings/KeyboardSettings';
 import { AboutSettings } from './AboutSettings';
+
+const AgentControlPanel = lazy(() => import('./AgentControlPanel').then(module => ({ default: module.AgentControlPanel })));
 
 const SECTIONS = ['general', 'model', 'security', 'tools', 'control', 'notifications', 'keys', 'about'] as const;
 
@@ -95,7 +96,9 @@ export function SettingsDialog(props: SettingsProps) {
         {section === 'model' && <Model client={props.client} sessionId={props.sessionId} projectRoot={props.projectRoot} onEdit={reports.model} />}
         {section === 'security' && <SecuritySettings client={props.client} projectRoot={props.projectRoot} sessionId={props.sessionId} status={props.status} onStatus={props.onStatus} onEdit={reports.permissions} onRulesEdit={reports.rules} />}
         {section === 'tools' && <ToolsSettings client={props.client} projectRoot={props.projectRoot} sessionId={props.sessionId} />}
-        {section === 'control' && <AgentControlPanel client={props.client} projectRoot={props.projectRoot} onEdit={reports.control} />}
+        {section === 'control' && <Suspense fallback={<p role="status">{t('正在加载…', 'Loading…')}</p>}>
+          <AgentControlPanel client={props.client} projectRoot={props.projectRoot} onEdit={reports.control} />
+        </Suspense>}
         {section === 'notifications' && <NotificationPanel preferences={settings.notifications} bridge={props.notifications} problem={props.notificationProblem} onChange={notifications => patch({ notifications })} />}
         {section === 'keys' && <KeyboardSettings settings={settings} patch={patch} notice={props.keyNotice} />}
         {section === 'about' && <AboutSettings client={props.client} projectRoot={props.projectRoot} sessionId={props.sessionId} status={props.status} counts={props.counts} waiting={props.waiting} link={props.link} logs={props.logs} onReconnect={props.onReconnect} />}

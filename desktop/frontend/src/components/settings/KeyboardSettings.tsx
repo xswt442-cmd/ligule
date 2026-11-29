@@ -22,9 +22,9 @@ const KEY_LABELS: Record<KeyAction, [string, string]> = {
 };
 
 const KEY_VIEWS: Record<KeyView, [string, string]> = {
-  '窗口': ['窗口', 'Window'],
-  '输入坞': ['输入框', 'Composer'],
-  '候选清单': ['文件候选', 'File suggestions'],
+  window: ['窗口', 'Window'],
+  composer: ['输入框', 'Composer'],
+  suggestions: ['文件候选', 'File suggestions'],
 };
 
 export function KeyboardSettings({ settings, patch, notice }: { settings: Settings; patch: (part: Partial<Settings>) => void; notice: string }) {
@@ -69,7 +69,7 @@ export function KeyboardSettings({ settings, patch, notice }: { settings: Settin
       document.removeEventListener('keydown', onKey, true);
       setCapturing(false);
     };
-  }, [listening, patch, settings.keys]);
+  }, [listening, patch, settings.keys, t]);
 
   const restore = (action: string) => {
     const next = { ...settings.keys };

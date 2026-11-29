@@ -84,7 +84,9 @@ async function boot(): Promise<void> {
   window.webContents.on('destroyed', () => { rendererAvailable = false; });
   native = new NativeServices({ window, onQuitRequested: requestQuit, onNotificationOpen: target => emit('ligule:notification-open', target), onFault: code => emit('ligule:host-log', code), iconPath: join(app.getAppPath(), 'icons', 'icon.png') });
   const repository = resolve(__dirname, '../../..');
-  const runtime = resolveHostRuntime(app.isPackaged ? { resourcesPath: process.resourcesPath } : { repositoryRoot: repository, node: join(repository, 'desktop', 'vendor', 'node', process.platform === 'win32' ? 'node.exe' : 'node') });
+  const runtime = resolveHostRuntime(app.isPackaged
+    ? { resourcesPath: process.resourcesPath, appPath: app.getAppPath() }
+    : { repositoryRoot: repository, node: join(repository, 'desktop', 'vendor', 'node', process.platform === 'win32' ? 'node.exe' : 'node') });
   host = new HostController({ ...runtime, entry: app.isPackaged ? join(process.resourcesPath, 'host-entry.js') : join(__dirname, 'host-entry.js'),
     onFrame: frame => emit('ligule:host-frame', frame), onFault: fault => emit('ligule:host-fault', `host_closed:${fault}`),
   });
@@ -102,11 +104,15 @@ async function boot(): Promise<void> {
 
 app.on('before-quit', event => {
   if (confirmedQuit) return;
+  if (native === undefined) {
+    confirmedQuit = true;
+    return;
+  }
   event.preventDefault();
-  if (native !== undefined) requestQuit();
+  requestQuit();
 });
 app.on('activate', () => native?.restore());
-void app.whenReady().then(boot).catch(async () => {
+void app.whenReady().then(boot).catch(async (error: unknown) => {
   try {
     if (host !== undefined) await host.stop();
   } catch {
@@ -115,7 +121,9 @@ void app.whenReady().then(boot).catch(async () => {
     try { detachIpc?.(); } catch { console.error('desktop_ipc_cleanup_failed'); }
     try { native?.dispose(); } catch { console.error('desktop_native_cleanup_failed'); }
   }
-  console.error('desktop_start_failed');
+  const detail = error instanceof Error ? ((error as { code?: unknown }).code ?? error.message) : String(error);
+  const summary = typeof detail === 'string' ? detail.split(/\r?\n/u)[0]!.slice(0, 200) : 'unknown';
+  console.error('desktop_start_failed', summary);
   dialog.showErrorBox('ligule', 'Desktop 启动失败，请检查随包运行时。\nDesktop could not start. Check the bundled runtime.');
   confirmedQuit = true;
   app.exit(1);

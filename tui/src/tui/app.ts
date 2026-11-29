@@ -2,12 +2,10 @@
 // 协议帧由 `core/src/host/connection.ts` 处理；此处不直接读写帧。
 // 纯函数和命令表从此模块导出，供自动检查和界面复用。
 import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Box, Static, Text, useApp, useInput, usePaste } from 'ink';
-import { answerOf, candidatesOf, describeChange, findUiCommand, insertMention, localizedCommand, mentionToken, resolveSessionId, routeInput } from './commands.js';
+import { Box, Static, Text, useApp } from 'ink';
+import { answerOf, candidatesOf, describeChange, findUiCommand, localizedCommand, mentionToken, resolveSessionId, routeInput } from './commands.js';
 import { pushHistory } from '@ligule/core/tui.js';
 import { searchHistory } from './history.js';
-import { editDraft, isTypingRun, moveDraftCaret, type DraftState } from './draft.js';
-import { editInExternalEditor } from './editor.js';
 import { copyToClipboard } from './clipboard.js';
 import { titleEscape, titleText } from './output.js';
 import { providerDiagnosticText, runtimeFailureText } from './errors.js';
@@ -30,9 +28,11 @@ import { useControlCommands } from './handlers/control.js';
 import { agentMcpConfig } from './agent-mcp.js';
 import { queuedLine } from './queue-text.js';
 import { clearCancelledLocalQuestion } from './local-question.js';
-import { isRecord } from './guards.js';
-import { capabilityOf, projectRecord, resultParts, type TranscriptItem, type TuiRecord } from './transcript.js';
-import { collectTranscriptPages } from './transcript-pages.js';
+import { isAskQuestion, isRecord } from './guards.js';
+import { capabilityOf, projectRecord, resultParts, transcriptRows, type TranscriptItem } from './transcript.js';
+import { externalModelFrom, useExternalControl } from './use-external-control.js';
+import { useTranscriptSession } from './use-transcript-session.js';
+import { useInputController, type MentionState, type SearchState, type UndoState } from './use-input-controller.js';
 import { VERSION } from '../version.js';
 import { ChoicePanel, HelpPanel, PanelFrame, type PanelChoice } from './panels.js';
 import { SessionPicker } from './session-picker.js';
@@ -44,18 +44,33 @@ import { DraftInput } from './input-view.js';
 import { ApprovalPanel, buildApprovalLayout } from './approval-view.js';
 import { TUI_COLORS } from './ui-style.js';
 import { selectedText, transcriptLines, viewportPosition, wrapLine } from './viewport.js';
-import { CURRENT, applyOverrides, hit, keyHint } from './keymap.js';
+import { CURRENT, applyOverrides, hit, keyHint, type InkKey } from './keymap.js';
 import { buildStatusLine } from './status-line.js';
-import { controlPresets, textOf as chooseText, VIEW_REQUEST_METHOD, type Locale } from '@ligule/core/tui.js';
+import {
+  controlPresets,
+  normalizeApprovalRequest,
+  textOf as chooseText,
+  VIEW_REQUEST_METHOD,
+  type HostAgentControlSnapshot,
+  type HostAgentGrant,
+  type HostExternalControlSnapshot,
+  type HostMethodMap,
+  type HostMethodName,
+  type HostMethodParamsOf,
+  type HostProgress,
+  type HostSessionPage,
+  type HostStatus,
+  type HostSubrunReference,
+  type HostSubrunStatus,
+  type HostExecutionReference,
+  type Locale,
+} from '@ligule/core/tui.js';
 import { controlGrantRequest, parseControlWizardInput, type ControlWizard, type ControlWizardValues } from './control-wizard.js';
 import { createSessionNavigation, type SessionNavigation, type SessionNavigationLease } from './session-navigation.js';
-import type { AskAnswer, AskQuestion, Connection, HostRequest, SessionEvent, SessionSummary, UsageSummary } from '@ligule/core/tui.js';
-import type { SessionControlSnapshot, SessionReadPage, SubrunReference, SubrunStatus } from '@ligule/core/wire.js';
-import type { AgentPresetPage, AgentPresetPreview } from '@ligule/core/tui.js';
+import type { AskAnswer, AskQuestion, Connection, HostRequest, SessionEvent, SessionSummary } from '@ligule/core/tui.js';
 import type { McpTrustScope, TemplateCommand } from './commands.js';
-import type { EditorOutcome } from './editor.js';
 import type { SavedInput } from './input-store.js';
-import type { BranchResult, CredentialStatus, Exported, LoopResult, ModelSelection, ModelService, PathListing, SearchHit } from '@ligule/core/tui.js';
+import type { ModelSelection } from '@ligule/core/tui.js';
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 // 显示模式来源的中文名称；记录值与 Host 返回的来源标识保持一致。
@@ -72,100 +87,8 @@ function isSessionEvent(value: unknown): value is SessionEvent {
     && (value.kind === undefined || typeof value.kind === 'string');
 }
 
-function externalModelFrom(events: readonly SessionEvent[]): string | null {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event.kind === 'turnContext' && typeof event.model === 'string' && event.model.trim() !== '') return event.model;
-  }
-  return null;
-}
-
-function isAskQuestion(value: unknown): value is AskQuestion {
-  return isRecord(value)
-    && typeof value.id === 'string'
-    && typeof value.question === 'string'
-    && typeof value.multiSelect === 'boolean'
-    && Array.isArray(value.options)
-    && value.options.every((option) => isRecord(option) && typeof option.label === 'string');
-}
-
-export interface TuiStatus {
-  readonly running?: boolean;
-  readonly activeRunId?: string | null;
-  readonly screenCapture?: { readonly enabled: boolean; readonly source: string; readonly changeAllowed?: boolean };
-  readonly browser?: {
-    readonly configured: boolean;
-    readonly available: boolean;
-    readonly permitted: boolean;
-    readonly code?: string;
-    readonly paused: boolean;
-    readonly connected: boolean;
-    readonly changeAllowed: boolean;
-  };
-  readonly model?: string | null;
-  readonly pendingModel?: string | null;
-  readonly thinking?: {
-    readonly available: readonly string[];
-    readonly defaultEffort: string | null;
-    readonly effective: string;
-    readonly pending: string | null;
-  } | null;
-  readonly mode?: string | null;
-  readonly pendingMode?: string | null;
-  readonly policy: string;
-  readonly policySource?: string;
-  readonly permission?: {
-    readonly profile: 'read-only' | 'workspace-write' | 'full-access';
-    readonly network: 'policy' | 'unrestricted' | 'disabled';
-    readonly capabilities: {
-      readonly filesystemRead: 'full' | 'partial' | 'unavailable';
-      readonly filesystemWrite: 'full' | 'partial' | 'unavailable';
-      readonly network: 'full' | 'partial' | 'unavailable';
-      readonly process: 'full' | 'partial' | 'unavailable';
-    };
-    readonly profiles: {
-      readonly readOnly: 'full' | 'partial' | 'unavailable';
-      readonly workspaceWrite: 'full' | 'partial' | 'unavailable';
-    };
-    readonly limitations: readonly string[];
-    readonly partialWorkspaceWriteConfirmationRequired: boolean;
-    readonly partialWorkspaceWriteConfirmed: boolean;
-    readonly workspaceTrusted: boolean;
-    readonly execution: { readonly available: boolean; readonly code: string | null; readonly reason: string | null };
-    readonly changeAllowed: boolean;
-    readonly changeReason?: string;
-  };
-  readonly tools: readonly string[];
-  readonly eventCount: number;
-  readonly denials: { readonly consecutive: number; readonly total: number };
-  readonly usage?: { readonly estimated: number; readonly window: number; readonly threshold: number } | null;
-  readonly progress?: TuiProgress | null;
-  readonly taskLimits?: { readonly maxModelCalls: number; readonly timeoutMs: number; readonly requestTimeoutMs: number; readonly interactionWaitTimeoutMs: number };
-  readonly task?: TuiTaskBudget | null;
-  readonly templates?: readonly TemplateCommand[];
-  readonly [key: string]: unknown;
-}
-
-interface TuiTaskBudget {
-  readonly modelCalls: number;
-  readonly maxModelCalls: number;
-  readonly timeoutMs: number;
-  readonly interactionWaitTimeoutMs: number;
-  readonly interactionWaitMs: number;
-  readonly executionElapsedMs: number;
-  readonly executionPaused: boolean;
-}
-
-interface TuiProgress {
-  readonly phase: 'preparing' | 'model_request' | 'tool_execution' | 'compaction' | 'awaiting_approval' | 'awaiting_input' | 'settling';
-  readonly startedAt: number;
-  readonly phaseStartedAt: number;
-  readonly lastProgressAt: number;
-  readonly modelCalls: number;
-  readonly toolCalls: number;
-  readonly outputTokens: number | null;
-  readonly task?: TuiTaskBudget;
-}
+export type TuiStatus = HostStatus<TemplateCommand>;
+type TuiProgress = HostProgress;
 
 interface DetailState {
   readonly seq: number | null;
@@ -182,58 +105,13 @@ interface SessionPickerState {
   readonly items: readonly SessionSummary[];
 }
 
-interface SearchState {
-  readonly query: string;
-  readonly at: number;
-}
-
 type PickerKind = 'model' | 'thinking' | 'mode' | 'policy' | 'policy-confirm-never' | 'permission' | 'permission-network' | 'permission-confirm-full' | 'permission-confirm-network' | 'permission-confirm-partial'
   | 'control' | 'control-action' | 'control-revoke-confirm';
-type PolicyValue = 'always' | 'ask' | 'auto' | 'never';
-export type AgentGrant = {
-  readonly id: string;
-  readonly name: string;
-  readonly projectRoot: string;
-  readonly source: 'trusted-ui' | 'legacy';
-  readonly defaultPermissionProfile: 'read-only' | 'workspace-write' | 'full-access';
-  readonly maxPermissionProfile: 'read-only' | 'workspace-write' | 'full-access';
-  readonly defaultNetwork: 'disabled' | 'policy' | 'unrestricted';
-  readonly maxNetwork: 'disabled' | 'policy' | 'unrestricted';
-  readonly defaultPolicy: PolicyValue;
-  readonly allowedPolicies: readonly PolicyValue[];
-  readonly allowOperator: boolean;
-  readonly allowedMcpServers: readonly string[];
-  readonly allowedMcpTools: readonly string[];
-  readonly confirmedPartialWorkspaceWrite: boolean;
-  readonly createdAt: string;
-  readonly expiresAt: string | null;
-  readonly revokedAt: string | null;
-};
-export type AgentControlSnapshot = { readonly version: string; readonly grants: readonly AgentGrant[] };
-type McpServerSummary = {
-  readonly name: string;
-  readonly command: string;
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly environmentNames: readonly string[];
-  readonly identityDigest: string;
-  readonly trust: { readonly scope: McpTrustScope; readonly source: 'trusted-ui'; readonly trusted: boolean } | null;
-  readonly trustScopes: Readonly<Record<McpTrustScope, { readonly source: 'trusted-ui'; readonly trusted: boolean } | null>>;
-};
-type McpTrustSnapshot = { readonly version: string; readonly servers: readonly McpServerSummary[] };
-type McpToolsSnapshot = { readonly server: string; readonly identityDigest: string; readonly tools: readonly { readonly name: string; readonly description: string; readonly digest: string }[] };
+export type AgentGrant = HostAgentGrant;
+export type AgentControlSnapshot = HostAgentControlSnapshot;
 
 interface RuntimeChoice extends PanelChoice {
   readonly selection?: ModelSelection;
-}
-
-interface MentionState {
-  readonly paths: readonly string[];
-  readonly chosen: number;
-  readonly start: number;
-  readonly text: string;
-  readonly stopped: 'pending' | 'error' | 'budget' | 'unreadable' | 'done' | '';
-  readonly failed?: string;
 }
 
 interface AskState {
@@ -292,19 +170,8 @@ interface AppProps {
   readonly modes?: { read(): Promise<readonly { readonly name: string; readonly layer: string }[]> };
 }
 
-interface UndoState {
-  stack: DraftState[];
-  future: DraftState[];
-  kind: 'insert' | 'text' | null;
-  before: DraftState;
-}
-
 function freshUndo(draft = ''): UndoState {
   return { stack: [], future: [], kind: null, before: { draft, caret: draft.length } };
-}
-
-function isEditorText(outcome: EditorOutcome): outcome is { readonly text: string } {
-  return 'text' in outcome && typeof outcome.text === 'string';
 }
 
 interface SessionInputState {
@@ -313,186 +180,25 @@ interface SessionInputState {
   readonly draft: string;
 }
 
-type SessionPage = Pick<SessionReadPage, 'sessionId' | 'events' | 'header' | 'endSeq' | 'hasMore' | 'writerActive'>;
+type SessionPage = HostSessionPage;
+type ExternalControlSnapshot = HostExternalControlSnapshot;
+export type TuiSubrunReference = HostSubrunReference;
+export type TuiSubrunStatus = HostSubrunStatus;
+export type TuiExecutionReference = HostExecutionReference;
 
-// 外控状态只读取这几个字段；其余由 Host 的完整快照携带，界面不复制字段表。
-type ExternalControlSnapshot = Pick<SessionControlSnapshot,
-  'sessionId' | 'state' | 'pendingInteractions' | 'events' | 'nextCursor' | 'eventGap' | 'firstAvailableCursor' | 'queue'> & {
-  readonly operationId?: string;
-  readonly phase?: string | null;
-  readonly progress?: TuiProgress | null;
+type TuiRequestResults = {
+  readonly [K in HostMethodName]: K extends 'status.get' ? TuiStatus : HostMethodMap[K]['result'];
 };
 
-interface TuiConfigResult extends Record<string, unknown> {
-  readonly services: ModelService[];
-  readonly selection: ModelSelection | null;
-  readonly model?: { readonly model?: string; readonly apiKeyEnv?: string };
-  readonly layers?: readonly { readonly layer: string; readonly version: string }[];
-}
-
-export type TuiSubrunReference = SubrunReference & { readonly parentRunId: string };
-
-export type TuiSubrunStatus = TuiSubrunReference & Pick<SubrunStatus, 'state' | 'phase' | 'errorCode'>;
-
-interface TuiPresetPreview extends Pick<AgentPresetPreview, 'presetId' | 'layer' | 'description'> {
-  readonly instruction: string;
-  readonly executable: boolean;
-  readonly mode: { readonly name: string; readonly tools: readonly string[] | '*'; readonly prompt: readonly string[] | '*' };
-  readonly permission: { readonly profile: string; readonly network: string };
-  readonly generation: { readonly outputTokens: number | null; readonly thinkingEffort: string | null };
-  readonly limits: { readonly loopIterations: number; readonly modelCalls: number };
-  readonly requiredChecks: readonly string[];
-  readonly narrowedFields: readonly string[];
-}
-
-export interface TuiExecutionReference {
-  readonly executionId: string;
-  readonly runId: string;
-}
-
-interface TuiExecutionStatus {
-  readonly executionId: string;
-  readonly state: string;
-  readonly exitCode?: number;
-  readonly errorCode?: string;
-  readonly cancelRequested: boolean;
-  readonly deadlineExceeded: boolean;
-  readonly terminationPending: boolean;
-  readonly cleanupPending: boolean;
-  readonly logAvailable: boolean;
-  readonly logUnavailableReason?: string;
-}
-
-interface TuiExecutionWait extends TuiExecutionStatus {
-  readonly waitTimedOut: boolean;
-}
-
-interface TuiExecutionLogPage {
-  readonly executionId: string;
-  readonly cursor: string;
-  readonly nextCursor: string;
-  readonly hasMore: boolean;
-  readonly gap: boolean;
-  readonly truncated: boolean;
-  readonly available: boolean;
-  readonly unavailableReason?: string;
-  readonly events: readonly { readonly stream: 'stdout' | 'stderr'; readonly text: string; readonly decodeLossPossible: boolean }[];
-}
-
-interface TuiToolResult {
-  readonly sessionId: string;
-  readonly runId: string;
-  readonly callId: string;
-  readonly tool?: string;
-  readonly state: string;
-  readonly code?: string;
-  readonly eventSeq?: number;
-  readonly output?: {
-    readonly returnedValueBytes: number | null;
-    readonly modelVisibleBytes: number | null;
-    readonly storageStatus: string;
-    readonly storedBytes: number | null;
-    readonly storedComplete: boolean | null;
-    readonly page: { readonly bytes: number; readonly dataBase64: string; readonly done: boolean; readonly nextCursor: string | null } | null;
-  };
-  readonly fileChanges?: readonly {
-    readonly path: string;
-    readonly operation: string;
-    readonly outcome: string;
-    readonly baselineStatus: string;
-    readonly observedStatus: string;
-    readonly beforeVersion: string | null;
-    readonly expectedAfterVersion: string | null;
-    readonly observedAfterVersion: string | null;
-    readonly changedFromBaseline: boolean | null;
-  }[];
-  readonly check?: {
-    readonly status: string;
-    readonly declaration: { readonly name: string };
-    readonly commandStatus?: string;
-    readonly errorCode?: string;
-    readonly reportStatus?: string;
-    readonly logStatus?: string;
-    readonly scopeStatus?: string;
-    readonly startedAt?: string;
-    readonly endedAt?: string;
-    readonly logsRef?: { readonly name: string; readonly bytes: number; readonly sha256: string };
-    readonly report?: { readonly passed: number; readonly failed: number; readonly skipped: number; readonly todo: number };
-  };
-}
-
-interface TuiRequestResults {
-  readonly 'screen-capture.set': { readonly sessionId: string; readonly enabled: boolean; readonly source: string };
-  readonly 'browser.stop': { readonly sessionId: string; readonly browser: NonNullable<TuiStatus['browser']> };
-  readonly 'browser.resume': { readonly sessionId: string; readonly browser: NonNullable<TuiStatus['browser']> };
-  readonly 'session.create': { readonly sessionId: string };
-  readonly 'session.open': { readonly sessionId: string };
-  readonly 'session.close': { readonly sessionId: string };
-  readonly 'session.read': SessionPage;
-  readonly 'session.observe': SessionPage & { readonly writerActive: boolean };
-  // 同一方法的回复随 request.action 变化；共享快照字段按 wire 类型，动作附加字段仍由调用处按类型判断。
-  readonly 'session.control': ExternalControlSnapshot & Record<string, unknown>;
-  readonly 'approval.details': { readonly requestId: string; readonly sessionId: string; readonly argumentSha256: string; readonly args: Record<string, unknown> };
-  readonly 'session.export': Exported;
-  readonly 'session.branch': BranchResult;
-  readonly 'preset.list': AgentPresetPage;
-  readonly 'preset.preview': TuiPresetPreview;
-  readonly 'session.label': { readonly sessionId: string; readonly name: string; readonly archived: boolean };
-  readonly 'sessions.list': { readonly sessions: SessionSummary[] };
-  readonly 'sessions.search': { readonly hits: SearchHit[] };
-  readonly 'paths.list': PathListing;
-  readonly 'run.start': LoopResult;
-  readonly 'run.cancel': { readonly cancelled: boolean };
-  readonly 'subrun.status': TuiSubrunStatus;
-  readonly 'subrun.start': TuiSubrunReference;
-  readonly 'subrun.list': { readonly subruns: readonly TuiSubrunStatus[]; readonly nextCursor?: string; readonly truncated: boolean };
-  readonly 'subrun.message': { readonly subrunId: string; readonly runId: string; readonly state: 'accepted'; readonly pendingCount: number };
-  readonly 'subrun.wait': { readonly timedOut: boolean; readonly subruns: readonly TuiSubrunStatus[] };
-  readonly 'subrun.cancel': { readonly subrunId: string; readonly runId: string; readonly cancelRequested: boolean; readonly state: string };
-  readonly 'execution.status': TuiExecutionStatus;
-  readonly 'execution.wait': TuiExecutionWait;
-  readonly 'execution.logs': TuiExecutionLogPage;
-  readonly 'execution.cancel': TuiExecutionStatus;
-  readonly 'tool.result': TuiToolResult;
-  readonly 'run.steer': {
-    readonly inputId: string;
-    readonly runId: string;
-    readonly state: 'accepted';
-    readonly source: 'human' | 'controller';
-    readonly pendingCount: number;
-    readonly cancelledInteractions: number;
-  };
-  readonly 'status.get': TuiStatus;
-  readonly 'usage.get': { readonly sessionId: string; readonly summary: UsageSummary };
-  readonly 'usage.diagnostics': { readonly enabled: boolean; readonly entries: readonly Record<string, unknown>[] };
-  readonly 'permission.set': { readonly sessionId: string; readonly permission: NonNullable<TuiStatus['permission']>; readonly applies: 'now' | 'unchanged' };
-  readonly 'model.select': { readonly model: string | null; readonly serviceId: string; readonly when: 'now' | 'round' };
-  readonly 'session.configure': { readonly applies: 'now' | 'next_round' | 'unchanged'; readonly [key: string]: unknown };
-  readonly 'config.get': TuiConfigResult;
-  readonly 'credentials.status': CredentialStatus;
-  readonly 'mode.set': { readonly mode: string | null; readonly layer: string | null; readonly pending: string | null; readonly tools: string[] };
-  readonly 'policy.set': { readonly policy: string; readonly policySource: string; readonly policyDefault: string };
-  readonly 'agent-control.list': AgentControlSnapshot;
-  readonly 'agent-control.create': AgentControlSnapshot;
-  readonly 'agent-control.revoke': AgentControlSnapshot;
-  readonly 'mcp.trust.list': McpTrustSnapshot;
-  readonly 'mcp.trust.set': { readonly server: string; readonly scope: McpTrustScope; readonly trusted: boolean; readonly version?: string };
-  readonly 'mcp.trust.tools': McpToolsSnapshot;
-  readonly 'config.set': { readonly version: string; readonly created: boolean; readonly [key: string]: unknown };
-  readonly 'extensions.set': { readonly name: string; readonly enabled: boolean; readonly applies: string };
-  readonly 'settings.catalog': { readonly tools: readonly { readonly name: string; readonly description: string; readonly source: string }[]; readonly extensions: { readonly name: string; readonly source: string; readonly enabled: boolean; readonly loaded: boolean; readonly registeredTools: readonly string[] }[]; readonly extensionDiagnostics: readonly { readonly code: string; readonly source: string }[]; readonly customToolDiagnostics: readonly { readonly code: string; readonly source: string }[] };
-  readonly 'session.compact': { readonly sessionId: string; readonly [key: string]: unknown };
-}
-
 export interface TuiClient extends Omit<Connection, 'request'> {
-  request<Method extends keyof TuiRequestResults>(method: Method, params?: Record<string, unknown>): Promise<TuiRequestResults[Method]>;
+  request<Method extends HostMethodName>(method: Method, params?: HostMethodParamsOf<Method> | Record<string, unknown>): Promise<TuiRequestResults[Method]>;
 }
 
 function requestFailure(error: unknown, fallback: string): { readonly code: string } {
   return { code: errorCode(error) ?? fallback };
 }
 
-interface QuestionState {
+export interface QuestionState {
   readonly id: string;
   readonly questions: readonly AskQuestion[];
   readonly at: number;
@@ -548,6 +254,39 @@ export function controlTargetFromChoice(id: string, current: string | null): str
 
 // 展开写入类审批时显示目标路径、原内容和新内容，并分别加上减号与加号。
 // 未读取过的内容不展示；删除操作只说明文件会移入回收站。
+export function toTuiAsk(id: string, raw: unknown, locale: Locale, external = false): AskState {
+  const normalized = normalizeApprovalRequest(id, raw);
+  const binding = normalized.scriptBinding;
+  const bindingText = binding === undefined ? '' : `\n\n${chooseText(locale, '脚本审批绑定', 'Script approval binding')}\n${chooseText(locale, '路径', 'Path')}: ${binding.path ?? ''}\nSHA-256: ${binding.sha256 ?? ''}\n${chooseText(locale, '解释器', 'Interpreter')}: ${binding.interpreter ?? ''}\n${chooseText(locale, '工作区', 'Workspace')}: ${binding.workspaceRoot ?? ''}\n${chooseText(locale, '权限', 'Permission')}: ${binding.permission === undefined ? '' : `${binding.permission.profile ?? ''} / ${binding.permission.network ?? ''} / ${JSON.stringify(binding.permission.capabilities ?? {})}`}`;
+  const detailsSummary = normalized.contentBytes !== undefined && normalized.contentSha256 !== undefined
+    ? chooseText(locale, `内容 ${normalized.contentBytes} 字节 · SHA-256 ${normalized.contentSha256}`, `Content ${normalized.contentBytes} bytes · SHA-256 ${normalized.contentSha256}`)
+    : normalized.argumentSha256 !== undefined
+      ? chooseText(locale, `参数 ${normalized.argumentBytes ?? 0} 字节 · SHA-256 ${normalized.argumentSha256}`, `Arguments ${normalized.argumentBytes ?? 0} bytes · SHA-256 ${normalized.argumentSha256}`)
+      : '';
+  return {
+    id: normalized.id,
+    tool: normalized.tool,
+    detail: normalized.target === '' ? JSON.stringify(normalized.args) : normalized.target,
+    change: changeSummary(normalized.tool, normalized.args, locale),
+    reason: normalized.reason,
+    content: `${detailsSummary === '' ? '' : `${detailsSummary}\n\n`}${approvalBody(normalized.tool, normalized.args, locale)}${bindingText}`,
+    backend: normalized.backend,
+    rememberable: normalized.rememberable,
+    rememberScopes: normalized.rememberScopes,
+    rememberHintKey: normalized.rememberHintKey,
+    rememberTargetOptions: normalized.rememberTargetOptions,
+    ...(normalized.detailsRef === undefined ? {} : { detailsRef: normalized.detailsRef }),
+    ...(normalized.argumentBytes === undefined ? {} : { argumentBytes: normalized.argumentBytes }),
+    ...(normalized.argumentSha256 === undefined ? {} : { argumentSha256: normalized.argumentSha256 }),
+    ...(normalized.identityDigest === undefined ? {} : { identityDigest: normalized.identityDigest }),
+    detailsSummary,
+    detailSuffix: bindingText,
+    detailsLoaded: false,
+    detailsLoading: false,
+    ...(external ? { external: true } : {}),
+  };
+}
+
 function approvalBody(tool: string, args: Record<string, unknown>, locale: Locale = 'zh'): string {
   const t = (zh: string, en: string) => chooseText(locale, zh, en);
   const change = describeChange(tool, args, locale);
@@ -579,18 +318,6 @@ const processHistory: TuiInputHistory = {
   },
 };
 
-function maxTranscriptSequence(events: readonly TuiRecord[]): number {
-  return events.reduce((maximum, event) => Math.max(maximum, event.seq), -1);
-}
-
-function transcriptRows(events: readonly TuiRecord[], locale: Locale): TranscriptItem[] {
-  return events.flatMap((event) => projectRecord(event, locale).map((row) => ({ ...row, seq: event.seq })));
-}
-
-function appendUnseenTranscript(events: readonly TuiRecord[], after: number, locale: Locale): TranscriptItem[] {
-  return transcriptRows(events.filter((event) => event.seq > after), locale);
-}
-
 export function App({ client, sessionId: firstSessionId, info = {}, interactive = true, stdout, history = processHistory, inputs, keys, trust, modes, locale = 'zh' }: AppProps) {
   const t = useCallback((zh: string, en: string) => chooseText(locale, zh, en), [locale]);
   const app = useApp();
@@ -598,12 +325,11 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
   const activeSession = useRef(sessionId);
   const knownSubrunReferences = useRef(new Map<string, TuiSubrunReference>());
   const sessionIdentityGeneration = useRef(0);
-  const terminalReceived = useRef(false);
+  const alive = useRef(true);
   activeSession.current = sessionId;
   const [geometry, setGeometry] = useState({ columns: stdout?.columns ?? 80, rows: stdout?.rows ?? 24 });
-  const [rows, setRows] = useState<TranscriptItem[]>([]);
-  const lastTranscriptSequence = useRef(-1);
-  const [live, setLive] = useState({ text: '', reasoning: '' });
+  const { rows, live, setLive, lastTranscriptSequence, terminalReceived, push, clearLive, beginTurn, appendDelta,
+    record: recordEvent, restore: restoreTranscript, appendObserved } = useTranscriptSession(locale, alive);
   const [ask, setAsk] = useState<AskState | null>(null);
   // 一个提问请求包含一至四道题；逐题填写，最后一题提交后统一发送答复。
   const [query, setQuery] = useState<QuestionState | null>(null);
@@ -678,18 +404,6 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
   const ordinaryUndo = useRef<UndoState>(freshUndo());
   const answerUndo = useMemo(() => ({ current: freshUndo() }), [query?.id, sessionId]);
   const undo = query === null ? ordinaryUndo : answerUndo;
-  useEffect(() => {
-    const cell = undo.current;
-    const current = { draft, caret };
-    const previous = cell.before;
-    cell.before = current;
-    if (current.draft === previous.draft) { cell.kind = null; return; }
-    const run = isTypingRun(previous, current);
-    // 连续输入的字符合并为一个撤销单位。
-    if (run && cell.kind === 'insert') return;
-    cell.stack = [...cell.stack.slice(-99), previous];
-    cell.kind = run ? 'insert' : 'text';
-  }, [draft, caret, undo]);
   // 用于替换整份草稿并清空撤销栈，避免撤销到其他会话的输入。
   const resetOrdinaryDraft = useCallback((text: string) => {
     const normalized = text.replace(/\r\n?/g, '\n');
@@ -730,17 +444,9 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
   const mentionWanted = useRef<ReturnType<typeof mentionToken> | typeof NO_TOKEN>(NO_TOKEN);
   const mentionAsked = useRef<ReturnType<typeof mentionToken> | typeof NO_TOKEN>(NO_TOKEN);
   // Ink 结束后禁止继续写入，避免迟到的答复或状态更新触发 `write after end`。
-  const alive = useRef(true);
   useEffect(() => () => {
     alive.current = false;
     navigationOf().invalidate();
-  }, []);
-  const push = useCallback((...added: TranscriptItem[]) => {
-    if (!alive.current) return;
-    for (const row of added) {
-      if (Number.isSafeInteger(row.seq)) lastTranscriptSequence.current = Math.max(lastTranscriptSequence.current, row.seq!);
-    }
-    setRows((current) => [...current, ...added]);
   }, []);
   const reportMcpTrustOutcome = useCallback((owner: string, outcome: TranscriptItem) => {
     if (!alive.current) return;
@@ -895,22 +601,17 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       if (message.notify === 'delta') {
         const delta = isRecord(message.event) ? message.event : undefined;
         const piece = typeof delta?.text === 'string' ? delta.text : '';
-        if (delta?.type === 'text') setLive((current) => ({ ...current, text: current.text + piece }));
-        else if (delta?.type === 'reasoning') setLive((current) => ({ ...current, reasoning: current.reasoning + piece }));
+        if (delta?.type === 'text' || delta?.type === 'reasoning') appendDelta(delta.type, piece);
         return;
       }
       if (message.notify === 'event') {
         if (!isSessionEvent(message.event)) return;
         const event = message.event;
         if (event.kind === 'turn') {
-          terminalReceived.current = true;
           setAsk(null);
           setQuery(null);
         }
-        // 持久化事件到达后，以记录事件替换流式占位内容。
-        if (event.kind === 'assistant') setLive((current) => ({ ...current, text: '' }));
-        if (event.kind === 'reasoning') setLive((current) => ({ ...current, reasoning: '' }));
-        push(...projectRecord(event, locale).map((row) => ({ ...row, seq: event.seq })));
+        recordEvent(event);
         return;
       }
       if (message.notify === 'fault') push({ kind: 'error', text: `${typeof message.code === 'string' ? message.code : 'host_fault'}：${typeof message.detail === 'string' ? message.detail : ''}` });
@@ -940,7 +641,6 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       pickerRequest.current += 1;
       navigationOf().invalidate();
       setPanel(null);
-      const args = isRecord(params.args) ? params.args : {};
       setApprovalExpanded(false);
       setApprovalCursor(0);
       // 新审批从收起态开始：先给主操作，规则选项再按 m 打开。
@@ -951,212 +651,34 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       setExpanded(false);
       // 审批摘要显示操作对象，例如命令、路径、网络地址或 MCP 工具。
       // 写入内容不在摘要行中重复显示；此处显示行数，完整内容可通过 `/show` 查看。
-      const shown = typeof params.command === 'string' ? params.command : typeof args.path === 'string' ? args.path : typeof args.url === 'string' ? args.url : typeof args.server === 'string' ? `mcp:${args.server}/${typeof args.tool === 'string' ? args.tool : ''}` : '';
-      const binding = isRecord(params.scriptBinding) ? params.scriptBinding : undefined;
-      const bindingText = binding === undefined ? '' : `\n\n${chooseText(locale, '脚本审批绑定', 'Script approval binding')}\n${chooseText(locale, '路径', 'Path')}: ${String(binding.path ?? '')}\nSHA-256: ${String(binding.sha256 ?? '')}\n${chooseText(locale, '解释器', 'Interpreter')}: ${String(binding.interpreter ?? '')}\n${chooseText(locale, '工作区', 'Workspace')}: ${String(binding.workspaceRoot ?? '')}\n${chooseText(locale, '权限', 'Permission')}: ${isRecord(binding.permission) ? `${String(binding.permission.profile ?? '')} / ${String(binding.permission.network ?? '')} / ${JSON.stringify(binding.permission.capabilities ?? {})}` : ''}`;
-      const detailsSummary = typeof params.contentBytes === 'number' && typeof params.contentSha256 === 'string'
-        ? chooseText(locale, `内容 ${params.contentBytes} 字节 · SHA-256 ${params.contentSha256}`, `Content ${params.contentBytes} bytes · SHA-256 ${params.contentSha256}`)
-        : typeof params.argumentSha256 === 'string'
-          ? chooseText(locale, `参数 ${params.argumentBytes ?? 0} 字节 · SHA-256 ${params.argumentSha256}`, `Arguments ${params.argumentBytes ?? 0} bytes · SHA-256 ${params.argumentSha256}`)
-          : '';
-      setAsk({
-        id: message.id,
-        tool: params.tool,
-        detail: shown === '' ? JSON.stringify(args) : String(shown),
-        change: changeSummary(params.tool, args, locale),
-        reason: typeof params.reason === 'string' ? params.reason : '',
-        content: `${detailsSummary === '' ? '' : `${detailsSummary}\n\n`}${approvalBody(params.tool, args, locale)}${bindingText}`,
-        // 显示本次判定和执行使用的命令语法及可执行文件。
-        backend: typeof params.shell === 'string' ? `${params.shell} · ${typeof params.executable === 'string' ? params.executable : ''}` : '',
-        rememberable: params.rememberable === true,
-        rememberScopes: Array.isArray(params.rememberScopes)
-          ? params.rememberScopes.filter((scope): scope is McpTrustScope => scope === 'session' || scope === 'project' || scope === 'user')
-          : [],
-        rememberHintKey: params.rememberHintKey === 'file' || params.rememberHintKey === 'command' || params.rememberHintKey === 'mcp' || params.rememberHintKey === 'tool' ? params.rememberHintKey : '',
-        rememberTargetOptions: Array.isArray(params.rememberTargetOptions)
-          ? params.rememberTargetOptions.filter((target): target is 'file' | 'workspace' | 'tool' | 'command' => target === 'file' || target === 'workspace' || target === 'tool' || target === 'command')
-          : [],
-        ...(typeof params.detailsRef === 'string' ? { detailsRef: params.detailsRef } : {}),
-        ...(typeof params.argumentBytes === 'number' ? { argumentBytes: params.argumentBytes } : {}),
-        ...(typeof params.argumentSha256 === 'string' ? { argumentSha256: params.argumentSha256 } : {}),
-        ...(typeof params.identityDigest === 'string' ? { identityDigest: params.identityDigest } : {}),
-        detailsSummary,
-        detailSuffix: bindingText,
-        detailsLoaded: false,
-        detailsLoading: false,
-      });
+      setAsk(toTuiAsk(message.id, params, locale));
     };
-    client.onNotification(onNotification);
-    client.onRequest(onRequest);
+    const stopNotifications = client.onNotification(onNotification);
+    const stopRequests = client.onRequest(onRequest);
     void refreshStatus();
-  }, [client, locale, push, refreshStatus, sessionId]);
+    return () => {
+      stopNotifications();
+      stopRequests();
+    };
+  }, [appendDelta, client, locale, push, recordEvent, refreshStatus, sessionId]);
 
-  useEffect(() => {
-    if (!externalControl) return undefined;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let cursor = 0;
-    let operationId: string | null = null;
-    let gapNotifiedOperationId: string | null = null;
-    let inFlight = false;
-    let lastFailure = '';
-    const projectRoot = info.boundary ?? '';
-    const schedule = (delayMs: number) => {
-      if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(() => { timer = undefined; void poll(); }, delayMs);
-    };
-    // 缺口可能跨越多页：从最新一页开始按 `before` 向更早翻，直到覆盖上次的序号再按时间顺序追加。
-    // 翻到页数上限仍未覆盖时如实提示，不能把没读到的旧记录当作已经补齐。
-    const TRANSCRIPT_PAGE_LIMIT = 50;
-    const refreshTranscript = async () => {
-      const requestedAfter = lastTranscriptSequence.current;
-      const collected = await collectTranscriptPages(async (before) => {
-        const observed = await client.request('session.observe', {
-          projectRoot,
-          sessionId,
-          limit: 400,
-          fullResults: true,
-          ...(before === undefined ? {} : { before }),
-        });
-        return observed.events;
-      }, requestedAfter, TRANSCRIPT_PAGE_LIMIT, () => disposed || activeSession.current !== sessionId);
-      if (disposed || activeSession.current !== sessionId) return;
-      const events = [...collected.pages].reverse().flat();
-      const committedThrough = lastTranscriptSequence.current;
-      const newestObserved = maxTranscriptSequence(events);
-      const responseWasStale = newestObserved < committedThrough;
-      const unseen = appendUnseenTranscript(events, committedThrough, locale);
-      lastTranscriptSequence.current = Math.max(committedThrough, newestObserved);
-      push(...unseen);
-      // 持久记录补齐后，之前流式收到的同一段回答不再是最新状态：留着会让界面显示一份不完整的重复预览。
-      const durableKinds = new Set(unseen.map((item) => item.kind));
-      if (durableKinds.has('assistant') || durableKinds.has('reasoning')) {
-        setLive((current) => ({
-          text: durableKinds.has('assistant') ? '' : current.text,
-          reasoning: durableKinds.has('reasoning') ? '' : current.reasoning,
-        }));
-      }
-      if (!responseWasStale) setExternalModel(externalModelFrom(collected.pages[0] ?? []));
-      if (!responseWasStale && !collected.complete) {
-        push({ kind: 'error', text: t(
-          `外控会话的记录超过 ${TRANSCRIPT_PAGE_LIMIT} 页仍未覆盖上次序号；更早的未读记录可能无法补齐`,
-          `The external transcript gap spans more than ${TRANSCRIPT_PAGE_LIMIT} pages; earlier unseen records may stay incomplete`,
-        ) });
-      }
-    };
-    const poll = async () => {
-      if (disposed || inFlight) return;
-      inFlight = true;
-      let nextDelay = 1_000;
-      try {
-        const snapshot = await client.request('session.control', {
-          projectRoot,
-          sessionId,
-          request: { action: 'status', after: cursor, limit: 50, waitMs: 10_000 },
-        }) as ExternalControlSnapshot;
-        if (disposed || activeSession.current !== sessionId) return;
-        const currentOperationId = snapshot.operationId ?? null;
-        if (currentOperationId !== operationId) {
-          operationId = currentOperationId;
-          cursor = 0;
-          gapNotifiedOperationId = null;
-          setExternalSnapshot(snapshot);
-          nextDelay = 0;
-          return;
-        }
-        setExternalSnapshot(snapshot);
-        setRunning(snapshot.state === 'running');
-        for (const event of snapshot.events) {
-          if (event.kind === 'model.delta' && (event.type === 'text' || event.type === 'reasoning') && typeof event.text === 'string') {
-            setLive((current) => ({ ...current, [event.type as 'text' | 'reasoning']: current[event.type as 'text' | 'reasoning'] + event.text }));
-          }
-          if (event.kind === 'session.event' && typeof event.eventKind === 'string') {
-            if (event.eventKind === 'assistant') setLive((current) => ({ ...current, text: '' }));
-            if (event.eventKind === 'reasoning') setLive((current) => ({ ...current, reasoning: '' }));
-            void refreshTranscript().catch((error: unknown) => push({ kind: 'error', text: t(`外控会话转录读取失败：${errorCode(error) ?? 'session_observe_failed'}`, `Could not refresh external transcript: ${errorCode(error) ?? 'session_observe_failed'}`) }));
-          }
-        }
-        if (snapshot.eventGap) {
-          cursor = Math.max(0, (snapshot.firstAvailableCursor ?? cursor + 1) - 1);
-          if (gapNotifiedOperationId !== operationId) {
-            gapNotifiedOperationId = operationId;
-            push({ kind: 'error', text: t(
-              '外控实时事件出现缺口；正在刷新可用的持久会话记录，未写入记录的流式片段可能缺失。',
-              'External live events have a gap. Persisted Session records are being refreshed; stream chunks not yet written to the Session may be missing.',
-            ) });
-          }
-          void refreshTranscript().catch((error: unknown) => push({ kind: 'error', text: t(`外控会话转录读取失败：${errorCode(error) ?? 'session_observe_failed'}`, `Could not refresh external transcript: ${errorCode(error) ?? 'session_observe_failed'}`) }));
-        }
-        cursor = Math.max(cursor, snapshot.nextCursor);
-        const question = snapshot.pendingInteractions.find((item) => item.type === 'question'
-          && !resolvedExternalInteractions.current.has(item.requestId));
-        if (question !== undefined && Array.isArray(question.details.questions) && question.details.questions.every(isAskQuestion)) {
-          setQuery((current) => current?.external === true && current.id === question.requestId
-            ? current
-            : { id: question.requestId, questions: question.details.questions as AskQuestion[], at: 0, picked: {}, external: true });
-        } else setQuery((current) => current?.external === true ? null : current);
-        const approval = snapshot.pendingInteractions.find((item) => item.type === 'approval'
-          && !resolvedExternalInteractions.current.has(item.requestId));
-        if (approval !== undefined) {
-          const args = isRecord(approval.details.args) ? approval.details.args : {};
-          const shown = typeof approval.details.command === 'string' ? approval.details.command
-            : typeof args.path === 'string' ? args.path
-              : typeof args.url === 'string' ? args.url
-                : typeof args.server === 'string' ? `mcp:${args.server}/${typeof args.tool === 'string' ? args.tool : ''}`
-                  : '';
-          const detailsSummary = typeof approval.details.contentBytes === 'number' && typeof approval.details.contentSha256 === 'string'
-            ? chooseText(locale, `内容 ${approval.details.contentBytes} 字节 · SHA-256 ${approval.details.contentSha256}`, `Content ${approval.details.contentBytes} bytes · SHA-256 ${approval.details.contentSha256}`)
-            : typeof approval.details.argumentSha256 === 'string'
-              ? chooseText(locale, `参数 ${approval.details.argumentBytes ?? 0} 字节 · SHA-256 ${approval.details.argumentSha256}`, `Arguments ${approval.details.argumentBytes ?? 0} bytes · SHA-256 ${approval.details.argumentSha256}`)
-              : '';
-          const approvalTool = typeof approval.details.tool === 'string' ? approval.details.tool : 'unknown';
-          setAsk((current) => current?.external === true && current.id === approval.requestId
-            ? current
-            : {
-                id: approval.requestId,
-                tool: approvalTool,
-                detail: shown === '' ? JSON.stringify(args) : shown,
-                change: changeSummary(approvalTool, args, locale),
-                content: `${detailsSummary === '' ? '' : `${detailsSummary}\n\n`}${approvalBody(approvalTool, args, locale)}`,
-                backend: typeof approval.details.shell === 'string' ? `${approval.details.shell} · ${typeof approval.details.executable === 'string' ? approval.details.executable : ''}` : '',
-                reason: typeof approval.details.reason === 'string' ? approval.details.reason : '',
-                rememberable: approval.details.rememberable === true,
-                rememberScopes: Array.isArray(approval.details.rememberScopes)
-                  ? approval.details.rememberScopes.filter((scope): scope is McpTrustScope => scope === 'session' || scope === 'project' || scope === 'user')
-                  : [],
-                rememberHintKey: approval.details.rememberHintKey === 'file' || approval.details.rememberHintKey === 'command'
-                  || approval.details.rememberHintKey === 'mcp' || approval.details.rememberHintKey === 'tool'
-                  ? approval.details.rememberHintKey
-                  : '',
-                rememberTargetOptions: Array.isArray(approval.details.rememberTargetOptions)
-                  ? approval.details.rememberTargetOptions.filter((target): target is 'file' | 'workspace' | 'tool' | 'command' => target === 'file' || target === 'workspace' || target === 'tool' || target === 'command')
-                  : [],
-                ...(typeof approval.details.detailsRef === 'string' ? { detailsRef: approval.details.detailsRef } : {}),
-                ...(typeof approval.details.argumentBytes === 'number' ? { argumentBytes: approval.details.argumentBytes } : {}),
-                ...(typeof approval.details.argumentSha256 === 'string' ? { argumentSha256: approval.details.argumentSha256 } : {}),
-                ...(typeof approval.details.identityDigest === 'string' ? { identityDigest: approval.details.identityDigest } : {}),
-                detailsSummary,
-                detailsLoaded: false,
-                detailsLoading: false,
-                external: true,
-              });
-        } else setAsk((current) => current?.external === true ? null : current);
-        lastFailure = '';
-        nextDelay = snapshot.state === 'running' ? 0 : 1_000;
-      } catch (error) {
-        const code = errorCode(error) ?? 'external_control_failed';
-        setRunning(false);
-        if (lastFailure !== code) push({ kind: 'error', text: t(`外控会话不可用：${code}`, `External session unavailable: ${code}`) });
-        lastFailure = code;
-        nextDelay = 1_000;
-      } finally {
-        inFlight = false;
-        if (!disposed && timer === undefined) schedule(nextDelay);
-      }
-    };
-    void poll();
-    return () => { disposed = true; if (timer !== undefined) clearTimeout(timer); };
-  }, [client, externalControl, info.boundary, locale, push, sessionId, t]);
+  const dismissExternalPanels = useCallback((forApproval: boolean) => {
+    setPanel(null);
+    setDetail(null);
+    setSessionPicker(null);
+    setSearch(null);
+    setExpanded(false);
+    if (forApproval) {
+      setApprovalExpanded(false);
+      setApprovalCursor(0);
+      setRememberOpen(false);
+    }
+  }, []);
+  useExternalControl({
+    client, enabled: externalControl, projectRoot: info.boundary ?? '', sessionId, activeSession, lastTranscriptSequence,
+    resolvedInteractions: resolvedExternalInteractions, locale, setSnapshot: setExternalSnapshot, setModel: setExternalModel,
+    setLive, setAsk, setQuery, setRunning, appendObserved, dismissPanels: dismissExternalPanels, makeApproval: toTuiAsk, push, t,
+  });
 
   // 终端标题显示模型、项目根和当前会话，切换会话时同步更新。
   // 非交互终端不写标题控制序列，避免污染管道输出。
@@ -1190,8 +712,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
 
   const submit = useCallback(async (text: string) => {
     remember(text);
-    terminalReceived.current = false;
-    setLive({ text: '', reasoning: '' });
+    beginTurn();
     if (externalControl) {
       try {
         const accepted = await client.request('session.control', {
@@ -1222,13 +743,13 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       }
     } finally {
       setAsk(null);
-      setLive({ text: '', reasoning: '' });
+      clearLive();
       // 轮次取消后 Host 会记录未答问题的结果，界面移除对应问题卡片。
       setQuery(null);
       setRunning(false);
       void refreshStatus();
     }
-  }, [client, externalControl, info.boundary, push, refreshStatus, remember, sessionId, t]);
+  }, [beginTurn, clearLive, client, externalControl, info.boundary, push, refreshStatus, remember, sessionId, t, terminalReceived]);
 
   // 按第一个词解析命令，完整保留其余文本作为参数。
   const closePanel = useCallback(() => {
@@ -1576,8 +1097,8 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
     const outcomes = mcpTrustOutcomeRows.current.get(sessionId);
     if (outcomes === undefined) return;
     mcpTrustOutcomeRows.current.delete(sessionId);
-    setRows((current) => [...current, ...outcomes]);
-  }, [mcpTrustOutcomeRevision, sessionId]);
+    push(...outcomes);
+  }, [mcpTrustOutcomeRevision, push, sessionId]);
 
   const closeUnadoptedSession = useCallback(async (targetId: string, owner: string, force = false): Promise<string | undefined> => {
     if (!force && targetId === owner) return undefined;
@@ -1674,9 +1195,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
           setStatus(null);
           setDetail(null);
           setSessionPicker(null);
-          lastTranscriptSequence.current = -1;
-          setRows([]);
-          setLive({ text: '', reasoning: '' });
+          restoreTranscript([]);
           push({ kind: 'meta', text: t(`新会话 ${created.sessionId.slice(0, 8)}`, `New session ${created.sessionId.slice(0, 8)}`) });
         } catch (error) {
           if (sessionNavigationIsCurrent(lease)) {
@@ -1780,9 +1299,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
           setAsk(null);
           setQuery(null);
           setSessionPicker(null);
-          lastTranscriptSequence.current = maxTranscriptSequence(read.events);
-          setRows(transcriptRows(read.events, locale));
-          setLive({ text: '', reasoning: '' });
+          restoreTranscript(read.events);
           setDetail(null);
           const row = listed.sessions.find((item) => item.id === picked.id);
           if (picked.id === owner) void refreshStatus();
@@ -1869,9 +1386,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
             return;
           }
           adopted = true;
-          lastTranscriptSequence.current = maxTranscriptSequence(read.events);
-          setRows(transcriptRows(read.events, locale));
-          setLive({ text: '', reasoning: '' });
+          restoreTranscript(read.events);
           push({ kind: 'meta', text: t('已接管外控会话，后续输入由 TUI 直接提交。', 'External session taken over; new input now runs through this TUI.') });
         } catch (error) {
           if (transferred && alive.current && activeSession.current === owner) {
@@ -1941,7 +1456,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
     if (shellCommands.handle(name)) return;
     if (controlCommands.handle(name, argument)) return;
     push({ kind: 'error', text: t(`未知命令：/${name}（/help 查看）`, `Unknown command: /${name} (/help to browse)`) });
-  }, [app, beginSessionNavigation, capabilityCommands, changePermission, changeThinking, client, closeUnadoptedSession, configCommands, controlCommands, externalControl, finishSessionNavigation, info, infoCommands, integrationCommands, keyOverrides, keybindCommands, keys, locale, presetCommands, push, queue, queuePaused, query, refreshStatus, reportMcpTrustOutcome, resetOrdinaryDraft, resourceCommands, runControlCommands, sessionId, sessionListCommands, sessionMaintenanceCommands, sessionNavigationIsCurrent, shellCommands, status, stdout, subrunCommands, t, trust, openPicker, exitTui, usageCommands, viewCommands]);
+  }, [app, beginSessionNavigation, capabilityCommands, changePermission, changeThinking, client, closeUnadoptedSession, configCommands, controlCommands, externalControl, finishSessionNavigation, info, infoCommands, integrationCommands, keyOverrides, keybindCommands, keys, locale, presetCommands, push, queue, queuePaused, query, refreshStatus, reportMcpTrustOutcome, resetOrdinaryDraft, resourceCommands, restoreTranscript, runControlCommands, sessionId, sessionListCommands, sessionMaintenanceCommands, sessionNavigationIsCurrent, shellCommands, status, stdout, subrunCommands, t, trust, openPicker, exitTui, usageCommands, viewCommands]);
 
   const chooseOption = useCallback((id: string) => {
     const choice = choices.find(item => item.id === id);
@@ -2349,16 +1864,16 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       : externalSnapshot?.state === 'running' ? t('外控 Agent 正在运行', 'External agent is running')
         : t('外控会话已连接 · /takeover 接管', 'External session connected · /takeover to take over');
 
-  useInput((input, key) => {
+  const handlePanelInput = (input: string, key: InkKey): boolean => {
     if (hit('quit', input, key)) {
       exitTui();
-      return;
+      return true;
     }
-    if (panel !== null || sessionPicker !== null && ask === null && query === null) return;
+    if ((panel !== null || sessionPicker !== null) && ask === null && query === null) return true;
     if (ask === null && query === null) {
-      if (hit('model-picker', input, key)) { openPicker('model'); return; }
-      if (hit('mode-picker', input, key)) { openPicker('mode'); return; }
-      if (hit('policy-picker', input, key)) { openPicker('policy'); return; }
+      if (hit('model-picker', input, key)) { openPicker('model'); return true; }
+      if (hit('mode-picker', input, key)) { openPicker('mode'); return true; }
+      if (hit('policy-picker', input, key)) { openPicker('policy'); return true; }
     }
     if (hit('expand-or-history', input, key)) {
       if (ask !== null) {
@@ -2372,38 +1887,41 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
         setDetail(detail === null ? { seq: null, kind: 'transcript', rows: [], cursor: Number.MAX_SAFE_INTEGER, anchor: null, loading: true } : null);
         setExpanded(detail === null);
         if (detail === null) {
-          void client.request('session.read', { sessionId, fullResults: true }).then((read) => {
+          const readPromise = externalControl
+            ? client.request('session.observe', { projectRoot: info.boundary ?? '', sessionId, fullResults: true })
+            : client.request('session.read', { sessionId, fullResults: true });
+          void readPromise.then((read) => {
             if (activeSession.current !== sessionId) return;
-            const complete = read.events.flatMap((event) => projectRecord(event, locale).map((row) => ({ ...row, seq: event.seq })));
+            const complete = transcriptRows(read.events, locale);
             setDetail((current) => current?.kind === 'transcript' ? { ...current, rows: complete, loading: false } : current);
           }, (error) => push({ kind: 'error', text: t(`无法读取完整记录：${error.code ?? error.message}`, `Could not read full conversation: ${error.code ?? error.message}`) }));
         }
       }
-      return;
+      return true;
     }
     if (ask !== null && hit('approval-cancel', input, key)) {
       cancelRound();
-      return;
+      return true;
     }
     if (ask !== null) {
       const target = hit('approval-top', input, key) ? 0 : hit('approval-bottom', input, key) ? approvalLines.length - 1
         : hit('approval-page-up', input, key) ? approvalView.cursor - approvalHeight : hit('approval-page-down', input, key) ? approvalView.cursor + approvalHeight
           : hit('approval-up', input, key) ? approvalView.cursor - 1 : hit('approval-down', input, key) ? approvalView.cursor + 1 : null;
-      if (target !== null) { setApprovalCursor(target); return; }
+      if (target !== null) { setApprovalCursor(target); return true; }
     }
     if (ask !== null && hit('approval-remember', input, key)) {
       if (ask.rememberable) setRememberOpen(!rememberOpen);
-      return;
+      return true;
     }
     if (ask !== null) {
       if (rememberOpen && ask.rememberable && ask.rememberTargetOptions.includes('file') && ask.rememberTargetOptions.includes('workspace') && input.toLowerCase() === 'w') {
         setAsk({ ...ask, rememberTarget: ask.rememberTarget === 'workspace' ? 'file' : 'workspace' });
-        return;
+        return true;
       }
       const option = rememberOpen && /^\d$/u.test(input) ? Number(input) - 2 : -1;
       const rememberScope = ask.rememberable && option >= 0 ? ask.rememberScopes[option] : undefined;
       if (hit('approve', input, key) || ask.rememberable && input === '1' || rememberScope !== undefined) {
-        if (approvalLayout?.canApprove !== true) return;
+        if (approvalLayout?.canApprove !== true) return true;
         const asked = ask;
         setAsk(null);
         const rememberedTarget = asked.rememberTarget ?? asked.rememberTargetOptions[0];
@@ -2453,7 +1971,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
         }
         else client.reply(asked.id, { decision: 'deny' });
       }
-      return;
+      return true;
     }
     if (query !== null && detail === null && search === null
       && (hit('question-page-up', input, key) || hit('question-page-down', input, key))) {
@@ -2461,7 +1979,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
         questionStart + (hit('question-page-up', input, key) ? -questionHeight : questionHeight),
         Math.max(0, questionLines.length - questionHeight),
       )));
-      return;
+      return true;
     }
     // 草稿为空时，左方向键返回上一题并恢复原答案供修改。
     // 草稿非空时保留普通光标移动行为。
@@ -2469,15 +1987,15 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       const back = Math.max(0, query.at - 1);
       resetDraft(query.picked[query.questions[back].id]?.raw ?? '');
       setQuery({ ...query, at: back });
-      return;
+      return true;
     }
     if (detail !== null && ask === null) {
-      if (hit('view-close', input, key)) { setDetail(null); setExpanded(false); return; }
+      if (hit('view-close', input, key)) { setDetail(null); setExpanded(false); return true; }
       if (hit('copy-selection', input, key)) {
         void copyToClipboard(selectedText(viewLines, view.cursor, detail.anchor ?? null)).then((done) => {
           if ('code' in done) push({ kind: 'error', text: t(`复制失败：${done.code}`, `Copy failed: ${done.code}`) });
         });
-        return;
+        return true;
       }
       // Shift+左右方向键扩展选择范围，光标按对应方向移动。
       const marked = hit('mark-up', input, key) || hit('mark-down', input, key);
@@ -2489,196 +2007,22 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
       if (target !== null) {
         const moved = viewportPosition(target, viewLines.length, viewHeight, view.offset);
         setDetail({ ...detail, ...moved, anchor: marked ? detail.anchor ?? view.cursor : null });
-        return;
+        return true;
       }
-      return;
+      return true;
     }
-    // Ctrl+G 使用外部编辑器修改草稿，并通过临时文件传递文本。
-    // 由 Ink 暂停 raw mode 并恢复终端，避免编辑器与界面争用输入。
-    if (hit('editor', input, key)) {
-      if (info.editor === undefined || info.editor === '') {
-        push({ kind: 'error', text: t('请先设置 VISUAL 或 EDITOR 环境变量', 'Set the VISUAL or EDITOR environment variable first') });
-        return;
-      }
-      const editor = info.editor;
-      const editorSession = sessionId;
-      const editorQuestion = query?.id;
-      void (async () => {
-        let outcome: EditorOutcome = { code: 'tui_editor_failed', detail: 'external editor failed' };
-        await app.suspendTerminal(async () => {
-          outcome = await editInExternalEditor(editor, draft);
-        });
-        if (!isEditorText(outcome)) {
-          push({ kind: 'error', text: t(`外部编辑失败：${outcome.code}`, `External editor failed: ${outcome.code}`) });
-          return;
-        }
-        if (!alive.current || activeSession.current !== editorSession || editorQuestion !== undefined && activeQuestion.current !== editorQuestion) return;
-        const normalized = outcome.text.replace(/\r\n?/g, '\n');
-        setDraft(normalized);
-        setCaret(normalized.length);
-      })();
-      return;
-    }
-    if (hit('search-open', input, key) && search === null) {
-      // 开始反向搜索，查询文本初始为空，后续输入逐字符追加。
-      setSearch({ query: '', at: 0 });
-      return;
-    }
-    if (search !== null) {
-      const found = searchHistory(entries, search.query);
-      const cycle = (step: number) => setSearch(found.length === 0 ? search : { ...search, at: (search.at + step + found.length) % found.length });
-      if (hit('search-close', input, key)) {
-        setSearch(null);
-        return;
-      }
-      if (hit('search-pick', input, key)) {
-        const picked = found[search.at];
-        if (picked !== undefined) {
-          setDraft(picked);
-          setCaret(picked.length);
-        }
-        setSearch(null);
-        return;
-      }
-      if (hit('search-up', input, key) || hit('search-cycle', input, key)) {
-        cycle(1);
-        return;
-      }
-      if (hit('search-down', input, key)) {
-        cycle(-1);
-        return;
-      }
-      if (hit('search-back', input, key) || hit('search-back-alt', input, key)) {
-        // 查询文本为空时按退格退出搜索，而不是删除内容。
-        setSearch(search.query === '' ? null : { query: search.query.slice(0, -1), at: 0 });
-        return;
-      }
-      if (input !== '' && !key.ctrl && !key.meta) {
-        setSearch({ query: search.query + input, at: 0 });
-      }
-      return;
-    }
-    // 路径候选打开且有结果时，Enter 用于选择，不发送消息。
-    // 没有候选时 Enter 仍发送当前输入。
-    if (mention !== null && ask === null && query === null && detail === null && sessionPicker === null && search === null) {
-      if (hit('path-close', input, key)) {
-        setHiddenMention(mention.text);
-        setMention(null);
-        return;
-      }
-      const picking = hit('pick-path', input, key) || hit('pick-path-alt', input, key);
-      // 候选查询未完成时，Enter 不选择旧结果，也不发送消息。
-      if (mention.stopped === 'pending' && picking) return;
-      if (mention.paths.length > 0 && picking) {
-        const picked = mention.paths[Math.min(mention.chosen, mention.paths.length - 1)];
-        const merged = insertMention(draft, caret, mention.start, picked);
-        setDraft(merged.draft);
-        setCaret(merged.caret);
-        setHiddenMention('');
-        setMention(null);
-        return;
-      }
-      if (mention.paths.length > 0 && (hit('path-up', input, key) || hit('path-down', input, key))) {
-        const step = hit('path-up', input, key) ? -1 : 1;
-        setMention({ ...mention, chosen: (mention.chosen + step + mention.paths.length) % mention.paths.length });
-        return;
-      }
-    }
-    if (picks.length > 0) {
-      if (hit('complete', input, key)) {
-        const picked = picks[chosen];
-        // 命令有参数提示时，补全后追加空格并将光标留在参数位置。
-        const completed = `/${picked.name}${picked.hint === '' ? '' : ' '}`;
-        setDraft(completed);
-        setCaret(completed.length);
-        setPick(0);
-        return;
-      }
-      if (hit('complete-up', input, key) || hit('complete-down', input, key)) {
-        setPick(hit('complete-up', input, key) ? (chosen === 0 ? picks.length - 1 : chosen - 1) : (chosen + 1) % picks.length);
-        return;
-      }
-      if (hit('complete-close', input, key)) {
-        setDismissedAt(draft);
-        return;
-      }
-    }
-    if (hit('interrupt', input, key)) {
-      if (running) cancelRound();
-      return;
-    }
-    const up = hit('history-up', input, key) || hit('history-up-shift', input, key);
-    const down = hit('history-down', input, key) || hit('history-down-shift', input, key);
-    if (up || down) {
-      if (draft.includes('\n')) {
-        setCaret(moveDraftCaret(draft, caret, up ? 'up' : 'down'));
-        return;
-      }
-      if (entries.length === 0) return;
-      if (historyAt === -1 && up) setHistoryDraft(draft);
-      const next = up ? Math.min(historyAt + 1, entries.length - 1) : Math.max(historyAt - 1, -1);
-      setHistoryAt(next);
-      const recalled = next < 0 ? historyDraft : entries[next];
-      setDraft(recalled);
-      setCaret(recalled.length);
-      return;
-    }
-    if (hit('undo-draft', input, key) || hit('redo-draft', input, key)) {
-      // 撤销和重做使用独立历史栈，允许恢复已撤销的草稿内容。
-      const cell = undo.current;
-      const back = hit('undo-draft', input, key);
-      const target = (back ? cell.stack : cell.future).at(-1);
-      if (target === undefined) return;
-      const current = { draft: cell.before.draft, caret: cell.before.caret };
-      if (back) {
-        cell.stack = cell.stack.slice(0, -1);
-        cell.future = [...cell.future.slice(-99), current];
-      } else {
-        cell.future = cell.future.slice(0, -1);
-        cell.stack = [...cell.stack.slice(-99), current];
-      }
-      cell.kind = null;
-      cell.before = target;
-      setDraft(target.draft);
-      setCaret(target.caret);
-      return;
-    }
-    if (query === null && (hit('queue-recall', input, key) || hit('queue-recall-alt', input, key)) && draft === '' && queue.length > 0) {
-      // 草稿为空时按退格，将队列最后一条收回草稿供修改。
-      setQueue((current) => current.slice(0, -1));
-      const last = queue[queue.length - 1];
-      setDraft(last);
-      setCaret(last.length);
-      return;
-    }
-    if (hit('send', input, key) || hit('newline-alt', input, key)) {
-      if (hit('newline', input, key) || hit('newline-alt', input, key)) {
-        const inserted = draft.slice(0, caret) + '\n' + draft.slice(caret);
-        setDraft(inserted);
-        setCaret(caret + 1);
-        return;
-      }
-      // 问题面板打开时，空回车表示跳过当前题；普通输入状态下不发送空消息。
-      if (draft.trim() !== '' || query !== null) send(draft);
-      return;
-    }
-    const edited = editDraft(draft, caret, input.replace(/\r\n?/g, '\n'), key);
-    setDraft(edited.draft);
-    setCaret(edited.caret);
-  // 仅在交互式终端中启动 Ink；非交互终端使用命令行模式。
-  }, { isActive: interactive });
-
-  // 通过 Ink 的 bracketed paste 通道一次接收整段粘贴内容，不将换行解释为发送或审批按键。
-  usePaste((text) => {
-    if (panel !== null || sessionPicker !== null || ask !== null || detail !== null) return;
-    if (search !== null) {
-      setSearch({ query: search.query + text.replace(/[\r\n\t]+/gu, ' '), at: 0 });
-      return;
-    }
-    const inserted = editDraft(draft, caret, text.replace(/\r\n?/g, '\n'), {});
-    setDraft(inserted.draft);
-    setCaret(inserted.caret);
-  }, { isActive: interactive });
+    return false;
+  };
+  useInputController({
+    interactive, running, answering: query !== null, mayPaste: panel === null && sessionPicker === null && ask === null && detail === null,
+    sessionId, questionId: query?.id, alive, activeSession, activeQuestion, editor: info.editor,
+    draft: { draft, caret, undo, setText: setDraft, setCaret },
+    history: { entries, at: historyAt, savedDraft: historyDraft, search, setAt: setHistoryAt, saveDraft: setHistoryDraft, setSearch },
+    mention: { current: mention, set: setMention, hide: setHiddenMention },
+    completion: { picks, chosen, pick: setPick, dismiss: setDismissedAt },
+    queued: { items: queue, set: setQueue },
+    handlePanelInput, cancelRound, send, push, t,
+  });
 
   const shownModel = externalControl ? externalModel : status?.model ?? info.model;
   const foldedLive = foldText(live.reasoning, expanded, 1);

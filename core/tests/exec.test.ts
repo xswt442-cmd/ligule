@@ -240,7 +240,6 @@ test('managed exec reports and retries script-snapshot cleanup after an interrup
     chmodSync(workspace, 0o700);
     rmSync(workspace, { recursive: true, force: true });
   });
-  const scriptPath = join(workspace, 'interrupt.js');
   let lease!: ManagedExecLease;
   let completionError!: CodedFailure;
   await runManagedNodeScript(workspace, 'interrupt.js',

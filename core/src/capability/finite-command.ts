@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { KernelError } from '../errors.js';
+import type { ToolContext } from '../kernel/kernel.js';
 import type { TaskWork } from '../kernel/task-budget.js';
 import { decode, type ExecControlArguments, type ExecLogSnapshot, type ManagedExecLease } from './exec.js';
 import {
   executionLogEncodedBytes, MAX_EXECUTION_LOG_RAW_BYTES, readExecutionLog, removeExecutionLog, scanExecutionLogs,
   writeExecutionLog, type ExecutionLogReference,
-} from '../session/execution-log.js';
-import type { SessionEvent } from '../session/format.js';
-import { checkedCheckDeclaration, checkedCheckScopeSamples, type CheckDeclaration, type CheckScopeSample } from '../session/checks.js';
+} from '../storage/execution-log.js';
+import type { SessionEvent } from '../session/event-types.js';
+import { checkedCheckDeclaration, checkedCheckScopeSamples, type CheckDeclaration, type CheckScopeSample } from '../checks.js';
 
 const MAX_ACTIVE_PER_RUN = 4;
 const MAX_ACTIVE_PER_SESSION = 8;
@@ -957,7 +958,7 @@ export const execControlTool = {
     if (args.action !== 'wait' && args.waitMs !== undefined) throw new KernelError('exec_control_args_invalid');
     if (args.action !== 'logs' && (args.cursor !== undefined || args.limitBytes !== undefined)) throw new KernelError('exec_control_args_invalid');
   },
-  async run(value: unknown, context: import('../kernel/kernel.js').ToolContext) {
+  async run(value: unknown, context: ToolContext) {
     if (context.execController === undefined) throw new KernelError('exec_control_unavailable');
     return await context.execController.control(value as ExecControlArguments, context);
   },

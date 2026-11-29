@@ -1,6 +1,7 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
+    "tsBuildInfoFile": "../.cache/typescript/core.tsbuildinfo",
     "rootDir": "src",
     "outDir": "dist",
     "composite": true,

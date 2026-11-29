@@ -50,7 +50,7 @@ description = "The word to print as one argument."
 [parameters]
 required = ["word"]
 `,
-  }, async (directory, { tools, diagnostics }) => {
+  }, async (_directory, { tools, diagnostics }) => {
     assert.deepEqual(diagnostics, []);
     assert.equal(tools.length, 1);
     const tool = tools[0];
@@ -87,7 +87,7 @@ type = "string"
 [parameters.properties.label]
 type = "string"
 `,
-  }, async (directory, { tools }) => {
+  }, async (_directory, { tools }) => {
     const tool = tools[0];
     const plain = await runTool(tool, { word: 'hello' });
     assert.deepEqual(plain.text.trim().split(/\s+/u), ['hello'], '可选参数缺省时整位省略');
@@ -106,7 +106,7 @@ test('invalid declarations are reported as diagnostics instead of registering', 
     'bad-schema.toml': "description = \"x\"\ncommand = \"node\"\n[parameters.properties.a]\npattern = '^\\d+$'\n",
     'a.toml': 'description = "same"\ncommand = "node"\n',
     'b.toml': 'name = "a"\ndescription = "same"\ncommand = "node"\n',
-  }, async (directory, { tools, diagnostics }) => {
+  }, async (_directory, { tools, diagnostics }) => {
     assert.equal(tools.length, 1, 'a.toml 合法，其余无效或重名');
     const codes = diagnostics.map((item) => item.code).sort();
     assert.deepEqual(codes, [
@@ -141,7 +141,7 @@ type = "string"
 [parameters]
 required = ["word"]
 `,
-  }, async (directory, { tools }) => {
+  }, async (_directory, { tools }) => {
     // 规则按工具声明的 exec 能力名匹配；通配规则只命合成后的完整命令（引号风格随 Shell），
     // 而不是模型参数对象。auto 档放行未匹配规则的调用。
     const policy = createDecisionChain({
@@ -187,7 +187,7 @@ args = ["{word}"]
 [parameters.properties.word]
 type = "string"
 `,
-  }, async (directory, { tools }) => {
+  }, async (_directory, { tools }) => {
     // 清单按权限过滤：read 声明 access 为 exec，需要 full-access 才出现在清单中。
     const kernel = createKernel({ permission: fullAccess });
     kernel.register({ name: 'read', description: 'Built-in read', parameters: { type: 'object' }, run: () => ({}) });

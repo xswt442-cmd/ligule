@@ -1,6 +1,6 @@
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
-import type { DesktopNotification } from './api.js';
+import type { NotificationRequest } from './api.js';
 
 export const APP_PAGE = 'app://ligule/index.html';
 export const DEV_PAGE = 'http://localhost:5188/';
@@ -27,13 +27,23 @@ export function assertSender(event: IpcMainInvokeEvent, window: BrowserWindow, p
     || !approvedPage(event.senderFrame.url, page)) throw new Error('desktop_sender_rejected');
 }
 
-export function validateFrame(value: unknown): string {
+declare const rendererFrame: unique symbol;
+export type RendererFrame = string & { readonly [rendererFrame]: true };
+
+export function parseFrameObject(text: string): Record<string, unknown> | undefined {
+  let frame: unknown;
+  try { frame = JSON.parse(text); } catch { return undefined; }
+  return frame !== null && typeof frame === 'object' && !Array.isArray(frame)
+    ? frame as Record<string, unknown> : undefined;
+}
+
+export function validateFrame(value: unknown): RendererFrame {
   const text = requiredText(value, MAX_FRAME_BYTES, 'desktop_frame_invalid', false);
   if (text.includes('\n') || text.includes('\r')) throw new Error('desktop_frame_invalid');
-  let frame: unknown;
-  try { frame = JSON.parse(text); } catch { throw new Error('desktop_frame_invalid'); }
-  if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) throw new Error('desktop_frame_invalid');
-  return text;
+  const frame = parseFrameObject(text);
+  if (frame === undefined) throw new Error('desktop_frame_invalid');
+  if (typeof frame.id === 'string' && frame.id.startsWith('desktop-main:')) throw new Error('desktop_ipc_reserved_id');
+  return text as RendererFrame;
 }
 
 export function requiredText(value: unknown, limit: number, error: string, controls = true): string {
@@ -48,28 +58,46 @@ export function validateDefaultName(value: unknown): string {
   return name;
 }
 
+export interface DesktopNotification {
+  title: string;
+  body: string;
+  target: string;
+  openLabel: string;
+}
+
+const NOTIFICATION_LABELS: Record<NotificationRequest['kind'], readonly [string, string]> = {
+  question: ['需要你的回答', 'Your answer is needed'],
+  approval: ['有操作等待审批', 'An action needs approval'],
+  completed: ['本轮已完成', 'Turn completed'],
+  failed: ['本轮运行失败', 'Turn failed'],
+  disconnected: ['连接已中断', 'Connection interrupted'],
+};
+
 export function validateNotification(value: unknown): DesktopNotification {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('desktop_notification_invalid');
   const item = value as Record<string, unknown>;
-  if (Object.keys(item).length !== 4 || Object.keys(item).some(key => !['title', 'body', 'target', 'openLabel'].includes(key))) throw new Error('desktop_notification_invalid');
-  const title = requiredText(item.title, 256, 'desktop_notification_invalid');
-  const body = requiredText(item.body, 1024, 'desktop_notification_invalid');
-  const openLabel = requiredText(item.openLabel, 64, 'desktop_notification_invalid');
-  if (title !== 'ligule' || !['打开会话', 'Open conversation'].includes(openLabel)) throw new Error('desktop_notification_invalid');
-  const labels = ['需要你的回答', '有操作等待审批', '本轮已完成', '本轮运行失败', '连接已中断', 'Your answer is needed', 'An action needs approval', 'Turn completed', 'Turn failed', 'Connection interrupted'];
-  if (!labels.some(label => body === label || (body.endsWith(` · ${label}`) && body.length - label.length <= 123))) throw new Error('desktop_notification_invalid');
-  if (typeof item.target !== 'string' || Buffer.byteLength(item.target) > 16 * 1024) throw new Error('desktop_notification_invalid');
-  if (item.target !== '') {
-    let target: unknown;
-    try { target = JSON.parse(item.target); } catch { throw new Error('desktop_notification_invalid'); }
-    if (target === null || typeof target !== 'object' || Array.isArray(target)) throw new Error('desktop_notification_invalid');
-    const fields = target as Record<string, unknown>;
+  if (Object.keys(item).length !== 4 || !['kind', 'sessionName', 'target', 'locale'].every(key => Object.hasOwn(item, key))
+    || typeof item.kind !== 'string' || !Object.hasOwn(NOTIFICATION_LABELS, item.kind)
+    || typeof item.sessionName !== 'string' || item.sessionName.length > 120 || /[\u0000-\u001f\u007f]/u.test(item.sessionName)
+    || (item.locale !== 'zh' && item.locale !== 'en')) throw new Error('desktop_notification_invalid');
+  let target = '';
+  if (item.target !== null) {
+    if (typeof item.target !== 'object' || Array.isArray(item.target)) throw new Error('desktop_notification_invalid');
+    const fields = item.target as Record<string, unknown>;
     if (Object.keys(fields).length !== 2 || typeof fields.sessionId !== 'string'
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(fields.sessionId)
       || typeof fields.projectRoot !== 'string' || (fields.projectRoot !== '' && !isAbsolute(fields.projectRoot))
       || /[\u0000-\u001f\u007f]/u.test(fields.projectRoot)) throw new Error('desktop_notification_invalid');
+    target = JSON.stringify({ sessionId: fields.sessionId, projectRoot: fields.projectRoot });
+    if (Buffer.byteLength(target) > 16 * 1024) throw new Error('desktop_notification_invalid');
   }
-  return { title, body, target: item.target, openLabel };
+  const label = NOTIFICATION_LABELS[item.kind as NotificationRequest['kind']][item.locale === 'zh' ? 0 : 1];
+  return {
+    title: 'ligule',
+    body: item.sessionName === '' ? label : `${item.sessionName} · ${label}`,
+    target,
+    openLabel: item.locale === 'zh' ? '打开会话' : 'Open conversation',
+  };
 }
 
 export function resourcePath(root: string, address: string): string {

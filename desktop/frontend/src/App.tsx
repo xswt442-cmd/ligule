@@ -1,32 +1,23 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import { type FlatIndexLocationWithAlign, type VirtuosoHandle } from 'react-virtuoso';
 import { code, createClient, type Client, type Transport } from './protocol';
-import { ApprovalCard, type Ask } from './components/ApprovalCard';
-import { QuestionCard, type QuestionAsk, type QuestionDrafts } from './components/QuestionCard';
+import { ApprovalCard } from './components/ApprovalCard';
+import { QuestionCard, type QuestionDrafts } from './components/QuestionCard';
 import { Icon } from './components/Icon';
-import { SettingsDialog, type SettingsSectionId } from './components/Settings';
-import { BranchPanel } from './components/BranchPanel';
+import type { SettingsSectionId } from './components/Settings';
 import { WorkbenchDock } from './components/WorkbenchDock';
 import { ProjectFilesPanel } from './components/ProjectFilesPanel';
-import { ProjectFileView } from './components/ProjectFileView';
 import { ProjectGitPanel } from './components/ProjectGitPanel';
-import { DeliveryPanel, ArtifactDetailPanel, CheckDetailPanel } from './components/DeliveryPanel';
 import { SideSessionPanel } from './components/SideSessionPanel';
 import { HoldSheet } from './components/HoldSheet';
 import { QuitSheet } from './components/QuitSheet';
-import { holdReasons, report as reportEdit, type EditGate } from './edit-gate';
-import { approvalDisplaySession, approvalSession, toApprovalAsk, type ApprovalRequestParams } from './approval-request';
 import { reopenSessionWriter } from './session-reopen';
 import { requestIsCurrent, type RequestIdentity } from './request-identity';
-import { blockedSessions, type QuitInput, type QuitRow } from './quit';
 import { SessionRail } from './components/SessionRail';
 import type { SearchHit } from './components/rail/types';
 import { createCallOf, type WorkspaceRoster } from './rail';
 import { SessionActions } from './components/SessionActions';
-import { DiagnosticsPanel } from './components/DiagnosticsPanel';
-import { ExportPanel } from './components/ExportPanel';
-import { HelpPanel } from './components/HelpPanel';
 import { UsageMeter } from './components/UsageMeter';
 import { BrowserControl } from './components/BrowserControl';
 import { TranscriptViewport, FIRST_INDEX, streamAnchor } from './components/TranscriptViewport';
@@ -37,27 +28,40 @@ import { insertMention, mentionToken } from './mentions';
 import type { ModelSelection } from './model-catalog';
 import { thinkingRequest } from './thinking-request';
 import { createSlotRegistry, SLOTS, type Panel } from './slots';
-import { appendProjectedRecords, changeBody, changeOf, metaRow, projectRecord, questionEcho, shownIn, type Record_, type Row } from './rows';
+import { appendProjectedRecords, metaRow, projectRecord, shownIn, type Record_, type Row } from './rows';
 import { taskSummaryLabelOf, taskSummaryOf, type Status } from './status';
-import { loadSettings, mergeQueueIntoDraft, readSettings, saveSettings, saveWorkbenchSettings, updateSettings, type Settings } from './settings';
+import { loadSettings, mergeQueueIntoDraft, readSettings, saveSettings, type Settings } from './settings';
 import { addWorkbenchCommand, closeWorkbenchCommand, closeWorkbenchTab, openWorkbenchResource, registerWorkbenchCommand, registerWorkbenchResource, selectWorkbenchCommand,
-  selectWorkbenchTab, updateWorkbenchFileDraft, workbenchStateFrom,
-  type WorkbenchCommandReference, type WorkbenchFileDraft, type WorkbenchResource } from './workbench';
+  selectWorkbenchTab,
+  type WorkbenchCommandReference, type WorkbenchResource } from './workbench';
+import { useWorkbenchController } from './use-workbench-controller';
 import { LocaleProvider, localeOf } from './locale';
-import { notificationOf, notificationTarget, type NotificationKind, type NotificationTarget } from './notifications';
-import { SessionStreamBuffer } from './session-stream';
-import { SessionWindow, olderRecoveryPage } from './session-window';
+import { useNotifications } from './use-notifications';
+import { useApprovalsAndQuestions } from './use-approvals-and-questions';
+import { useQuitGate } from './use-quit-gate';
+import { RENDER_WINDOW, useHostSession } from './use-host-session';
 import { observeExternalSession } from './external-session-observation';
 import { clearExternalSessionDraftIfCurrent, externalSessionDraftFor, externalSessionDraftRevisionFor, updateExternalSessionDrafts, type ExternalSessionDrafts } from './external-session-drafts';
-import { clearSessionDraftIfCurrent, sessionDraftRevisionFor, updateSessionDraftRevision, type SessionDraftRevisions } from './session-draft-revisions';
+import { useSessionQueuesAndDrafts } from './use-session-queues-and-drafts';
 import { Composer } from './components/Composer';
 import { CommandWorkspace } from './components/CommandWorkspace';
 import { SideChatDialog } from './components/SideChatDialog';
 import { useSideChat } from './use-side-chat';
-import { ExternalSessionComposer, ExternalSessionControlPanel } from './components/ExternalSessionControlPanel';
 import type { MentionState } from './mentions';
 import type { PermissionConfirmations, PermissionTarget } from './permission-control';
 import { object } from './guards.ts';
+
+const SettingsDialog = lazy(() => import('./components/Settings').then(module => ({ default: module.SettingsDialog })));
+const BranchPanel = lazy(() => import('./components/BranchPanel').then(module => ({ default: module.BranchPanel })));
+const ProjectFileView = lazy(() => import('./components/ProjectFileView').then(module => ({ default: module.ProjectFileView })));
+const DeliveryPanel = lazy(() => import('./components/DeliveryPanel').then(module => ({ default: module.DeliveryPanel })));
+const ArtifactDetailPanel = lazy(() => import('./components/DeliveryPanel').then(module => ({ default: module.ArtifactDetailPanel })));
+const CheckDetailPanel = lazy(() => import('./components/DeliveryPanel').then(module => ({ default: module.CheckDetailPanel })));
+const DiagnosticsPanel = lazy(() => import('./components/DiagnosticsPanel').then(module => ({ default: module.DiagnosticsPanel })));
+const ExportPanel = lazy(() => import('./components/ExportPanel').then(module => ({ default: module.ExportPanel })));
+const HelpPanel = lazy(() => import('./components/HelpPanel').then(module => ({ default: module.HelpPanel })));
+const ExternalSessionControlPanel = lazy(() => import('./components/ExternalSessionControlPanel').then(module => ({ default: module.ExternalSessionControlPanel })));
+const ExternalSessionComposer = lazy(() => import('./components/ExternalSessionControlPanel').then(module => ({ default: module.ExternalSessionComposer })));
 
 // 流式输出显示在已落盘记录之后，并保持固定 ID，避免每个增量都重建行并丢失展开状态。
 const LIVE_REASONING: Row = { id: -2, kind: 'reasoning', text: '' };
@@ -136,7 +140,6 @@ function modelViewTargetLabel(target: ModelViewTarget, t: (chinese: string, engl
 }
 
 // 每次向前读取一页事件；打开会话时先取最近页，再按游标读取更早记录。
-const RENDER_WINDOW = 400;
 type PanelProps = {
   client: Client;
   status: Status | null;
@@ -210,7 +213,7 @@ async function registerShellWorkspace(getDirectory: () => Promise<string>, clien
 const menuPanels: Panel<PanelProps>[] = [
   {
     id: 'panel.delivery',
-    title: '交付',
+    title: ['交付', 'Deliveries'],
     view: ({ client, sessionId, projectRoot, status, hostRevision, openProjectFile, openProjectGit, openArtifact, openCheck, openDiagnostics, openHit }) => (
       <DeliveryPanel client={client} sessionId={sessionId} projectRoot={projectRoot} status={status} hostRevision={hostRevision}
         onOpenFile={path => openProjectFile(projectRoot, path)}
@@ -221,24 +224,23 @@ const menuPanels: Panel<PanelProps>[] = [
   },
   {
     id: 'panel.diagnostics',
-    title: '诊断',
+    title: ['诊断', 'Diagnostics'],
     view: ({ client, sessionId, status, counts, waiting, link, logs, onReconnect }) => <DiagnosticsPanel client={client} sessionId={sessionId} status={status} counts={counts} waiting={waiting} link={link} logs={logs} onReconnect={onReconnect} />,
   },
   {
     id: 'panel.branch',
-    title: '派生支线',
+    title: ['派生支线', 'Subtasks'],
     view: ({ client, sessionId, status, settings }) => <BranchPanel client={client} sessionId={sessionId}
       activeRunId={status?.activeRunId ?? null} runStatusKnown={status !== null} verbosity={settings.verbosity} />,
   },
   {
     id: 'panel.export',
-    title: '导出全文',
+    title: ['导出全文', 'Export transcript'],
     view: ({ client, sessionId }) => <ExportPanel client={client} sessionId={sessionId} />,
   },
   {
     id: 'panel.help',
-    title: '使用手册',
-    // 直接显示随包的使用手册内容，不读取磁盘或请求网络；该面板与当前会话无关。
+    title: ['使用手册', 'User guide'],
     view: () => <HelpPanel />,
   },
 ];
@@ -247,7 +249,7 @@ const menuPanels: Panel<PanelProps>[] = [
 const railPanels: Panel<PanelProps>[] = [
   {
     id: 'rail.sessions',
-    title: '会话',
+    title: ['会话', 'Conversations'],
     view: ({ client, sessionId, openSession, openHit, sessionsRevision, runningIds, unread, projects, onProjects, createIn, settings, patch }) => (
       <SessionRail client={client} current={sessionId} onOpen={openSession} onOpenHit={openHit} revision={sessionsRevision} running={runningIds} unread={unread} projects={projects} hidden={settings.hiddenProjects} onHidden={(hiddenProjects) => patch({ hiddenProjects })} onProjects={onProjects} onCreate={createIn} />
     ),
@@ -256,6 +258,7 @@ const railPanels: Panel<PanelProps>[] = [
 
 export function App({ transport }: { transport: Transport }) {
   const client = useMemo(() => createClient(transport), [transport]);
+  useLayoutEffect(() => client.connect(), [client]);
   const registry = useMemo(() => {
     const created = createSlotRegistry<PanelProps>(SLOTS);
     for (const panel of menuPanels) created.register('rail.menu', panel);
@@ -269,53 +272,22 @@ export function App({ transport }: { transport: Transport }) {
   const creating = useRef(false);
   const newParameters = useRef<ReturnType<typeof createCallOf>>({});
   const booted = useRef(false);
-  const [rows, setRows] = useState<Row[]>([]);
-  const [live, setLive] = useState({ text: '', reasoning: '' });
-  // 按会话分别保存流式片段；切回后台会话时可先显示尚未落盘的输出。
-  const liveStreamRef = useRef<SessionStreamBuffer | null>(null);
-  if (liveStreamRef.current === null) liveStreamRef.current = new SessionStreamBuffer();
-  const liveBySession = liveStreamRef.current;
-  // 已应用的记录序号；打开会话期间收到的记录先缓存在这里，等快照落定后再按序应用。
-  const sessionWindowRef = useRef<SessionWindow<Record_> | null>(null);
-  if (sessionWindowRef.current === null) sessionWindowRef.current = new SessionWindow<Record_>();
-  const sessionWindow = sessionWindowRef.current;
-  const pendingRecords = useRef<Record_[] | null>(null);
-  const appendRecord = useCallback((record: Record_) => {
-    if (record?.kind === 'assistant') {
-      for (const call of record.toolCalls ?? []) dispatchAt.current.set(call.id, Date.now());
-    }
-    // 事件不保存逐条计时；运行时长由界面在轮次进行期间测量。
-    const started = record?.kind === 'tool' && record.callId !== undefined ? dispatchAt.current.get(record.callId) : undefined;
-    if (started !== undefined && record?.callId !== undefined) dispatchAt.current.delete(record.callId);
-    const added = projectRecord(record, started === undefined ? {} : { startedAt: started });
-    if (added.length > 0) setRows((current) => [...current, ...added]);
-  }, []);
+  const active = useRef<string | null>(null);
+  const { rows, setRows, live, setLive, openRequest, receiveDelta, receiveRecord, settleStream, clearStream,
+    beginOpen, invalidateOpen, abandonOpen, readPage, readInitial, readThrough, finishOpen } = useHostSession(client, active);
   const acceptExternalDelta = useCallback((kind: 'text' | 'reasoning', text: string) => {
-    const held = liveBySession.append(sessionId ?? '', kind, text);
-    if (held !== null && sessionId !== null) setLive(held);
-  }, [liveBySession, sessionId]);
+    if (sessionId !== null) receiveDelta(sessionId, kind, text);
+  }, [receiveDelta, sessionId]);
   const settleExternalEvent = useCallback((kind: string) => {
-    if (sessionId === null) return;
-    const held = liveBySession.settle(sessionId, kind);
-    setLive(held);
-  }, [liveBySession, sessionId]);
+    if (sessionId !== null) settleStream(sessionId, kind);
+  }, [sessionId, settleStream]);
   const terminalBySession = useRef(new Map<string, number>());
-  // 同一会话的待答问题按顺序排队，一次显示一个。
-  const [asks, setAsks] = useState<Ask[]>([]);
-  // 保存每个会话剩余的待答问题数，供轮次结束处理使用；在渲染后同步以避免读取旧状态。
-  const asksLeft = useRef<Ask[]>([]);
-  useEffect(() => { asksLeft.current = asks; }, [asks]);
-  // 提问和审批使用不同卡片与请求流程：审批决定是否允许操作，提问收集用户信息。
-  const [queries, setQueries] = useState<QuestionAsk[]>([]);
-  // 轮次结束时需要知道该会话剩余问题数和用户已输入的答案。
-  const queriesLeft = useRef<QuestionAsk[]>([]);
-  useEffect(() => { queriesLeft.current = queries; }, [queries]);
-  // 暂存卡片中的答案；卡片关闭后将问题和答案写入转录，并禁止重复提交。
-  const questionDrafts = useRef(new Map<string, QuestionDrafts>());
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const {
+    asks, queries, questionDrafts, receive: receiveInteraction, keepQuestionDraft, takeEchoes, outstandingApprovals,
+    dropAsksOf, dropQueriesOf, resetInteractions, loadApprovalDetails, answer, answerQuestion,
+  } = useApprovalsAndQuestions(client, sessionId, active, composerRef, setRows);
   const externalQuestionDrafts = useRef(new Map<string, Map<string, QuestionDrafts>>());
-  // 会话不在前台时暂存其问题和答案，等重新打开该会话时再写入记录。
-  const pendingEchoes = useRef(new Map<string, Array<{ zh: string; en: string }>>());
-  const keepQuestionDraft = useCallback((id: string, drafts: QuestionDrafts) => { questionDrafts.current.set(id, drafts); }, []);
   const getExternalQuestionDraft = useCallback((owner: string, id: string) => externalQuestionDrafts.current.get(owner)?.get(id), []);
   const keepExternalQuestionDraft = useCallback((owner: string, id: string, drafts: QuestionDrafts | null) => {
     const sessionDrafts = externalQuestionDrafts.current.get(owner);
@@ -357,7 +329,6 @@ export function App({ transport }: { transport: Transport }) {
   const [newSessionPolicy, setNewSessionPolicy] = useState<PolicySelection | null>(null);
   const [newSessionPermission, setNewSessionPermission] = useState<PermissionTarget>(DEFAULT_NEW_SESSION_PERMISSION);
   const [newSessionPermissionConfirmations, setNewSessionPermissionConfirmations] = useState<PermissionConfirmations>(NO_PERMISSION_CONFIRMATIONS);
-  const [draft, setDraftState] = useState('');
   const [caret, setCaret] = useState(0);
   // `@` 路径候选由 Host 提供，前端不扫描项目目录。
   const [mention, setMention] = useState<MentionState | null>(null);
@@ -367,31 +338,27 @@ export function App({ transport }: { transport: Transport }) {
   const mentionAsked = useRef(NO_TOKEN);
   // 从会话记录首行读取草稿和队列所属的项目身份；保存失败时只提示一次。
   const [projectRoot, setProjectRoot] = useState('');
-  // 当前草稿所属的会话。打开会话时，需等恢复请求完成后再保存草稿，避免把旧草稿写入新会话。
-  const [inputOwner, setInputOwner] = useState<string | null>(null);
   const [readOnlySessionId, setReadOnlySessionId] = useState<string | null>(null);
   const [writerLockNoticeSessionId, setWriterLockNoticeSessionId] = useState<string | null>(null);
   const [sessionWriterActive, setSessionWriterActive] = useState(false);
   const [externalControlSessionId, setExternalControlSessionId] = useState<string | null>(null);
   const [externalSessionDrafts, setExternalSessionDrafts] = useState<ExternalSessionDrafts>(() => new Map());
-  const saveWarned = useRef(false);
   // Host 重连期间暂停发送队列，也不触发轮次结束后的自动发送。
   const reconnecting = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  // 右侧面板存在未保存编辑或进行中的写入时，关闭或切换前先确认。
-  const [dockGate, setDockGate] = useState<EditGate>({});
-  const [dockHold, setDockHold] = useState<{ reasons: string[]; go: () => void } | null>(null);
-  const reportDock = useCallback((reason: string) => setDockGate((now) => reportEdit(now, 'dock', reason)), []);
-  const leaveDock = useCallback((go: () => void) => {
-    const reasons = holdReasons(dockGate);
-    if (reasons.length === 0) go();
-    else setDockHold({ reasons, go });
-  }, [dockGate]);
   const [settings, setSettings] = useState(readSettings);
-  const workbenchRef = useRef(settings.workbench);
-  const workbenchEditRevision = useRef(0);
-  const workbenchDraftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [workbenchError, setWorkbenchError] = useState<string | null>(null);
+  const prefsSettled = useRef<Promise<void>>(Promise.resolve());
+  const [prefsFailure, setPrefsFailure] = useState<string | null>(null);
+  const [prefsDetails, setPrefsDetails] = useState('');
+  const reportSaveFailure = useCallback((error: unknown) => {
+    setPrefsFailure(code(error));
+    setPrefsDetails(error instanceof Error ? error.message : String(error));
+  }, []);
+  const {
+    workbench: workbenchRef, reasons: dockEdits, hold: dockHold, setHold: setDockHold,
+    error: workbenchError, setError: setWorkbenchError, reportDock, leaveDock, applyWorkbenchState,
+    updateProjectFileDraft, adoptWorkbench,
+  } = useWorkbenchController(client, settings.workbench, prefsSettled, setSettings, reportSaveFailure);
   const activeWorkbenchTab = settings.workbench.tabs.find(tab => tab.key === settings.workbench.activeKey) ?? null;
   const activePanelId = activeWorkbenchTab?.resource.kind === 'panel' ? activeWorkbenchTab.resource.panelId : null;
   const panel = activePanelId === null ? null : menuPanels.find(item => item.id === activePanelId) ?? null;
@@ -418,53 +385,30 @@ export function App({ transport }: { transport: Transport }) {
   const fallbackCallsLabel = taskSummary === null
     ? ` · ${progress?.modelCalls ?? 0} ${t('次模型调用', 'model calls')}` : '';
   const progressLabel = `${progressPhase || t('运行中', 'Running')} · ${progressIdleSeconds}${t('秒无新进展', 's without progress')}${fallbackCallsLabel} · ${progress?.toolCalls ?? 0} ${t('个工具调用', 'tool calls')}${status?.outputTokens === null || status?.outputTokens === undefined ? '' : ` · ${status.outputTokens} ${t('个输出token', 'output tokens')}`}${taskLabel}`;
-  const panelTitle = useCallback((item: Panel<PanelProps>) => {
-    const titles: Record<string, [string, string]> = {
-      'panel.delivery': ['交付', 'Deliveries'],
-      'panel.diagnostics': ['诊断', 'Diagnostics'],
-      'panel.branch': ['派生支线', 'Subtasks'],
-      'panel.export': ['导出全文', 'Export transcript'],
-      'panel.help': ['使用手册', 'User guide'],
-      'rail.sessions': ['会话', 'Conversations'],
-    };
-    const title = titles[item.id];
-    return title === undefined ? item.title : t(title[0], title[1]);
-  }, [t]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelCatalogRevision, setModelCatalogRevision] = useState(0);
   const settingsEdits = useRef<string[]>([]);
   const reportSettingsEdits = useCallback((reasons: string[]) => { settingsEdits.current = reasons; }, []);
-  const dockEdits = useRef<string[]>([]);
-  dockEdits.current = holdReasons(dockGate);
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general');
   const openModelSettings = useCallback(() => { setSettingsSection('model'); setSettingsOpen(true); }, []);
   const openSecuritySettings = useCallback(() => { setSettingsSection('security'); setSettingsOpen(true); }, []);
-  const [notificationProblem, setNotificationProblem] = useState<string | null>(null);
   const [diagnosticLogs, setDiagnosticLogs] = useState<string[]>([]);
-  const [notificationDestination, setNotificationDestination] = useState<NotificationTarget | null>(null);
-  const notificationSessions = useRef(new Map<string, { root: string; name: string }>());
-  const notificationNow = useRef({ preferences: settings.notifications, language });
-  notificationNow.current = { preferences: settings.notifications, language };
-  const notificationReady = useRef<Promise<unknown>>(Promise.resolve());
-  const notify = useCallback((kind: NotificationKind, own?: string, root = '') => {
-    const bridge = transport.notifications;
-    const { preferences, language: currentLanguage } = notificationNow.current;
-    if (bridge === undefined || !preferences.enabled || !preferences[kind]) return;
-    const known = own === undefined ? undefined : notificationSessions.current.get(own);
-    const target = own === undefined ? undefined : { sessionId: own, projectRoot: known?.root ?? root };
-    void notificationReady.current.then(async () => {
-      if (!await bridge.permission()) throw new Error('notification_permission_not_granted');
-      const latest = notificationNow.current.preferences;
-      if (!latest.enabled || !latest[kind]) return;
-      await bridge.show(notificationOf(kind, currentLanguage, target, known?.name ?? ''));
-    }).catch(error => setNotificationProblem(code(error)));
-  }, [transport]);
-  // 仅当退出会影响活动会话时显示确认对话框。
-  const [quitRows, setQuitRows] = useState<QuitRow[]>([]);
-  const [quitHold, setQuitHold] = useState<string[] | null>(null);
-  const quitting = useRef(false);
-  const [closing, setClosing] = useState(false);
+  const reportTrayFailure = useCallback((message: string) => {
+    setDiagnosticLogs(current => [...current, message].slice(-50));
+  }, []);
+  const {
+    problem: notificationProblem, setProblem: setNotificationProblem,
+    destination: notificationDestination, setDestination: setNotificationDestination, sessions: notificationSessions, notify,
+  } = useNotifications(transport.notifications, settings.notifications, language, asks.length + queries.length, runningIds.length, reportTrayFailure);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const {
+    draft, setDraft, inputOwner, setInputOwner, queue, queues, patchQueue, saveWarned, saveBackgroundDraft,
+    restoreInputs, pendingDraft, forgetPending, localDraft, captureSubmission, finishSubmission, persistInputs,
+  } = useSessionQueuesAndDrafts({
+    client, projectRoot, sessionId, readOnlySessionId, settings, settingsReady, setSettings,
+    sessions: notificationSessions, active,
+  });
   // 当前会话的模式和策略面板由顶栏对应按钮打开。
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const [reading, setReading] = useState(false);
@@ -481,16 +425,6 @@ export function App({ transport }: { transport: Transport }) {
   // 输入历史由 Host 在共享文件中维护；界面使用 `-1` 表示当前未发送草稿。
   const [history, setHistory] = useState<string[]>([]);
   const [walk, setWalk] = useState(-1);
-  // 运行期间的新输入按会话保存在前端队列中；取消后暂停，等待用户明确继续。
-  const [queues, setQueues] = useState<Record<string, { items: string[]; paused: boolean }>>({});
-  const queue = readOnlySessionId === sessionId ? { items: [] as string[], paused: false }
-    : queues[sessionId ?? ''] ?? { items: [] as string[], paused: false };
-  const patchQueue = useCallback((own: string, next: (current: { items: string[]; paused: boolean }) => { items: string[]; paused: boolean }) => {
-    setQueues((current) => ({ ...current, [own]: next(current[own] ?? { items: [], paused: false }) }));
-  }, []);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  // 当前前台会话 ID，与会话打开状态同步更新；后台会话的响应不得覆盖前台状态。
-  const active = useRef<string | null>(null);
   const updateExternalControlAvailability = useCallback((owner: string, available: boolean) => {
     if (active.current !== owner) return;
     setExternalControlSessionId(available ? owner : null);
@@ -517,13 +451,9 @@ export function App({ transport }: { transport: Transport }) {
   const anchors = useRef(new Map<string, number>());
   // 标记当前读取请求所属会话，切换会话后丢弃过期响应。
   const opening = useRef<string | null>(null);
-  // 每次打开会话都生成新的请求编号，避免 A→B→A 时旧请求释放新请求的输入保护。
-  const openRequest = useRef(0);
   const renderedSessionRequest: RequestIdentity = { scope: sessionId, generation: openRequest.current };
   // 短暂高亮定位目标，帮助用户在长转录中确认跳转位置。
   const [flash, setFlash] = useState<number | null>(null);
-  // 按调用 ID 记录派发时间，用于计算工具运行耗时。
-  const dispatchAt = useRef(new Map<string, number>());
   // 记录 Host 连接状态；null 表示连接正常，其他值是 Host 返回的错误信息。
   const [link, setLink] = useState<string | null>(null);
   const connectionLost = useRef(false);
@@ -536,90 +466,7 @@ export function App({ transport }: { transport: Transport }) {
     );
   }, [client]);
 
-  // 桌面偏好以应用数据根中的文档为准，打开窗口时从 Host 读取。
-  // 只有该文档不存在且 WebView 缓存仍有内容时，才将缓存迁入数据根。
-  // 读取完成前不保存默认值，避免覆盖已有草稿或队列。
-  const prefsSettled = useRef<Promise<void>>(Promise.resolve());
-  const [settingsReady, setSettingsReady] = useState(false);
-  const unsavedInputs = useRef(new Map<string, { root: string; id: string; draft?: string; items?: string[] }>());
-  const draftRevisions = useRef<SessionDraftRevisions>(new Map());
-  const draftState = useRef(draft);
-  draftState.current = draft;
-  const draftOwnerState = useRef({ root: projectRoot, id: inputOwner ?? sessionId ?? '$new' });
-  draftOwnerState.current = {
-    root: projectRoot || notificationSessions.current.get(inputOwner ?? sessionId ?? '$new')?.root || '',
-    id: inputOwner ?? sessionId ?? '$new',
-  };
-  const inputOwnerState = useRef(inputOwner);
-  inputOwnerState.current = inputOwner;
-  const setDraft = useCallback((
-    update: string | ((current: string) => string),
-    owner: { root: string; id: string } | null = draftOwnerState.current,
-  ) => {
-    const previous = draftState.current;
-    const next = typeof update === 'function' ? update(previous) : update;
-    if (next !== previous && owner !== null) {
-      const key = JSON.stringify([owner.root, owner.id]);
-      draftRevisions.current = updateSessionDraftRevision(draftRevisions.current, key, next);
-      unsavedInputs.current.set(key, {
-        ...unsavedInputs.current.get(key), root: owner.root, id: owner.id, draft: next,
-      });
-    }
-    draftState.current = next;
-    setDraftState(next);
-  }, []);
-  // 只为后台会话保存草稿，不替换当前输入框。
-  const saveBackgroundDraft = useCallback((text: string, owner: { root: string; id: string }) => {
-    const key = JSON.stringify([owner.root, owner.id]);
-    draftRevisions.current = updateSessionDraftRevision(draftRevisions.current, key, text);
-    unsavedInputs.current.set(key, {
-      ...unsavedInputs.current.get(key), root: owner.root, id: owner.id, draft: text,
-    });
-  }, []);
-  const [prefsFailure, setPrefsFailure] = useState<string | null>(null);
-  const [prefsDetails, setPrefsDetails] = useState('');
   const [prefsRevision, setPrefsRevision] = useState(0);
-  const applyWorkbenchState = useCallback((value: ReturnType<typeof workbenchStateFrom>) => {
-    if (workbenchDraftSaveTimer.current !== null) {
-      clearTimeout(workbenchDraftSaveTimer.current);
-      workbenchDraftSaveTimer.current = null;
-    }
-    const next = workbenchStateFrom(value);
-    workbenchRef.current = next;
-    const revision = workbenchEditRevision.current + 1;
-    workbenchEditRevision.current = revision;
-    setSettings(current => ({ ...current, workbench: next }));
-    void Promise.resolve(prefsSettled.current).then(() => saveWorkbenchSettings(client, next)).then(() => {
-      if (workbenchEditRevision.current === revision) workbenchEditRevision.current = 0;
-    }).catch(error => {
-      setPrefsFailure(code(error));
-      setPrefsDetails(error instanceof Error ? error.message : String(error));
-    });
-  }, [client]);
-  const updateProjectFileDraft = useCallback((key: string, draft: WorkbenchFileDraft | undefined) => {
-    try {
-      const next = updateWorkbenchFileDraft(workbenchRef.current, key, draft);
-      workbenchRef.current = next;
-      const revision = workbenchEditRevision.current + 1;
-      workbenchEditRevision.current = revision;
-      setSettings(current => ({ ...current, workbench: next }));
-      if (workbenchDraftSaveTimer.current !== null) clearTimeout(workbenchDraftSaveTimer.current);
-      workbenchDraftSaveTimer.current = setTimeout(() => {
-        workbenchDraftSaveTimer.current = null;
-        if (workbenchEditRevision.current !== revision) return;
-        void Promise.resolve(prefsSettled.current).then(() => saveWorkbenchSettings(client, workbenchRef.current)).then(() => {
-          if (workbenchEditRevision.current === revision) workbenchEditRevision.current = 0;
-        }).catch(error => {
-          setPrefsFailure(code(error));
-          setPrefsDetails(error instanceof Error ? error.message : String(error));
-        });
-      }, 250);
-      return true;
-    } catch (error) {
-      setWorkbenchError(code(error));
-      return false;
-    }
-  }, [client]);
   const openPanel = useCallback((item: Panel<PanelProps>) => {
     const panelIds = ['panel.delivery', 'panel.diagnostics', 'panel.branch', 'panel.export', 'panel.help'] as const;
     const panelId = panelIds.find(id => id === item.id);
@@ -631,13 +478,13 @@ export function App({ transport }: { transport: Transport }) {
           ...(projectRoot === '' ? {} : { projectRoot }),
           ...(sessionId === null ? {} : { sessionId }) };
       try {
-        applyWorkbenchState(openWorkbenchResource(workbenchRef.current, resource, panelTitle(item)));
+        applyWorkbenchState(openWorkbenchResource(workbenchRef.current, resource, t(...item.title)));
         setWorkbenchError(null);
       } catch (error) {
         setWorkbenchError(code(error));
       }
     });
-  }, [applyWorkbenchState, leaveDock, panelTitle, projectRoot, sessionId]);
+  }, [applyWorkbenchState, leaveDock, projectRoot, sessionId, t]);
   const openProjectDirectory = useCallback((root: string, path: string) => {
     if (sessionId === null || projectRoot === '' || !sameProjectRoot(root, projectRoot)) {
       setWorkbenchError('project_files_session_required');
@@ -902,8 +749,7 @@ export function App({ transport }: { transport: Transport }) {
     const settled = loadSettings(client).then(
       (adopted) => {
         if (!live) return;
-        const workbench = workbenchEditRevision.current > 0 ? workbenchRef.current : adopted.workbench;
-        workbenchRef.current = workbench;
+        const workbench = adoptWorkbench(adopted.workbench);
         setSettings({ ...adopted, workbench });
         saveWarned.current = false;
         setSettingsReady(true);
@@ -922,7 +768,7 @@ export function App({ transport }: { transport: Transport }) {
     return () => {
       live = false;
     };
-  }, [client, prefsRevision]);
+  }, [adoptWorkbench, client, prefsRevision]);
 
   // 每秒更新当前会话的运行时长。
   useEffect(() => {
@@ -959,7 +805,7 @@ export function App({ transport }: { transport: Transport }) {
       connectionLost.current = true;
     });
     const timer = sessionId === null ? undefined : setInterval(() => void beat(), 3_000);
-    return () => { if (timer !== undefined) clearInterval(timer); if (typeof removeFault === 'function') removeFault(); };
+    return () => { if (timer !== undefined) clearInterval(timer); removeFault?.(); };
   }, [beat, notify, sessionId, transport]);
 
   const jumpToLatest = useCallback(() => {
@@ -977,11 +823,7 @@ export function App({ transport }: { transport: Transport }) {
     setPinned(false);
     setOlderLoading(true);
     try {
-      const observing = readOnlySessionId === sessionId;
-      const older = await client.call(observing ? 'session.observe' : 'session.read', {
-        ...(observing ? { projectRoot } : {}),
-        sessionId, before: page.before, limit: RENDER_WINDOW, fullResults: true,
-      }, 15_000) as { events: Record_[]; hasMore: boolean };
+      const older = await readPage({ id: sessionId, root: projectRoot, observing: readOnlySessionId === sessionId }, page.before);
       // 用户已切换会话时忽略过期响应，不更改新会话的列表和游标。
       if (opening.current !== sessionId || openRequest.current !== request) return;
       const added = older.events.flatMap((record) => projectRecord(record));
@@ -999,48 +841,7 @@ export function App({ transport }: { transport: Transport }) {
     } finally {
       if (!restoring && openRequest.current === request) setOlderLoading(false);
     }
-  }, [client, olderLoading, page, projectRoot, readOnlySessionId, sessionId]);
-
-  // 草稿和队列按项目与会话保存到 Host 管理的偏好文档；WebView 存储只用于首屏缓存。
-  // 切换会话、打开设置、查看历史或断连时保留输入。保存失败时明确提示用户。
-  const persistInputs = useCallback(async () => {
-    if (!settingsReady) throw Object.assign(new Error('prefs_reload_required'), { code: 'prefs_reload_required' });
-    const draftId = sessionId ?? '$new';
-    const remember = (root: string, id: string, value: { draft?: string; items?: string[] }) => {
-      const key = JSON.stringify([root, id]);
-      if (value.draft !== undefined && draftRevisions.current.get(key)?.text !== value.draft) return;
-      unsavedInputs.current.set(key, { ...unsavedInputs.current.get(key), root, id, ...value });
-    };
-    if (inputOwner === sessionId) remember(projectRoot, draftId, { draft });
-    for (const [id, queue] of Object.entries(queues)) {
-      const root = notificationSessions.current.get(id)?.root;
-      if (root !== undefined) remember(root, id, { items: queue.items });
-    }
-    // 重新读取会替换缓存；读取失败时保留内存中其他会话尚未保存的输入。
-    const pending = new Map(unsavedInputs.current);
-    // 草稿为空且队列已发完时删除该会话的偏好条目。
-    const put = <T extends { length: number }>(table: Record<string, Record<string, T>>, root: string, id: string, value: T): Record<string, Record<string, T>> => {
-      const row = { ...(table[root] ?? {}) };
-      if (value.length === 0) delete row[id];
-      else row[id] = value;
-      const next = { ...table };
-      if (Object.keys(row).length === 0) delete next[root];
-      else next[root] = row;
-      return next;
-    };
-    await updateSettings(client, stored => {
-      let drafts = stored.drafts;
-      let queued = stored.queued;
-      for (const input of pending.values()) {
-        if (input.draft !== undefined) drafts = put(drafts, input.root, input.id, input.draft);
-        if (input.items !== undefined) queued = put(queued, input.root, input.id, input.items);
-      }
-      return { ...stored, ...settings, drafts, queued };
-    });
-    for (const [key, input] of pending) {
-      if (unsavedInputs.current.get(key) === input) unsavedInputs.current.delete(key);
-    }
-  }, [client, draft, inputOwner, projectRoot, queues, sessionId, settings, settingsReady]);
+  }, [olderLoading, page, projectRoot, readOnlySessionId, readPage, sessionId]);
 
   useEffect(() => {
     if (!settingsReady || inputOwner !== sessionId || quitting.current) return;
@@ -1143,9 +944,7 @@ export function App({ transport }: { transport: Transport }) {
       }
       if (message.notify === 'delta') {
         const event = message.event as { type?: string; text?: string } | undefined;
-        const held = liveBySession.append(owner, event?.type ?? '', event?.text ?? '');
-        if (held === null) return;
-        if (inView) setLive(held);
+        receiveDelta(owner, event?.type ?? '', event?.text ?? '');
         return;
       }
       if (message.notify === 'event') {
@@ -1159,17 +958,7 @@ export function App({ transport }: { transport: Transport }) {
             else if (record.status === 'failed' || record.status === 'interrupted') notify('failed', owner);
           }
         }
-        // 记录事件写入后，以持久事件替换对应会话的流式片段。
-        const held = liveBySession.settle(owner, record?.kind ?? '');
-        if (inView) setLive(held);
-        if (!inView) return;
-        // 打开会话的读取尚未完成：先按序缓存，等快照替换页面后再逐条应用。
-        const buffered = pendingRecords.current;
-        if (buffered !== null) {
-          buffered.push(record);
-          return;
-        }
-        appendRecord(record);
+        receiveRecord(owner, record);
       }
     });
 
@@ -1205,37 +994,17 @@ export function App({ transport }: { transport: Transport }) {
         }).catch(() => reply('view_unavailable'));
         return;
       }
-      // 用户提问一次可以包含多道题，答复按题目编号关联；此流程与审批分开处理。
-      if (message.method === 'question.request') {
-        const asked = message.params as { sessionId?: string; projectRoot?: string; questions?: QuestionAsk['questions'] };
-        const owner = asked.sessionId;
-        const items = asked.questions;
-        if (typeof owner !== 'string' || owner === '' || !Array.isArray(items)) return;
-        const id = message.id ?? '';
-        if (!queriesLeft.current.some(one => one.id === id)) notify('question', owner, asked.projectRoot ?? '');
-        // 同一个请求编号只保留一张卡，且只能答复一次。
-        setQueries((current) => current.some((one) => one.id === id) ? current : [...current, { id, sessionId: owner, project: asked.projectRoot ?? '', questions: items }]);
-        return;
-      }
-      // Host 发出的交互请求分为审批和用户提问。
-      if (message.method !== 'approval.request') return;
-      const params = message.params as ApprovalRequestParams | undefined;
-      // 请求属于发起它的会话；即使会话在后台等待，也必须显示并允许答复。
-      const asked = approvalSession(params);
-      if (asked === null || params === undefined) return;
-      const displaySessionId = approvalDisplaySession(params) ?? asked;
-      notify('approval', displaySessionId, params.projectRoot ?? '');
-      const ask = toApprovalAsk(message.id ?? '', params);
-      setAsks((current) => [...current, ask]);
+      receiveInteraction(message, notify);
     });
 
     // 显示 Host 进程的标准错误输出；它不属于协议帧。
-    transport.onLog((line) => setDiagnosticLogs((current) => [...current, line].slice(-50)));
+    const stopLogs = transport.onLog((line) => setDiagnosticLogs((current) => [...current, line].slice(-50)));
     return () => {
       stopNotifications();
       stopRequests();
+      stopLogs();
     };
-  }, [client, notify, transport]);
+  }, [client, notify, receiveDelta, receiveInteraction, receiveRecord, transport]);
 
   const refreshStatus = useCallback(async (id: string) => {
     const request: RequestIdentity = { scope: id, generation: openRequest.current };
@@ -1257,37 +1026,13 @@ export function App({ transport }: { transport: Transport }) {
     }
   }, [client]);
 
-  // 待答请求保留在所属会话中，切换前台会话时不清除。
-  // 只有该会话轮次结束、取消或 Host 重启时才清理请求。
-  const dropAsksOf = useCallback((id: string) => setAsks((current) => current.filter((ask) => ask.sessionId !== id)), [setAsks]);
-
-  // 会话轮次结束、取消或 Host 重启后，未答问题不再等待响应。
-  // 移除卡片前将题目和已输入内容写入记录，避免丢失用户输入。
-  const dropQueriesOf = useCallback((id: string, reason: string) => {
-    const left = queriesLeft.current.filter((one) => one.sessionId === id);
-    if (left.length === 0) return;
-    const lines = left.map((one) => {
-      const drafts = questionDrafts.current.get(one.id);
-      const reasonEnglish = reason === '宿主换了一具' ? 'The host restarted' : 'The turn ended';
-      return {
-        zh: `${questionEcho(one, drafts)}（${reason}，问题已结束）`,
-        en: `${questionEcho(one, drafts, 'en')} (${reasonEnglish}; the question is closed)`,
-      };
-    });
-    // 在后台结束的会话将完成提示暂存到自身状态，切回时再显示。
-    if (active.current === id) setRows((current) => [...current, metaRow('meta', lines.map((line) => line.zh).join('\n'), lines.map((line) => line.en).join('\n'))]);
-    else pendingEchoes.current.set(id, [...(pendingEchoes.current.get(id) ?? []), ...lines]);
-    for (const one of left) questionDrafts.current.delete(one.id);
-    setQueries((current) => current.filter((one) => one.sessionId !== id));
-  }, [setQueries]);
-
   // 切换会话时先通过 Host 打开记录；已打开的会话复用现有状态。
   // 指定搜索结果时一并读取到目标事件，并同时更新定位目标，避免列表扩展后视口短暂滚到末尾。
   // Host 重启后将暂停队列按顺序移回草稿，等待用户明确发送；普通切换会话时队列仍保持暂停。
   const openSession = useCallback(async (id: string, hit?: SearchHit, reclaimQueue = false, askedRoot?: string) => {
     const savedAnchor = anchors.current.get(id);
     opening.current = id;
-    const request = ++openRequest.current;
+    const request = beginOpen(id);
     // 同步更新前台会话和打开状态，再读取会话状态，避免渲染提交后将有效响应误判为过期。
     active.current = id;
     setSessionId(id);
@@ -1295,9 +1040,6 @@ export function App({ transport }: { transport: Transport }) {
     setUnread((current) => current.filter((item) => item !== id));
     setMobileSidebar(false);
     setRows([]);
-    // 记录事件可能在快照返回前就已到达；先缓存，等快照落定后按序号再应用。
-    pendingRecords.current = [];
-    sessionWindow.reset(0);
     setPage(null);
     setOlderLoading(false);
     prependAnchor.current = null;
@@ -1305,42 +1047,20 @@ export function App({ transport }: { transport: Transport }) {
     setInitialIndex({ index: 'LAST', align: 'end' });
     readerScrolling.current = false;
     setPinned(true);
-    // 切回会话时立即显示其尚未落盘的流式输出，避免正在运行的轮次暂时显示为空。
-    setLive(liveBySession.read(id));
     setWanted(null);
     setInputOwner(null);
     setReadOnlySessionId(null);
     setSessionWriterActive(false);
     setExternalControlSessionId(null);
     setStatus(null);
-    dispatchAt.current.clear();
     setReading(true);
     let observing = false;
-    let writerLockHeld = false;
-    let newest: {
-      events: Record_[];
-      hasMore: boolean;
-      header: { projectRoot?: string } | null;
-      label: { name: string; archived: boolean };
-      writerActive?: boolean;
-    };
     const requestedRoot = askedRoot === undefined || askedRoot === '' ? projectRoot : askedRoot;
     try {
-      // 为记录读取设置超时，避免客户端一直停留在加载状态。
-      // 指定项目时同时传递项目根目录，由 Host 选择对应环境并验证记录归属。
-      try {
-        await client.call('session.open', requestedRoot === '' ? { sessionId: id } : { sessionId: id, projectRoot: requestedRoot }, 60_000);
-        // 请求完整工具结果以读取溢出文件内容；只读取最近一页，更早记录由分页操作加载。
-        newest = await client.call('session.read', { sessionId: id, limit: RENDER_WINDOW, fullResults: true }, 60_000) as typeof newest;
-      } catch (error) {
-        if (code(error) !== 'session_locked') throw error;
-        writerLockHeld = true;
-        newest = await client.call('session.observe', {
-          projectRoot: requestedRoot, sessionId: id, limit: RENDER_WINDOW, fullResults: true,
-        }, 60_000) as typeof newest;
-        observing = true;
-      }
-      if (openRequest.current !== request) return;
+      const initial = await readInitial(id, requestedRoot, request);
+      if (initial === null || openRequest.current !== request) return;
+      observing = initial.observing;
+      const newest = initial.page;
       // 打开会话时恢复其草稿和暂停队列。
       const root = newest.header?.projectRoot ?? '';
       notificationSessions.current.set(id, { root, name: newest.label.name });
@@ -1350,41 +1070,17 @@ export function App({ transport }: { transport: Transport }) {
       await prefsSettled.current;
       if (openRequest.current !== request) return;
       const stored = readSettings();
-      const unsaved = unsavedInputs.current.get(JSON.stringify([root, id]));
-      const storedDraft = unsaved?.draft ?? stored.drafts[root]?.[id] ?? '';
-      const restored = unsaved?.items ?? stored.queued[root]?.[id] ?? [];
-      if (observing) {
-        setDraft('', null);
-      } else if (reclaimQueue && restored.length > 0) {
-        // 重连后将队列按顺序移回草稿并清空队列，不自动发送任何内容。
-        setDraft(mergeQueueIntoDraft(storedDraft, restored), { root, id });
-        patchQueue(id, () => ({ items: [], paused: false }));
-      } else {
-        setDraft(storedDraft, { root, id });
-        patchQueue(id, () => ({ items: restored, paused: restored.length > 0 }));
-      }
+      restoreInputs(stored, { root, id }, observing, reclaimQueue);
       setReadOnlySessionId(observing ? id : null);
       setSessionWriterActive(observing && newest.writerActive === true);
-      setInputOwner(observing ? null : id);
       setSettings((current) => ({ ...current, lastSession: { id, projectRoot: root } }));
-      let events = newest.events;
-      let hasMore = newest.hasMore;
-      while (hit !== undefined && hit.seq < Number(events[0]?.seq ?? 0) && hasMore) {
-        const older = await client.call(observing ? 'session.observe' : 'session.read', {
-          ...(observing ? { projectRoot: root } : {}),
-          sessionId: id, before: Number(events[0]?.seq), limit: RENDER_WINDOW, fullResults: true,
-        }, 15_000) as { events: Record_[]; hasMore: boolean };
-        // 用户已切换会话时忽略过期响应，不更新当前页面。
-        if (openRequest.current !== request) return;
-        if (older.events.length === 0) { hasMore = false; break; }
-        events = [...older.events, ...events];
-        hasMore = older.hasMore;
-      }
-      if (openRequest.current !== request) return;
-      setWriterLockNoticeSessionId(writerLockHeld && reclaimQueue ? id : null);
+      const scope = { id, root, observing };
+      const loaded = await readThrough(scope, newest, hit?.seq, request);
+      if (loaded === null || openRequest.current !== request) return;
+      const { events, hasMore } = loaded;
+      setWriterLockNoticeSessionId(observing && reclaimQueue ? id : null);
       // 将后台会话中已关闭问题卡片的题目和答案写入该会话记录。
-      const kept = pendingEchoes.current.get(id) ?? [];
-      pendingEchoes.current.delete(id);
+      const kept = takeEchoes(id);
       setRows([
         ...events.flatMap((record) => projectRecord(record)),
         ...kept.map((line) => metaRow('meta', line.zh, line.en)),
@@ -1392,48 +1088,14 @@ export function App({ transport }: { transport: Transport }) {
       connectionLost.current = false;
       setLink(null);
       setPage({ before: Number(events[0]?.seq ?? 1), hasMore });
-      // 快照已覆盖读取期间到达的记录；只把其中更新的记录接到末尾，重复的直接丢弃。
-      sessionWindow.reset(Number(events.at(-1)?.seq ?? 0));
-      const buffered = pendingRecords.current;
-      pendingRecords.current = null;
-      if (buffered !== null) {
-        let missing = 0;
-        for (const record of buffered) {
-          const decision = sessionWindow.incoming(record);
-          if (decision.apply) { appendRecord(record); continue; }
-          if (decision.reason === 'gap') { missing = decision.missingFrom; break; }
+      try {
+        const skipped = await finishOpen(scope, request, Number(events.at(-1)?.seq ?? 0));
+        if (skipped === null || openRequest.current !== request) return false;
+        if (skipped > 0) {
+          setRows(current => [...current, metaRow('meta', `有 ${skipped} 条更早的记录未能读取（已超出可恢复窗口）。`, `${skipped} earlier record(s) could not be read (outside the recoverable window).`)]);
         }
-        if (missing > 0) {
-          // 中间记录没有送达：从最新窗口往回补读，直到覆盖缺口或用完更早的记录。
-          try {
-            const collected = new Map<number, Record_>();
-            const remember = (events: Record_[]) => {
-              for (const event of events) {
-                const seq = Number(event.seq);
-                if (Number.isSafeInteger(seq)) collected.set(seq, event);
-              }
-            };
-            let page = await client.call('session.read', { sessionId: id, limit: RENDER_WINDOW, fullResults: true }, 15_000) as { events: Record_[]; hasMore: boolean };
-            if (openRequest.current !== request) return false;
-            remember(page.events);
-            let older = olderRecoveryPage(page, missing);
-            for (let reads = 0; older !== null && reads < 8; reads += 1) {
-              const previous = await client.call('session.read', { sessionId: id, before: older.before, limit: RENDER_WINDOW, fullResults: true }, 15_000) as { events: Record_[]; hasMore: boolean };
-              if (openRequest.current !== request) return false;
-              remember(previous.events);
-              older = olderRecoveryPage(previous, missing);
-            }
-            const ordered = [...collected.values()].sort((left, right) => Number(left.seq) - Number(right.seq));
-            for (const record of sessionWindow.adopt(ordered)) appendRecord(record);
-            const head = Number(buffered.at(-1)?.seq);
-            if (Number.isSafeInteger(head) && head > sessionWindow.loadedThrough) {
-              // 缺口早于可恢复窗口：如实说明，不把不连续的记录当成完整视图。
-              const skipped = head - sessionWindow.loadedThrough;
-              setRows((current) => [...current, metaRow('meta', `有 ${skipped} 条更早的记录未能读取（已超出可恢复窗口）。`, `${skipped} earlier record(s) could not be read (outside the recoverable window).`)]);
-            }
-          } catch { /* 传输已断开时由重新连接流程统一处理 */ }
-        }
-      }
+      } catch { /* 传输已断开时由重新连接流程统一处理 */ }
+      if (openRequest.current !== request) return false;
       // 如果保存的阅读位置仍在已加载页面中就恢复该位置；否则停在末尾，不改变展示档或自动加载更多页面。
       const back = savedAnchor !== undefined && savedAnchor > Number(events[0]?.seq) && savedAnchor < Number(events.at(-1)?.seq)
         ? { sessionId: id, seq: savedAnchor, kind: 'anchor' }
@@ -1441,7 +1103,7 @@ export function App({ transport }: { transport: Transport }) {
       setWanted(hit ?? back);
     } catch (error) {
       // 忽略旧请求的失败，避免将过期错误显示在当前会话中。
-      pendingRecords.current = null;
+      abandonOpen(request);
       if (openRequest.current === request) setRows((current) => [...current, metaRow('error', `无法打开会话：${code(error)}`, `Could not open conversation: ${code(error)}`)]);
       return false;
     } finally {
@@ -1451,7 +1113,7 @@ export function App({ transport }: { transport: Transport }) {
     if (openRequest.current !== request) return;
     if (!observing) void refreshStatus(id);
     return true;
-  }, [client, projectRoot, refreshStatus]);
+  }, [abandonOpen, beginOpen, finishOpen, projectRoot, readInitial, readThrough, refreshStatus, restoreInputs, takeEchoes]);
 
   // Side chat 的选区捕获、确认框与创建流程由 use-side-chat 持有；App 只传入当前会话与打开方式。
   const sideChat = useSideChat({
@@ -1481,21 +1143,18 @@ export function App({ transport }: { transport: Transport }) {
     if (source.running === true || source.activeRunId !== null) {
       throw Object.assign(new Error('side_chat_origin_run_stale'), { code: 'side_chat_origin_run_stale' });
     }
-    const preferences = await client.call('prefs.read', {}, 15_000) as { settings?: Settings };
-    const storedDrafts = preferences.settings?.drafts ?? readSettings().drafts;
+    const preferences = await client.call('prefs.read', {}, 15_000);
+    const storedDrafts = (preferences.settings as Partial<Settings> | undefined)?.drafts ?? readSettings().drafts;
     const storedRoot = Object.keys(storedDrafts).find(candidate => sameProjectRoot(candidate, root));
     const canonicalRoot = storedRoot ?? root;
-    const key = JSON.stringify([canonicalRoot, sourceSessionId]);
-    const unsavedEntry = [...unsavedInputs.current.entries()].find(([, value]) => value.id === sourceSessionId
-      && sameProjectRoot(value.root, root));
-    const localDraft = draftRevisions.current.get(unsavedEntry?.[0] ?? key)?.text ?? unsavedEntry?.[1].draft;
+    const pending = localDraft({ root: canonicalRoot, id: sourceSessionId }, sameProjectRoot);
     const storedDraft = storedRoot === undefined ? '' : storedDrafts[storedRoot]?.[sourceSessionId] ?? '';
-    const sourceDraft = localDraft !== undefined && localDraft !== '' ? localDraft : storedDraft || localDraft || '';
+    const sourceDraft = pending !== undefined && pending !== '' ? pending : storedDraft || pending || '';
     if (root === '' || await openSession(sourceSessionId, undefined, false, root) !== true) {
       throw Object.assign(new Error('side_chat_origin_session_unavailable'), { code: 'side_chat_origin_session_unavailable' });
     }
     setDraft(sourceDraft === '' ? text : `${sourceDraft}\n\n${text}`, { root: canonicalRoot, id: sourceSessionId });
-  }, [client, openSession, setDraft]);
+  }, [client, localDraft, openSession, setDraft]);
 
   useEffect(() => {
     if (sessionId === null || readOnlySessionId !== sessionId) return;
@@ -1515,23 +1174,6 @@ export function App({ transport }: { transport: Transport }) {
   }, [client, projectRoot, readOnlySessionId, sessionId]);
 
   useEffect(() => {
-    const bridge = transport.notifications;
-    if (bridge === undefined) return;
-    let disposed = false;
-    let stop: (() => void) | undefined;
-    const ready = bridge.onOpen(value => {
-      try { setNotificationDestination(notificationTarget(value)); }
-      catch { setNotificationProblem('notification_target_invalid'); }
-    });
-    notificationReady.current = ready;
-    void ready.then(unlisten => {
-      if (disposed) unlisten();
-      else stop = unlisten;
-    }).catch(() => setNotificationProblem('notification_listener_unavailable'));
-    return () => { disposed = true; stop?.(); };
-  }, [transport]);
-
-  useEffect(() => {
     if (notificationDestination === null || settingsOpen) return;
     const target = notificationDestination;
     setNotificationDestination(null);
@@ -1542,16 +1184,9 @@ export function App({ transport }: { transport: Transport }) {
     });
   }, [applyWorkbenchState, leaveDock, notificationDestination, openSession, settingsOpen]);
 
-  useEffect(() => {
-    const waiting = asks.length + queries.length;
-    const label = t(`ligule · ${waiting} 项待处理 · ${runningIds.length} 个运行中`, `ligule · ${waiting} awaiting input · ${runningIds.length} running`);
-    void transport.notifications?.updateTray(label, waiting > 0, language).catch(error => {
-      setDiagnosticLogs((current) => [...current, `Tray status update failed: ${code(error)}`].slice(-50));
-    });
-  }, [asks.length, language, queries.length, runningIds.length, t, transport]);
 
   const newSession = useCallback(async (root?: string) => {
-    const request = ++openRequest.current;
+    const request = invalidateOpen();
     setNewSessionSettingsRevision((revision) => revision + 1);
     setSessionMenuOpen(false);
     prependAnchor.current = null;
@@ -1599,7 +1234,7 @@ export function App({ transport }: { transport: Transport }) {
       setPage(null);
       setWanted(null);
       const draftOwner = { root: params.projectRoot ?? '', id: '$new' };
-      setDraft(unsavedInputs.current.get(JSON.stringify([draftOwner.root, draftOwner.id]))?.draft
+      setDraft(pendingDraft(draftOwner)
         ?? readSettings().drafts[draftOwner.root]?.[draftOwner.id] ?? '', draftOwner);
       setWalk(-1);
       setSettings((current) => ({ ...current, lastSession: null }));
@@ -1611,7 +1246,7 @@ export function App({ transport }: { transport: Transport }) {
     } finally {
       if (openRequest.current === request) setReading(false);
     }
-  }, [client, transport]);
+  }, [client, invalidateOpen, pendingDraft, setDraft, setInputOwner, transport]);
 
   useEffect(() => {
     if (!settingsReady || booted.current) return;
@@ -1628,7 +1263,7 @@ export function App({ transport }: { transport: Transport }) {
   const branchFrom = useCallback(async (at?: number) => {
     if (sessionId === null) return;
     try {
-      const branched = await client.call('session.branch', { sessionId, ...(at === undefined ? {} : { at }) }, 15_000) as { sessionId: string; at: number };
+      const branched = await client.call('session.branch', { sessionId, ...(at === undefined ? {} : { at }) }, 15_000);
       await openSession(branched.sessionId);
       setSessionsRevision((current) => current + 1);
       setRows((current) => [...current, metaRow('meta', `已从第 ${branched.at} 条创建分支 ${branched.sessionId.slice(0, 8)}。`, `Created branch ${branched.sessionId.slice(0, 8)} through event ${branched.at}.`)]);
@@ -1645,9 +1280,7 @@ export function App({ transport }: { transport: Transport }) {
     const isCurrent = () => requestIsCurrent(request, active.current, openRequest.current);
     reconnecting.current = true;
     client.discard('host_restarted');
-    setAsks([]);
-    // Host 重启后旧请求编号失效；将未完成的问题和已输入答案写入记录，不自动提交给新 Host。
-    for (const owner of new Set(queriesLeft.current.map((one) => one.sessionId))) dropQueriesOf(owner, '宿主换了一具');
+    resetInteractions();
     setRunningIds([]);
     try {
       try {
@@ -1664,8 +1297,7 @@ export function App({ transport }: { transport: Transport }) {
       setPrefsDetails('');
       const refreshedPreferences = loadSettings(client).then(
         (adopted) => {
-          const workbench = workbenchEditRevision.current > 0 ? workbenchRef.current : adopted.workbench;
-          workbenchRef.current = workbench;
+          const workbench = adoptWorkbench(adopted.workbench);
           setSettings({ ...adopted, workbench });
           saveWarned.current = false;
           setSettingsReady(true);
@@ -1708,7 +1340,7 @@ export function App({ transport }: { transport: Transport }) {
       // 所有重连结果都要清除重连状态，避免后续无法再次重连或恢复队列。
       reconnecting.current = false;
     }
-  }, [client, dropQueriesOf, openSession, projectRoot, sessionId, setAsks, setRunningIds, transport]);
+  }, [adoptWorkbench, client, openSession, projectRoot, resetInteractions, sessionId, setRunningIds, transport]);
 
   const readBack = useCallback(async () => {
     if (sessionId === null) return;
@@ -1752,7 +1384,7 @@ export function App({ transport }: { transport: Transport }) {
       setRunningIds((current) => current.filter((id) => id !== own));
       roundStart.current.delete(own);
       // 轮次结束后 Host 会拒绝未答审批；移除界面中的待答卡片并说明原因。
-      const left = asksLeft.current.filter((ask) => ask.sessionId === own).length;
+      const left = outstandingApprovals(own);
       if (left > 0 && inView()) {
         setRows((current) => [...current, metaRow('meta', `本轮结束时有 ${left} 个问题未回答，已按未允许处理。`, `${left} unanswered question(s) were closed as refused when the turn ended.`)]);
       }
@@ -1760,15 +1392,14 @@ export function App({ transport }: { transport: Transport }) {
       // 轮次结束后移除该会话的待答问题卡片，避免旧请求阻挡其他会话或接受过期答复。
       dropQueriesOf(own, '这一轮已经收尾');
       // 轮次结束后移除该会话的流式片段；最终内容由已落盘记录提供。
-      liveBySession.clear(own);
-      if (inView()) setLive({ text: '', reasoning: '' });
+      clearStream(own);
       // 只有该会话自己的轮次结束后才继续发送其队列；其他会话结束不会触发发送。
       allowSend.current.add(own);
       // 后台会话结束时标记为有未读结果，切回时再清除。
       if (!inView()) setUnread((current) => [...new Set([...current, own])]);
       void refreshStatus(own);
     }
-  }, [client, dropAsksOf, dropQueriesOf, notify, patchQueue, readOnlySessionId, refreshStatus, runningIds, sessionId, t]);
+  }, [clearStream, client, dropAsksOf, dropQueriesOf, notify, outstandingApprovals, patchQueue, readOnlySessionId, refreshStatus, runningIds, sessionId, t]);
 
   // 轮次结束后每次只发送队首一条。队列暂停时不发送，等待用户明确继续。
   // 连接断开或正在重连时不发送，避免将输入交给已退出的 Host。
@@ -1784,7 +1415,7 @@ export function App({ transport }: { transport: Transport }) {
     allowSend.current.delete(sessionId);
     patchQueue(sessionId, () => ({ items: rest, paused: false }));
     void submit(next, sessionId);
-  }, [inputOwner, patchQueue, queues, reading, running, sessionId, submit]);
+  }, [inputOwner, link, patchQueue, queues, reading, running, sessionId, submit]);
 
   // 将队列项收回草稿；草稿已有内容时保留原文，不拼接两段输入。
   const recoverQueueItem = useCallback((index: number, all: boolean) => {
@@ -1845,7 +1476,7 @@ export function App({ transport }: { transport: Transport }) {
       drafts[projectRoot] = atRoot;
       const next = { ...cached, workbench: workbenchRef.current, drafts, lastSession: { id: created.sessionId, projectRoot } };
       await saveSettings(client, next);
-      unsavedInputs.current.delete(JSON.stringify([projectRoot, '$new']));
+      forgetPending({ root: projectRoot, id: '$new' });
       workbenchRef.current = next.workbench;
       setSettings(next);
       setSessionsRevision((current) => current + 1);
@@ -1857,21 +1488,15 @@ export function App({ transport }: { transport: Transport }) {
       creating.current = false;
       setStarting(false);
     }
-  }, [client, draft, inputOwner, newSessionMode, newSessionPermission, newSessionPermissionConfirmations, newSessionPolicy, openSession, projectRoot, reading, sessionId, settings.newSelections, settingsReady, setDraft, submit, t]);
+  }, [client, draft, forgetPending, inputOwner, newSessionMode, newSessionPermission, newSessionPermissionConfirmations, newSessionPolicy, openSession, projectRoot, reading, sessionId, settings.newSelections, settingsReady, setDraft, submit, t]);
 
   const steer = useCallback(async () => {
     const own = sessionId;
     const text = draft;
     if (quitting.current || reading || own === null || readOnlySessionId === own || inputOwner !== own
       || !runningIds.includes(own) || text.trim() === '') return;
-    const draftKey = JSON.stringify([projectRoot, own]);
-    if (draftRevisions.current.get(draftKey)?.text !== text) {
-      draftRevisions.current = updateSessionDraftRevision(draftRevisions.current, draftKey, text);
-      unsavedInputs.current.set(draftKey, {
-        ...unsavedInputs.current.get(draftKey), root: projectRoot, id: own, draft: text,
-      });
-    }
-    const submittedRevision = sessionDraftRevisionFor(draftRevisions.current, draftKey);
+    const owner = { root: projectRoot, id: own };
+    const submittedRevision = captureSubmission(owner, text);
     const inView = () => active.current === own;
     try {
       const current = await client.call('status.get', { sessionId: own }, 10_000) as Status;
@@ -1885,25 +1510,7 @@ export function App({ transport }: { transport: Transport }) {
         (written) => setHistory((written as { entries: string[] }).entries),
         () => setHistory((entries) => [text, ...entries.filter((item) => item !== text)]),
       );
-      const currentRevisions = draftRevisions.current;
-      const clearedRevisions = clearSessionDraftIfCurrent(currentRevisions, draftKey, submittedRevision);
-      if (clearedRevisions !== currentRevisions) {
-        draftRevisions.current = clearedRevisions;
-        const cached = unsavedInputs.current.get(draftKey);
-        unsavedInputs.current.set(draftKey, { ...cached, root: projectRoot, id: own, draft: '' });
-        setSettings((current) => {
-          const drafts = { ...current.drafts };
-          const projectDrafts = { ...(drafts[projectRoot] ?? {}) };
-          delete projectDrafts[own];
-          if (Object.keys(projectDrafts).length === 0) delete drafts[projectRoot];
-          else drafts[projectRoot] = projectDrafts;
-          return { ...current, drafts };
-        });
-        if (active.current === own && inputOwnerState.current === own && draftState.current === text) {
-          setDraft('');
-          setWalk(-1);
-        }
-      }
+      if (finishSubmission(owner, submittedRevision, text)) setWalk(-1);
       if (inView()) {
         setRows((currentRows) => [...currentRows, metaRow('meta',
           `输入已加入当前运行，待应用 ${accepted.pendingCount} 条${accepted.cancelledInteractions > 0 ? `；已取消 ${accepted.cancelledInteractions} 个等待答复` : ''}`,
@@ -1913,7 +1520,7 @@ export function App({ transport }: { transport: Transport }) {
       if (inView()) setRows((currentRows) => [...currentRows,
         metaRow('error', `当前运行未收到输入：${code(error)}`, `The active run did not receive the input: ${code(error)}`)]);
     }
-  }, [client, draft, inputOwner, projectRoot, readOnlySessionId, reading, runningIds, sessionId, setDraft]);
+  }, [captureSubmission, client, draft, finishSubmission, inputOwner, projectRoot, readOnlySessionId, reading, runningIds, sessionId]);
 
   // `own` 指定取消目标会话；默认取消当前前台会话。
   const cancel = useCallback(async (own = sessionId) => {
@@ -1929,42 +1536,16 @@ export function App({ transport }: { transport: Transport }) {
     }
   }, [client, patchQueue, queues, sessionId]);
 
-  // 退出请求使用最新会话状态；订阅保持稳定，通过 ref 读取更新后的快照。
-  const quitInput = useRef<QuitInput>({ running: [], approvals: [], questions: [], queued: {} });
-  useEffect(() => {
-    quitInput.current = { running: runningIds, approvals: asks.map((ask) => ask.sessionId), questions: queries.map((query) => query.sessionId), queued: queues };
-  }, [asks, queues, queries, runningIds]);
-
-  // 退出前等待偏好保存完成；保存失败时保留窗口和输入，并暂停队列发送。
-  const quitApp = useCallback(async () => {
-    if (quitting.current) return;
-    quitting.current = true;
-    setClosing(true);
-    setQuitRows([]);
-    try {
-      await persistInputs();
-      for (const own of quitInput.current.running) await cancel(own);
-      await transport.quit?.();
-    } catch (error) {
-      setPrefsFailure(code(error));
-      setPrefsDetails(error instanceof Error ? error.message : String(error));
-      quitting.current = false;
-      setClosing(false);
-    }
-  }, [cancel, persistInputs, transport]);
-  const quitAction = useRef<() => void>(() => undefined);
-  quitAction.current = () => {
-    const blocked = blockedSessions(quitInput.current);
-    if (blocked.length === 0) void quitApp();
-    else setQuitRows(blocked);
-  };
-  useEffect(() => {
-    transport.onQuit?.(() => {
-      const reasons = [...settingsEdits.current, ...dockEdits.current];
-      if (reasons.length > 0) setQuitHold(reasons);
-      else quitAction.current();
-    });
-  }, [transport]);
+  const reportQuitFailure = useCallback((error: unknown) => {
+    setPrefsFailure(code(error));
+    setPrefsDetails(error instanceof Error ? error.message : String(error));
+  }, []);
+  const { rows: quitRows, setRows: setQuitRows, hold: quitHold, setHold: setQuitHold, closing, quitting,
+    quit: quitApp, approve: quitAction } = useQuitGate({
+    transport, cancel, persistInputs, reportFailure: reportQuitFailure,
+    input: { running: runningIds, approvals: asks.map(ask => ask.sessionId), questions: queries.map(query => query.sessionId), queued: queues },
+    editReasons: () => [...settingsEdits.current, ...dockEdits.current],
+  });
 
   // 输入停止 160 毫秒后查询候选；响应到达时若查询文本已变化则丢弃。
   // 传输层不支持取消正在执行的请求，因此通过忽略过期响应避免更新界面。
@@ -2051,7 +1632,7 @@ export function App({ transport }: { transport: Transport }) {
   const compact = useCallback(async () => {
     if (sessionId === null) return;
     try {
-      const result = await client.call('session.compact', { sessionId }) as { fromSeq: number; toSeq: number; tokensBefore: number; tokensAfter: number };
+      const result = await client.call('session.compact', { sessionId });
       setRows((current) => [...current, metaRow('meta', `已压缩记录 ${result.fromSeq}–${result.toSeq}：${result.tokensBefore} → ${result.tokensAfter} 个词元。`, `Compacted events ${result.fromSeq}–${result.toSeq}: ${result.tokensBefore} → ${result.tokensAfter} tokens.`)]);
     } catch (error) {
       setRows((current) => [...current, metaRow('error', `压缩失败：${code(error)}`, `Could not compact context: ${code(error)}`)]);
@@ -2103,60 +1684,6 @@ export function App({ transport }: { transport: Transport }) {
     ];
   }, [branchFrom, cancel, collapsed, copyLastAnswer, compact, newSession, openSession, observingExternalSession, patch, projectRoot, readBack, sessionId, status, t]);
 
-  const loadApprovalDetails = useCallback(async (ask: Ask) => {
-    if (ask.detailsRef === undefined || ask.detailsLoaded === true || ask.detailsLoading === true) return;
-    setAsks((current) => current.map((item) => item.id === ask.id ? { ...item, detailsLoading: true, detailsError: undefined } : item));
-    try {
-      const result = await client.call('approval.details', { sessionId: ask.sessionId, requestId: ask.detailsRef }, 15_000) as { args?: unknown };
-      if (typeof result.args !== 'object' || result.args === null || Array.isArray(result.args)) throw new Error('approval_details_invalid');
-      const args = result.args as Record<string, unknown>;
-      const change = changeOf(ask.tool, args);
-      const englishChange = changeOf(ask.tool, args, 'en');
-      setAsks((current) => current.map((item) => item.id === ask.id ? {
-        ...item,
-        change: change.summary,
-        content: `${changeBody(change, args)}${item.detailsSuffix?.chinese ?? ''}`,
-        english: { change: englishChange.summary, content: `${changeBody(englishChange, args, 'en')}${item.detailsSuffix?.english ?? ''}` },
-        detailsLoading: false,
-        detailsLoaded: true,
-      } : item));
-    } catch (error) {
-      const failure = code(error);
-      setAsks((current) => current.map((item) => item.id === ask.id ? { ...item, detailsLoading: false, detailsError: failure } : item));
-    }
-  }, [client]);
-
-  const answer = useCallback((decision: 'allow' | 'deny', rememberScope?: 'session' | 'project' | 'user', rememberTarget?: 'file' | 'workspace' | 'tool' | 'command') => {
-    const head = asks.find((ask) => (ask.displaySessionId ?? ask.sessionId) === sessionId);
-    if (head === undefined) return;
-    setAsks((current) => current.filter((ask) => ask.id !== head.id));
-    // 答复按原请求编号返回，与当前前台会话无关。
-    // 答案回显只写入发起请求的会话转录。
-    if (head.sessionId === sessionId) {
-      // 先更新本地转录再发送答复，因为 Host 收到答复后可能立即返回工具结果。
-    }
-    client.reply(head.id, { decision, ...(rememberScope === undefined ? {} : { rememberScope }), ...(rememberTarget === undefined ? {} : { rememberTarget }) });
-    // 答复后移走按钮焦点，避免下一次 Enter 重复提交。
-    // 将焦点移至输入框，让键盘用户可以继续输入。
-    (document.activeElement as HTMLElement | null)?.blur();
-    composerRef.current?.focus();
-  }, [asks, client, sessionId]);
-
-  // 每个提问请求只能答复一次；提交后立即移除对应卡片。
-  const answerQuestion = useCallback((answers: { id: string; selected: string[]; custom?: string }[]) => {
-    const head = queries.find((query) => query.sessionId === sessionId);
-    if (head === undefined) return;
-    setQueries((current) => current.filter((query) => query.id !== head.id));
-    questionDrafts.current.delete(head.id);
-    if (head.sessionId === sessionId) {
-      setRows((current) => [...current, metaRow('meta', `${answers.length}/${head.questions.length} 个问题已回答，其余已标记为未回答。`, `${answers.length} of ${head.questions.length} questions answered; the rest were marked unanswered.`)]);
-    }
-    client.reply(head.id, { answers });
-    // 答复后移走按钮焦点，防止 Enter 重复提交。
-    (document.activeElement as HTMLElement | null)?.blur();
-    composerRef.current?.focus();
-  }, [client, queries, sessionId]);
-
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       // 输入法组合期间，Esc 用于取消候选，Enter 用于选择候选；不要将它们用于关闭面板或取消轮次。
@@ -2164,7 +1691,7 @@ export function App({ transport }: { transport: Transport }) {
       // 设置页正在录制快捷键时，不处理窗口级按键动作。
       if (isCapturing()) return;
       // 从同一键位表解析按键动作并生成界面显示文本。
-      const action = actionOf(event, '窗口');
+      const action = actionOf(event, 'window');
       if (action !== null && action !== 'interrupt') {
         event.preventDefault();
         if (action === 'palette') setPaletteOpen((open) => !open);
@@ -2343,7 +1870,7 @@ export function App({ transport }: { transport: Transport }) {
   const handleDraftKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (isComposing(event.nativeEvent)) return;
     if (mention !== null) {
-      const candidate = actionOf(event, '候选清单');
+      const candidate = actionOf(event, 'suggestions');
       if (candidate === 'hide-candidate') {
         setHiddenMention(mention.text);
         setMention(null);
@@ -2364,7 +1891,7 @@ export function App({ transport }: { transport: Transport }) {
         return;
       }
     }
-    const typed = actionOf(event, '输入坞');
+    const typed = actionOf(event, 'composer');
     if (typed === 'send' || typed === 'send-alt') {
       event.preventDefault();
       void send();
@@ -2400,6 +1927,7 @@ export function App({ transport }: { transport: Transport }) {
     await client.call(request.method, request.params, 15_000);
     await refreshStatus(sessionId);
   }, [client, refreshStatus, sessionId]);
+  const panelLoading = <p className="stub" role="status">{t('正在加载…', 'Loading…')}</p>;
   return <LocaleProvider language={settings.language}><div className="frame" data-collapsed={collapsed ? 'true' : undefined}
     data-mobile-sidebar={narrow && mobileSidebar ? 'true' : undefined} data-dock={settings.dock}
     data-workbench-open={settings.workbench.rightOpen ? 'true' : undefined}
@@ -2418,7 +1946,7 @@ export function App({ transport }: { transport: Transport }) {
           <DropdownMenu.Portal>
             <DropdownMenu.Content className="menu" side="top" align="start" sideOffset={4} onEscapeKeyDown={keepEscape}>
               {registry.list('rail.menu').filter((item) => ['panel.help', 'panel.diagnostics'].includes(item.id)).map((item) => <DropdownMenu.Item key={item.id} onSelect={() => openPanel(item)}>
-                {item.id === 'panel.help' ? t('使用手册', 'User guide') : t('诊断', 'Diagnostics')}
+                {t(...item.title)}
               </DropdownMenu.Item>)}
               <DropdownMenu.Item onSelect={() => { setSettingsSection('keys'); setSettingsOpen(true); }}>{t('快捷键', 'Keyboard shortcuts')}</DropdownMenu.Item>
             </DropdownMenu.Content>
@@ -2541,7 +2069,7 @@ export function App({ transport }: { transport: Transport }) {
         onDetails={(ask) => void loadApprovalDetails(ask)}
       />}
 
-      {observingExternalSession && sessionWriterActive && sessionId !== null && <ExternalSessionControlPanel
+      {observingExternalSession && sessionWriterActive && sessionId !== null && <Suspense fallback={panelLoading}><ExternalSessionControlPanel
         key={sessionId}
         client={client}
         sessionId={sessionId}
@@ -2553,7 +2081,7 @@ export function App({ transport }: { transport: Transport }) {
         onTakeover={() => { void openSession(sessionId, undefined, false, projectRoot); }}
         getQuestionDraft={getExternalQuestionDraft}
         onQuestionDraft={keepExternalQuestionDraft}
-      />}
+      /></Suspense>}
 
       {link !== null && <div className="banner" role="alert">
         <Icon name="warn" size={15} />
@@ -2570,11 +2098,11 @@ export function App({ transport }: { transport: Transport }) {
       </div>}
 
       {observingExternalSession && sessionWriterActive && externalControlSessionId === sessionId && sessionId !== null
-        ? <ExternalSessionComposer key={`external-session-composer:${sessionId}`} client={client} sessionId={sessionId} projectRoot={projectRoot}
+        ? <Suspense fallback={panelLoading}><ExternalSessionComposer key={`external-session-composer:${sessionId}`} client={client} sessionId={sessionId} projectRoot={projectRoot}
             draft={externalSessionDraftFor(externalSessionDrafts, sessionId)}
             draftRevision={externalSessionDraftRevisionFor(externalSessionDrafts, sessionId)}
             onDraftChange={(value) => setExternalSessionDrafts((current) => updateExternalSessionDrafts(current, sessionId, value))}
-            onDraftSent={(revision) => setExternalSessionDrafts((current) => clearExternalSessionDraftIfCurrent(current, sessionId, revision))} />
+            onDraftSent={(revision) => setExternalSessionDrafts((current) => clearExternalSessionDraftIfCurrent(current, sessionId, revision))} /></Suspense>
         : <Composer
         client={client}
         sessionId={sessionId}
@@ -2587,43 +2115,35 @@ export function App({ transport }: { transport: Transport }) {
         starting={starting}
         running={running}
         inputOwner={inputOwner}
-        draft={draft}
-        composerRef={composerRef}
-        queue={queue}
-        mention={mention}
-        sessionMenuOpen={sessionMenuOpen}
-        initialMode={newSessionMode}
-        initialPolicy={newSessionPolicy}
-        initialPermission={newSessionPermission}
-        initialPermissionConfirmations={newSessionPermissionConfirmations}
-        newSessionSettingsRevision={newSessionSettingsRevision}
-        modelCatalogRevision={modelCatalogRevision}
-        workspaceRevision={sessionsRevision}
         othersRunning={othersRunning}
-        onDraftChange={setDraft}
-        onCaretChange={setCaret}
-        onWalkChange={setWalk}
-        onDraftKeyDown={handleDraftKeyDown}
+        workspaceRevision={sessionsRevision}
         onSelectWorkspace={selectWorkspace}
-        onToggleQueue={toggleQueue}
-        onRecoverQueueItem={(index, all) => recoverQueueItem(index, all)}
-        onPickMention={pickMention}
-        onSelectModel={selectModel}
-        onSetThinking={selectThinking}
-        onManageModel={openModelSettings}
-        onOpenSecurity={openSecuritySettings}
-        onSessionMenuChange={setSessionMenuOpen}
-        onSetMode={(name) => void setMode(name)}
-        onSetPolicy={setPolicy}
-        onInitialPermissionChange={(target, confirmations) => {
-          setNewSessionPermission(target);
-          setNewSessionPermissionConfirmations(confirmations);
+        input={{ value: draft, ref: composerRef, onChange: setDraft, onCaretChange: setCaret, onWalkChange: setWalk, onKeyDown: handleDraftKeyDown }}
+        queue={{ value: queue, onToggle: toggleQueue, onRecover: (index, all) => recoverQueueItem(index, all),
+          onSend: () => void send(), onSteer: () => void steer(), onStop: () => void cancel() }}
+        mode={{
+          menuOpen: sessionMenuOpen,
+          initialMode: newSessionMode,
+          initialPolicy: newSessionPolicy,
+          initialPermission: newSessionPermission,
+          initialPermissionConfirmations: newSessionPermissionConfirmations,
+          newSessionSettingsRevision,
+          modelCatalogRevision,
+          onMenuChange: setSessionMenuOpen,
+          onSetMode: (name) => void setMode(name),
+          onSetPolicy: setPolicy,
+          onInitialPermissionChange: (target, confirmations) => {
+            setNewSessionPermission(target);
+            setNewSessionPermissionConfirmations(confirmations);
+          },
+          onPermissionStatus: (next) => { if (next.sessionId === renderedSessionRequest.scope
+            && requestIsCurrent(renderedSessionRequest, active.current, openRequest.current)) { setStatus(next); setTaskSnapshotAt(Date.now()); } },
+          onOpenSecurity: openSecuritySettings,
+          onSelectModel: selectModel,
+          onSetThinking: selectThinking,
+          onManageModel: openModelSettings,
         }}
-        onPermissionStatus={(next) => { if (next.sessionId === renderedSessionRequest.scope
-          && requestIsCurrent(renderedSessionRequest, active.current, openRequest.current)) { setStatus(next); setTaskSnapshotAt(Date.now()); } }}
-        onStop={() => void cancel()}
-        onSend={() => void send()}
-        onSteer={() => void steer()}
+        mention={{ state: mention, onPick: pickMention }}
       />}
       <section className="bottom-workbench" aria-label={t('命令工作区', 'Command workspace')}
         hidden={!settings.workbench.bottomOpen}
@@ -2659,6 +2179,7 @@ export function App({ transport }: { transport: Transport }) {
       onCloseTab={closeWorkbench}
       onHide={hideWorkbench}
       onResizeStart={startDockResize}>
+      <Suspense fallback={panelLoading}>
       {panel !== null
         ? panel.view(dockPanelProps)
         : activeWorkbenchTab === null
@@ -2671,7 +2192,7 @@ export function App({ transport }: { transport: Transport }) {
               <button type="button" disabled={sessionId === null || projectRoot === ''}
                 onClick={() => openProjectGit(projectRoot)}>{t('项目改动', 'Project changes')}</button>
               {menuPanels.filter(item => item.id !== 'panel.help').map(item => <button type="button" key={item.id}
-                onClick={() => openPanel(item)}>{panelTitle(item)}</button>)}
+                onClick={() => openPanel(item)}>{t(...item.title)}</button>)}
             </div>
           </section>
           : activeDirectoryResource !== undefined
@@ -2722,6 +2243,7 @@ export function App({ transport }: { transport: Transport }) {
                         onOpenSideSession={id => { void openSession(id, undefined, false, activeSideSessionResource.projectRoot ?? projectRoot); }}
                         onSendToRun={sendSideConclusion} onPrepareFollowup={prepareSideFollowup} />
           : <p className="stub" role="status">{t('这个资源暂时无法显示。', 'This resource is not available to display.')}</p>}
+      </Suspense>
     </WorkbenchDock>}
 
     {/* 面板收起后把焦点交回输入坞：面板自己那一个过滤框带着 `autoFocus`，它收掉之后没人可交，落在页面上就得从页头重新 Tab 过去。 */}
@@ -2730,7 +2252,7 @@ export function App({ transport }: { transport: Transport }) {
       error={sideChat.error} onQuestion={sideChat.setQuestion}
       onClose={sideChat.closeDialog}
       onCreate={() => void sideChat.create()} />}
-    {settingsOpen && <SettingsDialog
+    {settingsOpen && <Suspense fallback={panelLoading}><SettingsDialog
       initialSection={settingsSection}
       client={client}
       sessionId={sessionId}
@@ -2751,7 +2273,7 @@ export function App({ transport }: { transport: Transport }) {
       onReconnect={() => void reconnect()}
       onEdit={reportSettingsEdits}
       onClose={() => { setSettingsOpen(false); setModelCatalogRevision((current) => current + 1); if (sessionId !== null) void refreshStatus(sessionId); }}
-    />}
+    /></Suspense>}
     {quitHold !== null && <HoldSheet
       lead={t('退出会丢弃以下未保存的设置：', 'Exiting will discard these unsaved settings:')}
       reasons={quitHold}

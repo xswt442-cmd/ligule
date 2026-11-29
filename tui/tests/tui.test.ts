@@ -788,7 +788,6 @@ test('the approval box names the shell backend and its executable', options, asy
   const { createElement } = await import('react');
   const { render } = await import('ink');
   const { PassThrough } = await import('node:stream');
-  const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
 
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -1815,7 +1814,6 @@ test('Ctrl+G says the editor is not configured instead of guessing one', options
   const { createElement } = await import('react');
   const { render } = await import('ink');
   const { PassThrough } = await import('node:stream');
-  const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
 
   const stdout = new PassThrough() as unknown as FakeOutput;

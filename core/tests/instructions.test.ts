@@ -129,7 +129,7 @@ test('the truncation notice counts the bytes actually kept rather than the budge
 // Linux 上大小写不同就是不同目录，入口那条判据本来就该拒。
 test('a boundary spelled in another case still stops the walk at the project root', async (t) => {
   if (process.platform !== 'win32') return t.skip('case-insensitive paths are a Windows property');
-  await withTree(async ({ root, boundary }) => {
+  await withTree(async ({ root }) => {
     await writeFile(join(root, 'AGENTS.md'), 'rules from above the project root');
     const result = await loadInstructions({
       boundary: join(root, 'Boundary'),

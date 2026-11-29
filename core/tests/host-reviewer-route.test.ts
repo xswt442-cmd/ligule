@@ -202,7 +202,7 @@ test('the reviewer reuses the session model instead of its own route', async () 
   await withReviewerHost(async ({ host, projectA, seen, approvals }) => {
     const client = approvingClient(approvals);
     const { sessionId } = await host.handle({ method: 'session.create', params: { projectRoot: projectA } }, client) as { sessionId: string };
-    const run = await host.handle({ method: 'run.start', params: { sessionId, input: '运行 script.js' } }, client);
+    await host.handle({ method: 'run.start', params: { sessionId, input: '运行 script.js' } }, client);
     assert.equal(seen.review.length, 1, 'auto 认不出命令形状时应交给复审');
     assert.equal(approvals.length, 0, '复审放行后不应再弹人工审批');
     // 复审与主 Agent 用同一份 Session 模型路由：本夹具只有一个 Provider 实例，

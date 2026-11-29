@@ -63,7 +63,7 @@ async function withApp(context: { client: Connection; sessionId: string; project
 test('resume opens the target before retiring the old lock and keeps a same-session resume open', async () => {
   await withTuiHost(async (context) => {
     const target = await context.client.request('session.create', {}) as { sessionId: string };
-    await withApp(context, async ({ frame, stdin, submit, wait }) => {
+    await withApp(context, async ({ frame, submit, wait }) => {
       await submit(`/resume ${target.sessionId.slice(0, 8)}`);
       await wait(() => frame().includes(`会话 ${target.sessionId.slice(0, 8)}`));
       assert.ok(context.requests.some((request) => request.method === 'session.open' && (request.params as { sessionId?: string }).sessionId === target.sessionId));

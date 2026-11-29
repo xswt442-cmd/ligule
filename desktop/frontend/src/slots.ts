@@ -1,11 +1,10 @@
 // Desktop 前端的槽位定义与 `core/src/kernel/slots.ts` 保持一致。
-// Host 声明槽位数据类型，插件注册内容；卸载时执行注册返回的清理函数。
-// 新增面板或状态项只需添加槽位描述，不需修改主渲染流程。
+// 内置面板注册到实际渲染的槽位；卸载时执行注册返回的清理函数。
 import type { ReactNode } from 'react';
 
 export type Panel<P> = {
   id: string;
-  title: string;
+  title: readonly [chinese: string, english: string];
   /** 尚未实现的面板，用于显示功能占位说明。 */
   pending?: boolean;
   view: (props: P) => ReactNode;
@@ -15,7 +14,8 @@ export type Slot = { name: string; accepts: (payload: unknown) => boolean };
 
 export const isPanel = (payload: unknown): boolean => {
   const value = payload as { id?: unknown; title?: unknown; view?: unknown };
-  return typeof value?.id === 'string' && typeof value?.title === 'string' && typeof value?.view === 'function';
+  return typeof value?.id === 'string' && Array.isArray(value.title) && value.title.length === 2
+    && value.title.every(label => typeof label === 'string') && typeof value.view === 'function';
 };
 
 export function createSlotRegistry<P>(slots: Slot[]) {
@@ -56,8 +56,4 @@ export function createSlotRegistry<P>(slots: Slot[]) {
 export const SLOTS: Slot[] = [
   { name: 'rail.sessions', accepts: isPanel },
   { name: 'rail.menu', accepts: isPanel },
-  { name: 'conversation.composer', accepts: isPanel },
-  { name: 'conversation.approval.detail', accepts: isPanel },
-  { name: 'header.status', accepts: isPanel },
-  { name: 'dock.panels', accepts: isPanel },
 ];

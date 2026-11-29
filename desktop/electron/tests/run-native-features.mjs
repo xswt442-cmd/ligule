@@ -216,13 +216,13 @@ try {
   assert.equal(invalidExport.blocker, 'preserve this file');
   assert.equal(invalidExport.targetExists, false);
 
-  const notificationFor = sessionId => ({
-    title: 'ligule',
-    body: 'Turn completed',
-    target: JSON.stringify({ sessionId, projectRoot: exportSessions.projectRoot }),
-    openLabel: 'Open conversation',
+  const notificationFor = (sessionId, locale) => ({
+    kind: 'completed',
+    sessionName: '',
+    target: { sessionId, projectRoot: exportSessions.projectRoot },
+    locale,
   });
-  report.cases.notificationA = await sendCommand('show-notification', notificationFor(exportSessions.sessionA), 15_000);
+  report.cases.notificationA = await sendCommand('show-notification', notificationFor(exportSessions.sessionA, 'en'), 15_000);
   report.cases.notificationAClick = await sendCommand('click-latest-notification');
   assert.equal(JSON.parse(report.cases.notificationAClick.target).sessionId, exportSessions.sessionA);
   await waitForSessionTitle('Export race A');
@@ -230,7 +230,7 @@ try {
   assert.equal(await fileExists(staleExportPath), false);
   report.cases.exportPanelOpen = await sendCommand('open-export-panel');
   assert.equal(report.cases.exportPanelOpen?.error, undefined, `could not open ExportPanel: ${report.cases.exportPanelOpen?.error ?? 'unknown error'}`);
-  report.cases.notificationB = await sendCommand('show-notification', notificationFor(exportSessions.sessionB), 15_000);
+  report.cases.notificationB = await sendCommand('show-notification', notificationFor(exportSessions.sessionB, 'zh'), 15_000);
   report.cases.exportPanelBeforeClick = await sendCommand('inspect-export-ui');
   report.cases.exportButtonClick = await sendCommand('click-export');
   assert.equal(report.cases.exportButtonClick?.error, undefined, `could not click ExportPanel: ${report.cases.exportButtonClick?.error ?? 'unknown error'}`);
@@ -280,10 +280,10 @@ try {
   report.cases.tray = await sendCommand('inspect-tray-window');
 
   const notification = {
-    title: 'ligule',
-    body: 'Turn completed',
-    target: JSON.stringify({ sessionId: '7b52f58e-2d65-4a49-b62f-1ba3f7064421', projectRoot: '' }),
-    openLabel: 'Open conversation',
+    kind: 'completed',
+    sessionName: '',
+    target: { sessionId: '7b52f58e-2d65-4a49-b62f-1ba3f7064421', projectRoot: '' },
+    locale: 'en',
   };
   const faultCount = report.nativeFaults.length;
   const notificationStarted = Date.now();

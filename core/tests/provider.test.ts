@@ -98,7 +98,7 @@ test('a tool call is assembled while the stream is still arriving', async () => 
     { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
     { type: 'message_stop' },
   ];
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const body = sseBody(turn);
     // 按 7 个字节一段写出去，切点落在 JSON 中间：拼装必须在接收期间做，不能等整帧到齐。
@@ -151,7 +151,7 @@ test('a reasoning block becomes reasoning events while the answer stays separate
     { type: 'content_block_stop', index: 1 },
     { type: 'message_stop' },
   ];
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody(turn));
   }, async (baseUrl) => {
@@ -171,7 +171,7 @@ test('a signature delta on another kind of block is reported as a broken stream'
     { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig' } },
     { type: 'message_stop' },
   ];
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody(turn));
   }, async (baseUrl) => {
@@ -192,7 +192,7 @@ test('a content block type nobody named is still refused', async () => {
     { type: 'content_block_start', index: 0, content_block: { type: 'audio', audio: {} } },
     { type: 'message_stop' },
   ];
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody(turn));
   }, async (baseUrl) => {
@@ -207,7 +207,7 @@ test('a content block type nobody named is still refused', async () => {
 });
 
 test('a rebuilt session reaches the wire as assistant turns and merged tool results', async () => {
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody(EMPTY_TURN));
   }, async (baseUrl, requests) => {
@@ -270,7 +270,7 @@ test('a retryable status is retried up to the boundary and a non-retryable one i
     assert.equal(requests.length, 3);
   });
 
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(503, { 'content-type': 'text/plain' });
     response.end('upstream is busy');
   }, async (baseUrl, requests) => {
@@ -284,7 +284,7 @@ test('a retryable status is retried up to the boundary and a non-retryable one i
     assert.equal(requests.length, 2, '尝试次数不超过定下的边界');
   });
 
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(400, { 'content-type': 'text/plain' });
     response.end('bad request');
   }, async (baseUrl, requests) => {
@@ -305,7 +305,7 @@ test('a tool call whose arguments are not valid JSON reports a stable code', asy
     { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
     { type: 'message_stop' },
   ];
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody(turn));
   }, async (baseUrl) => {
@@ -385,7 +385,7 @@ test('Chat Completions requires its DONE terminator', async () => {
 });
 
 test('an unsupported block type and a stream that starts late both report a stable code', async () => {
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody([
       { type: 'message_start', message: { usage: {} } },
@@ -398,7 +398,7 @@ test('an unsupported block type and a stream that starts late both report a stab
     );
   });
 
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody([{ type: 'content_block_start', index: 0, content_block: { type: 'text' } }]));
   }, async (baseUrl) => {
@@ -410,7 +410,7 @@ test('an unsupported block type and a stream that starts late both report a stab
 });
 
 test('a stream that ends inside a frame is reported instead of dropped', async () => {
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     // 最后一帧没有空行收尾：里面是一次没交出去的工具调用。
     response.write(sseBody([{ type: 'message_start', message: { usage: {} } }]));
@@ -509,7 +509,7 @@ test('one real round trip: the second request body is what the record rebuilds i
     ];
     // 答哪一轮看这一份请求里有没有工具结果，不看第几次连接：一次传输层的重试会让同一轮被问两次，
     // 按次数答的话测试断的是重试的次序，不是它本来要断的那件事。
-    await withEndpoint(async (attempt, response, request) => {
+    await withEndpoint(async (_attempt, response, request) => {
       const answered = JSON.stringify(request.body?.messages ?? []).includes('tool_result');
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end(sseBody(answered ? textTurn : toolTurn));
@@ -553,7 +553,7 @@ test('the usage the endpoint reports comes back as one event at the end', async 
     { type: 'message_delta', usage: { output_tokens: 7 } },
     { type: 'message_stop' },
   ];
-  await withEndpoint(async (attempt, response) => {
+  await withEndpoint(async (_attempt, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(sseBody(turn));
   }, async (baseUrl) => {

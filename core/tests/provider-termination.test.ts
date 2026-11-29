@@ -10,7 +10,7 @@ type ProviderFrame = { type: string; [key: string]: unknown };
 
 async function responseEvents(api: 'chat' | 'messages', frames: readonly unknown[]): Promise<ProviderEvent[]> {
   const server = createServer(async (request, response) => {
-    for await (const chunk of request) { /* consume the actual request */ }
+    for await (const _chunk of request) { /* consume the actual request */ }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(frames.map((frame) => `data: ${typeof frame === 'string' ? frame : JSON.stringify(frame)}\n\n`).join(''));
   });

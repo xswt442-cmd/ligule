@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createPermissionContext } from '../dist/kernel/permission.js';
 import { measuredPermissionContext, withTuiHost } from './helpers/tui-host.ts';

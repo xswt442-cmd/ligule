@@ -31,8 +31,8 @@ test('image previews allow only local blob images without widening executable or
   }
 });
 
-function notification(target = JSON.stringify({ sessionId: SESSION_ID, projectRoot: resolve('project') })): Record<string, unknown> {
-  return { title: 'ligule', body: 'Turn completed', target, openLabel: 'Open conversation' };
+function notification(target: unknown = { sessionId: SESSION_ID, projectRoot: resolve('project') }): Record<string, unknown> {
+  return { kind: 'completed', locale: 'en', sessionName: '', target };
 }
 
 test('validateFrame accepts a JSON object exactly at the UTF-8 byte limit', () => {
@@ -56,6 +56,11 @@ test('validateFrame rejects malformed, multiline, non-object, and oversized inpu
   assert.throws(() => validateFrame(oversized), /desktop_frame_invalid/u);
 });
 
+test('validateFrame reserves native request IDs for Electron Main', () => {
+  assert.throws(() => validateFrame('{"id":"desktop-main:request","result":{}}'), /desktop_ipc_reserved_id/u);
+  assert.equal(validateFrame('{"id":"renderer-request","result":{}}'), '{"id":"renderer-request","result":{}}');
+});
+
 test('validateDefaultName refuses path traversal and unsafe filename characters', () => {
   assert.equal(validateDefaultName('session-1.md'), 'session-1.md');
   for (const value of ['../session.md', 'folder/session.md', 'session..backup.md', 'name with space.md', 'name?.md', '.hidden.md', 'session.txt']) {
@@ -65,13 +70,19 @@ test('validateDefaultName refuses path traversal and unsafe filename characters'
 
 test('validateNotification accepts the fixed shape and rejects untrusted fields and values', () => {
   assert.equal(validateNotification(notification()).body, 'Turn completed');
+  assert.deepEqual(validateNotification({ ...notification(null), locale: 'zh', sessionName: '评审' }), {
+    title: 'ligule', body: '评审 · 本轮已完成', target: '', openLabel: '打开会话',
+  });
   const invalidValues = [
     { ...notification(), extra: 'field' },
     { ...notification(), body: 'Private session content' },
-    { ...notification(), title: 'ligule\u0000' },
-    { ...notification(JSON.stringify({ sessionId: 'not-a-uuid', projectRoot: resolve('project') })) },
-    { ...notification(JSON.stringify({ sessionId: SESSION_ID, projectRoot: 'relative/project' })) },
-    { ...notification(JSON.stringify({ sessionId: SESSION_ID, projectRoot: `${resolve('project')}\u0000` })) },
+    { ...notification(), kind: 'constructor' },
+    { ...notification(), locale: 'auto' },
+    { ...notification(), sessionName: 'Review\u0000' },
+    { ...notification(), sessionName: 'x'.repeat(121) },
+    notification({ sessionId: 'not-a-uuid', projectRoot: resolve('project') }),
+    notification({ sessionId: SESSION_ID, projectRoot: 'relative/project' }),
+    notification({ sessionId: SESSION_ID, projectRoot: `${resolve('project')}\u0000` }),
   ];
   for (const value of invalidValues) assert.throws(() => validateNotification(value), /desktop_notification_invalid/u);
 });

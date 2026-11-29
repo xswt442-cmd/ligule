@@ -5,10 +5,11 @@ import { execFileSync } from 'node:child_process';
 import spawn from 'cross-spawn';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertSymlinksInside, pruneForeignNativeDirectories } from '../scripts/runtime-tree.js';
 import { assertCoreRuntimeMatches } from '../scripts/core-runtime.js';
+import { assertInsideTestplace, assertRuntimeAppContents } from './runtime-layout.mjs';
 
 const root = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
 const vendor = join(root, 'desktop', 'vendor');
@@ -22,12 +23,6 @@ if (archived === undefined) {
   throw new Error(`desktop/node-pin.json has no "${target}" target; it lists ${Object.keys(pin.targets).join(', ')}`);
 }
 const archive = archived.file;
-
-async function sha256(path) {
-  const hash = createHash('sha256');
-  hash.update(await readFile(path));
-  return hash.digest('hex');
-}
 
 // 只有可执行文件的位置、目标平台和版本都匹配时才跳过下载，避免把其他平台的 Node 误认为可用。
 const nodeExe = join(vendor, 'node', target.startsWith('win32') ? 'node.exe' : 'node');
@@ -136,7 +131,7 @@ async function fetchAppTree() {
     await assertSymlinksInside(app);
     console.log(`deployed the locked production runtime -> ${app} (${target})`);
   } finally {
-    assertInsideRuntimeStaging(stagingRoot, scratchRoot);
+    assertInsideTestplace(stagingRoot, scratchRoot);
     await rm(stagingRoot, { recursive: true, force: true });
   }
 }
@@ -172,32 +167,6 @@ async function assertDeploySourceShape(stagedApp) {
   const hasModules = entries.some((entry) => entry.name === 'node_modules' && entry.isDirectory());
   if (!hasPackage || !hasModules || unexpected.length > 0) {
     throw new Error(`pnpm deploy produced unexpected Desktop package files: ${unexpected.join(', ') || 'package.json or node_modules is missing'}`);
-  }
-}
-
-async function assertRuntimeAppContents(appRoot) {
-  const entries = await readdir(appRoot, { withFileTypes: true });
-  const allowed = new Map([
-    ['node_modules', 'directory'],
-    ['package.json', 'file'],
-  ]);
-  const unexpected = entries.filter((entry) => {
-    const type = allowed.get(entry.name);
-    return type === undefined || (type === 'directory' ? !entry.isDirectory() : !entry.isFile());
-  }).map((entry) => entry.name);
-  const hasPackage = entries.some((entry) => entry.name === 'package.json' && entry.isFile());
-  const hasModules = entries.some((entry) => entry.name === 'node_modules' && entry.isDirectory());
-  if (!hasPackage || !hasModules || unexpected.length > 0) {
-    throw new Error(`the Desktop runtime app root has unexpected or missing entries: ${unexpected.join(', ') || 'package.json or node_modules is missing'}`);
-  }
-}
-
-function assertInsideRuntimeStaging(path, directory) {
-  const rootPath = resolve(directory);
-  const targetPath = resolve(path);
-  const relativePath = relative(rootPath, targetPath);
-  if (relativePath === '' || relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
-    throw new Error(`temporary Desktop runtime path must remain inside desktop/testplace/tmp: ${path}`);
   }
 }
 

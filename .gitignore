@@ -34,6 +34,10 @@ __pycache__/
 *.tgz
 *.tar.gz
 .npm/
+dist-tarball/
+dist-release/
+.cache/electron/
+.cache/typescript/
 
 # Environment & secrets
 .env

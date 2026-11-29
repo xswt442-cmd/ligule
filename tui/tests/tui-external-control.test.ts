@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createElement } from 'react';
 import { render } from 'ink';
@@ -196,7 +195,7 @@ test('TUI observes an externally locked session, answers a question, sends guida
   }));
 });
 
-test('TUI restores persisted records once when overlapping gap refreshes return out of order', async () => {
+test('TUI restores out-of-order records once and retries the last refresh without new events', async () => {
   await withTuiHost(async (context) => {
     const sessionId = 'tui-external-control-gap-session';
     const session = createSessionLog({
@@ -296,7 +295,8 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
         latestProjectedRowCount = latestEvents.flatMap((event) => projectRecord(event as unknown as TuiRecord)).length;
         return latest;
       }
-      if (readNumber === 4) {
+      if (readNumber === 3) throw Object.assign(new Error('observe_unavailable'), { code: 'observe_unavailable' });
+      if (readNumber === 5) {
         const late = await originalRequest(method, params);
         lateSnapshotCaptured = true;
         await lateResponseReleased;
@@ -339,7 +339,8 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
           'the delayed older snapshot must not emit the first record again');
         await session.append({ kind: 'assistant', text: 'P6 follow-up persisted assistant record.', toolCalls: [] });
         followUpReady = true;
-        await wait(() => transcriptReads >= 3 && frame().includes('P6 follow-up persisted assistant record'));
+        await wait(() => transcriptReads >= 4 && frame().includes('P6 follow-up persisted assistant record'));
+        assert.ok(output().includes('observe_unavailable'), 'the then-idle session recovered after the failed read');
         assert.equal(outputCount('P6 first overlapping persisted assistant record'), 1,
           'the next refresh must not repeat records below the committed cursor');
         assert.equal(outputCount('P6 newest persisted assistant record'), 1,
@@ -353,7 +354,7 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
         'persisted assistant records remain in sequence order');
         await session.append({ kind: 'assistant', text: 'P6 stale-session response record.', toolCalls: [] });
         lateReadReady = true;
-        await wait(() => transcriptReads >= 4 && lateSnapshotCaptured);
+        await wait(() => transcriptReads >= 5 && lateSnapshotCaptured);
         await type(`/resume ${context.sessionId.slice(0, 8)}`);
         await wait(() => frame().includes(`会话 ${context.sessionId.slice(0, 8)}`));
         assert.equal(outputCount('P6 stale-session response record'), 0,
@@ -368,6 +369,88 @@ test('TUI restores persisted records once when overlapping gap refreshes return 
     } finally {
       releaseOlderResponse();
       releaseLateResponse();
+      await runtime.close();
+      await session.close();
+    }
+  });
+});
+
+test('external control Ctrl+O uses session.observe and incoming approval closes open panels without blocking approval keys', async () => {
+  await withTuiHost(async (context) => {
+    const sessionId = 'tui-external-control-panel-approval';
+    const session = createSessionLog({
+      directory: context.sessionDirectory,
+      id: sessionId,
+      meta: { projectRoot: context.projectDirectory },
+    });
+    await session.append({ kind: 'user', text: 'Run external check.', origin: 'controller' });
+    await session.acquire();
+
+    let pending: { requestId: string; sessionId: string; operationId: string; type: 'approval'; createdAt: number; details: Record<string, unknown> }[] = [];
+    const actions: RecordedAction[] = [];
+    const runtime = createAgentControlRuntime(context.projectDirectory, async (requestedSession, request) => {
+      assert.equal(requestedSession, sessionId);
+      actions.push(request);
+      if (request.action === 'status') {
+        return {
+          operationId: 'external-panel-op',
+          sessionId,
+          state: pending.length > 0 ? 'waiting_approval' : 'running',
+          ownership: 'external',
+          phase: pending.length > 0 ? 'awaiting_input' : null,
+          progress: null,
+          pendingInteractions: pending,
+          events: [],
+          nextCursor: 0,
+          hasMoreEvents: false,
+          eventGap: false,
+          firstAvailableCursor: 1,
+          queue: [],
+          queuePaused: false,
+          currentOperationId: 'external-panel-op',
+        };
+      }
+      if (request.action === 'reply') {
+        pending = [];
+        return { sessionId, requestId: request.requestId, source: 'human', resolved: true };
+      }
+      return { ok: true };
+    });
+
+    try {
+      await runtime.register(sessionId);
+      await withApp(context, async ({ stdin, wait, frame, type }) => {
+        await type(`/resume ${sessionId}`);
+        await wait(() => actions.some((action) => action.action === 'status')
+          && (frame().includes('External agent is running') || frame().includes('外控 Agent 正在运行')));
+
+        // Ctrl+O 打开完整历史时应调用 session.observe（而非 session.read）
+        const observeBefore = context.requests.filter((r) => r.method === 'session.observe').length;
+        const readBefore = context.requests.filter((r) => r.method === 'session.read').length;
+        stdin.write('\u000f');
+        await wait(() => context.requests.filter((r) => r.method === 'session.observe').length > observeBefore);
+        assert.equal(context.requests.filter((r) => r.method === 'session.read').length, readBefore, 'external control Ctrl+O must not call session.read');
+        stdin.write('\u001b');
+        await wait(() => !frame().includes('完整历史') && !frame().includes('Full conversation'));
+
+        // 打开面板后收到新审批，面板应自动关闭且 y 键可直接批准
+        stdin.write('\u0010');
+        await wait(() => frame().includes('选择模型') || frame().includes('local-test-model'));
+        pending = [{
+          requestId: 'ext-approval-1',
+          sessionId,
+          operationId: 'external-panel-op',
+          type: 'approval',
+          createdAt: Date.now(),
+          details: { tool: 'exec', command: 'echo ok', args: { command: 'echo ok' }, rememberable: false },
+        }];
+        await wait(() => frame().includes('echo ok') && !frame().includes('选择模型'));
+        stdin.write('y');
+        await wait(() => actions.some((action) => action.action === 'reply' && action.requestId === 'ext-approval-1'));
+        const reply = actions.find((action) => action.action === 'reply' && action.requestId === 'ext-approval-1')!;
+        assert.equal(reply.decision, 'allow');
+      });
+    } finally {
       await runtime.close();
       await session.close();
     }

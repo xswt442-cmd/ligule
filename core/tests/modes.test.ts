@@ -274,7 +274,7 @@ test('a session built by the Host asks the provider with only the mode-selected 
 
 // 模式变更在当前轮次结束后生效；生效前再次选择当前模式会撤销待处理的变更。
 test('a switch asked for during a round takes effect only once that round ends', async () => {
-  await withLayout(async ({ directories, projectRoot, userHome }) => {
+  await withLayout(async ({ directories, projectRoot }) => {
     await writeMode(directories, 'user', 'readonly', complete('["read"]'));
     await writeMode(directories, 'user', 'wide', complete('["read", "find"]'));
     const config = createConfig({

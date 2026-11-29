@@ -1,8 +1,8 @@
-export interface DesktopNotification {
-  title: string;
-  body: string;
-  target: string;
-  openLabel: string;
+export interface NotificationRequest {
+  kind: 'question' | 'approval' | 'completed' | 'failed' | 'disconnected';
+  sessionName: string;
+  target: { sessionId: string; projectRoot: string } | null;
+  locale: 'zh' | 'en';
 }
 
 export interface DesktopAppInfo {
@@ -30,7 +30,7 @@ export interface DesktopApi {
   onQuitRequested(handler: () => void): () => void;
   notificationPermission(): Promise<boolean>;
   requestNotificationPermission(): Promise<'granted' | 'denied' | 'default'>;
-  showNotification(notification: DesktopNotification): Promise<void>;
+  showNotification(notification: NotificationRequest): Promise<void>;
   onNotificationOpen(handler: (target: string) => void): () => void;
   updateTray(label: string, attention: boolean, language: 'zh' | 'en'): Promise<void>;
 }

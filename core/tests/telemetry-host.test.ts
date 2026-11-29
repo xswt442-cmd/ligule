@@ -278,7 +278,7 @@ test('Loop classifies permission and tool restrictions as refused outcomes', asy
   t.after(async () => rm(directory, { recursive: true, force: true }));
   const config = createConfig({ user: { boundary: directory } });
   const telemetry = createTelemetry({ enabled: true, directory });
-  for (const [name, code, permission, restrict] of [
+  for (const [name, , permission, restrict] of [
     ['write_file', 'permission_read_only', createPermissionContext('read-only', 'disabled', DEFAULT_PERMISSION_CONTEXT.capabilities), false],
     ['read_file', 'tool_denied', undefined, true],
   ] as [string, string, HostOptions['permission'], boolean][]) {

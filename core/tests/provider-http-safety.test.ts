@@ -34,7 +34,7 @@ function safeFailure(code: string) {
 }
 
 test('Provider HTTP failure does not expose an upstream response body', async () => {
-  await endpoint((request, response) => {
+  await endpoint((_request, response) => {
     response.writeHead(401);
     response.end(`invalid authorization: ${SENTINEL}`);
   }, async (url) => {
@@ -52,7 +52,7 @@ test('Provider HTTP failure does not expose an upstream response body', async ()
 });
 
 test('Malformed SSE JSON does not expose response text through details or causes', async () => {
-  await endpoint((request, response) => {
+  await endpoint((_request, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(`data: ${SENTINEL}\n\n`);
   }, async (url) => {
@@ -73,7 +73,7 @@ test('Malformed SSE JSON does not expose response text through details or causes
 });
 
 test('Aborting a request settles a stream that never sends data', async () => {
-  await endpoint((request, response) => {
+  await endpoint((_request, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.write(': keep-alive\n\n');
   }, async (url) => {
@@ -113,7 +113,7 @@ test('parseSse settles a pending read when the stream itself ignores the abort s
 });
 
 test('Aborting while reading an HTTP error body reports cancellation, not an HTTP error', async () => {
-  await endpoint((request, response) => {
+  await endpoint((_request, response) => {
     response.writeHead(400, { 'content-type': 'application/json' });
     response.write('{"error":"partial');
   }, async (url) => {
@@ -130,7 +130,7 @@ test('Aborting while reading an HTTP error body reports cancellation, not an HTT
 });
 
 test('Aborting a JSON body read settles and reports cancellation', async () => {
-  await endpoint((request, response) => {
+  await endpoint((_request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' });
     response.write('{"partial":');
   }, async (url) => {
@@ -180,7 +180,7 @@ test('A rejecting cancel still settles the aborted stream', async () => {
 });
 
 test('context overflow remains recognizable without disclosing the upstream diagnostic', async () => {
-  await endpoint((request, response) => {
+  await endpoint((_request, response) => {
     response.writeHead(400);
     response.end(JSON.stringify({ error: { code: 'context_length_exceeded', message: SENTINEL } }));
   }, async (url) => {

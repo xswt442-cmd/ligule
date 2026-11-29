@@ -322,7 +322,7 @@ test('the manifest records attempts without inventing task outcomes', async () =
     const job = join(runDirectory, 'job.json');
     await writeFile(job, '{"job_name":"fixture"}\n', 'utf8');
     const jobRoot = join(runDirectory, 'harbor', 'job-1');
-    const writeResult = async (task: string, trial: string, body: Record<string, unknown>): Promise<string> => {
+    const writeResult = async (_task: string, trial: string, body: Record<string, unknown>): Promise<string> => {
       const directory = join(jobRoot, trial);
       await mkdir(join(directory, 'agent'), { recursive: true });
       await writeFile(join(directory, 'result.json'), `${JSON.stringify(body)}\n`, 'utf8');

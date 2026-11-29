@@ -4,13 +4,16 @@ import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const SOURCE_ROOTS: readonly string[] = ['core/src', 'tui/src', 'desktop', 'scripts', 'tests', 'core/tests', 'tui/tests'];
+const SOURCE_ROOTS: readonly string[] = [
+  'core/src', 'tui/src', 'desktop', 'scripts', 'tests', 'core/tests', 'tui/tests',
+  'evals', '.github/engineering', '.agents/skills', 'dependency-cruiser.cjs',
+];
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
 const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules', 'dist', 'vendor', 'release', 'testplace']);
 
 export type SyntaxFailure = { file: string; output: string };
 
-export function collectJavaScriptFiles(root: string = REPOSITORY_ROOT, directories: readonly string[] = SOURCE_ROOTS): string[] {
+export function collectJavaScriptFiles(root: string = REPOSITORY_ROOT, entries: readonly string[] = SOURCE_ROOTS): string[] {
   const found: string[] = [];
   const visit = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -22,10 +25,12 @@ export function collectJavaScriptFiles(root: string = REPOSITORY_ROOT, directori
     }
   };
 
-  for (const relativeDirectory of directories) {
-    const directory = resolve(root, relativeDirectory);
-    if (!statSync(directory).isDirectory()) throw new Error(`syntax scan root is not a directory: ${relativeDirectory}`);
-    visit(directory);
+  for (const entry of entries) {
+    const path = resolve(root, entry);
+    const info = statSync(path);
+    if (info.isDirectory()) visit(path);
+    else if (info.isFile() && SOURCE_EXTENSIONS.has(extensionOf(path))) found.push(path);
+    else throw new Error(`syntax scan root is not a directory or JavaScript file: ${entry}`);
   }
   return [...new Set(found)].sort();
 }

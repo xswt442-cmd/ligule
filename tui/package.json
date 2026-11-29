@@ -1,6 +1,6 @@
 {
   "name": "ligule",
-"version": "0.1.3",
+"version": "0.1.4",
   "description": "共享会话与工具内核的命令行和终端 AI 助手。An AI agent harness for the command line and terminal.",
   "type": "module",
   "bin": {
@@ -41,7 +41,8 @@
   "keywords": ["agent", "harness", "agent-harness", "tui"],
   "scripts": {
     "build": "tsc -b tsconfig.json",
-    "test": "pnpm --filter @ligule/core run build && pnpm run build && node --experimental-strip-types --test --test-reporter=../scripts/test-summary-reporter.mjs --import ../tests/hooks/isolated-data-root.ts tests/*.test.js tests/*.test.ts",
+    "test": "pnpm run build && pnpm run test:built",
+    "test:built": "node --experimental-strip-types --test --test-reporter=../scripts/test-summary-reporter.mjs --import ../tests/hooks/isolated-data-root.ts tests/*.test.ts",
     "check-pack": "node ../scripts/check-pack.js",
     "pack-release": "node ../scripts/pack-release.js",
     "verify-install": "node ../scripts/verify-install.js",

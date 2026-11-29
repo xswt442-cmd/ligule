@@ -8,5 +8,19 @@ export default defineConfig(({ command }) => ({
   html: { cspNonce: command === 'serve' ? process.env.LIGULE_DESKTOP_CSP_NONCE : undefined },
   clearScreen: false,
   server: { port: 5188, strictPort: true },
-  build: { outDir: 'dist', target: 'es2022' },
+  build: {
+    outDir: 'dist',
+    target: 'es2022',
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'react', test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler|react-virtuoso)[\\/]/ },
+            { name: 'controls', test: /[\\/]node_modules[\\/](?:@radix-ui[\\/]|radix-ui[\\/]|lucide-react[\\/])/ },
+            { name: 'markdown', test: /[\\/]node_modules[\\/](?:marked|highlight\.js|dompurify)[\\/]/ },
+          ],
+        },
+      },
+    },
+  },
 }));

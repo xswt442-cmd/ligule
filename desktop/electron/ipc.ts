@@ -22,12 +22,7 @@ export function registerDesktopIpc(window: BrowserWindow, page: string, host: Ho
             platform: process.platform, architecture: process.arch,
             electronVersion: process.versions.electron ?? 'unknown', build: null,
           };
-          case 'ligule:host-send': {
-            const frame = validateFrame(args[0]);
-            const parsed = JSON.parse(frame) as { id?: unknown };
-            if (typeof parsed.id === 'string' && parsed.id.startsWith('desktop-main:')) throw new Error('desktop_ipc_reserved_id');
-            return await host.send(frame);
-          }
+          case 'ligule:host-send': return await host.sendRendererFrame(validateFrame(args[0]));
           case 'ligule:host-restart': return await host.restart();
           case 'ligule:default-workspace': return await native.defaultWorkspace();
           case 'ligule:workspace-directory': {

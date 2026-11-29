@@ -2,6 +2,8 @@
 // 动作名保持稳定，用户覆盖只更改对应按键。
 // 绑定按作用范围区分；同一范围内冲突，不同范围可以复用同一按键。
 
+import type { Locale } from '@ligule/core/tui.js';
+
 /** Ink 返回的按键事件中本模块使用的字段。 */
 export type InkKey = {
   ctrl?: boolean;
@@ -166,12 +168,14 @@ export const KEYMAP: Readonly<Record<TerminalAction, Binding>> = {
 // 单独按下 `Control` 或 `Meta` 不构成有效快捷键。
 const BARE_MODIFIERS = ['control', 'shift', 'alt', 'meta'];
 const MODIFIERS = ['ctrl', 'shift', 'alt', 'meta'];
+// `specOf` 仅产出这三种修饰键，且按固定顺序排列。
+const PARSE_MODIFIERS = ['ctrl', 'shift', 'meta'] as const;
 
 // 将规范按键名称映射为界面显示名称，例如 `pageup` 显示为 `PageUp`。
 const KEY_NAMES: Readonly<Record<string, string>> = {
   enter: 'Enter', escape: 'Esc', tab: 'Tab', backspace: 'Backspace', delete: 'Delete',
   arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→',
-  pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End', ' ': '空格',
+  pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End',
 };
 
 /** 将 Ink 按键事件转换为规范名称，例如 `ctrl+r`、`shift+enter` 和 `arrowup`。 */
@@ -214,19 +218,22 @@ export function parseSpec(text: string): string | null {
   if (parts.some((part) => part === '')) return null;
   const key = parts[parts.length - 1]!;
   const mods = parts.slice(0, -1);
-  if (mods.some((mod) => !MODIFIERS.includes(mod))) return null;
-  const aliases: Record<string, string> = { esc: 'escape', return: 'enter', arrowup: 'uparrow', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright', pgup: 'pageup', pgdn: 'pagedown', del: 'delete', space: ' ' };
+  if (mods.some((mod) => !PARSE_MODIFIERS.includes(mod as typeof PARSE_MODIFIERS[number]))) return null;
+  if (new Set(mods).size !== mods.length) return null;
+  const orderedMods = PARSE_MODIFIERS.filter((mod) => mods.includes(mod));
+  const aliases: Record<string, string> = { esc: 'escape', return: 'enter', arrowup: 'arrowup', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright', pgup: 'pageup', pgdn: 'pagedown', del: 'delete', space: ' ' };
   const named = aliases[key] ?? key;
   if (BARE_MODIFIERS.includes(named) || !(KEY_NAMES[named] !== undefined || named.length === 1)) return null;
-  return [...mods, named].join('+');
+  return [...orderedMods, named].join('+');
 }
 
-/** 应用用户键位覆盖；返回未知动作和无效按键，其他有效绑定照常应用。 */
+/** 应用用户键位覆盖；先恢复默认绑定，再返回未知动作和无效按键，其他有效绑定照常应用。 */
 export function applyOverrides(overrides: Record<string, string>): { readonly applied: TerminalAction[]; readonly refused: string[] } {
+  Object.assign(CURRENT, defaultSpecs());
   const applied: TerminalAction[] = [];
   const refused: string[] = [];
   for (const [action, text] of Object.entries(overrides)) {
-    if (!isTerminalAction(action)) { refused.push(`${action}（表里没有这一个动作）`); continue; }
+    if (!isTerminalAction(action)) { refused.push(action); continue; }
     const spec = parseSpec(text);
     if (spec === null) { refused.push(`${action}: ${text}`); continue; }
     CURRENT[action] = spec;
@@ -251,14 +258,15 @@ export function keyHint(...actions: TerminalAction[]): string {
 }
 
 /** 将规范按键名转换为界面显示格式；未知名称原样返回。 */
-export function formatKeys(spec: string): string {
-  const parts = spec.trim().toLowerCase().split('+');
+export function formatKeys(spec: string, locale: Locale = 'zh'): string {
+  const normalized = spec === ' ' ? spec : spec.endsWith('+ ') ? spec.trimStart() : spec.trim();
+  const parts = normalized.toLowerCase().split('+');
   if (parts.length === 0 || parts.some((part) => part === '')) return spec;
   const mods = parts.slice(0, -1);
   if (mods.some((mod) => !MODIFIERS.includes(mod))) return spec;
   const key = parts[parts.length - 1]!;
   const head = mods.map((mod) => (mod === 'meta' ? 'Cmd' : mod[0]!.toUpperCase() + mod.slice(1)));
-  const tail = KEY_NAMES[key] ?? (key.length === 1 ? key.toUpperCase() : null);
+  const tail = key === ' ' ? (locale === 'zh' ? '空格' : 'Space') : KEY_NAMES[key] ?? (key.length === 1 ? key.toUpperCase() : null);
   return tail === null ? spec : [...head, tail].join('+');
 }
 

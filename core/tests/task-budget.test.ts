@@ -13,7 +13,7 @@ test('a Loop forwards its task deadline to the provider without a separate calle
   const budget = createTaskBudget({ maxModelCalls: 1, timeoutMs: 80, requestTimeoutMs: 50 });
   const keepAlive = setTimeout(() => {}, 1_000);
   const provider = { async *stream(_request: ModelRequest, { signal }: { readonly signal?: AbortSignal }) {
-    await new Promise((resolve, reject) => {
+    await new Promise((_resolve, reject) => {
       if (signal!.aborted) reject(signal!.reason);
       else signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
     });

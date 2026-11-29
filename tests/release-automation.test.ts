@@ -391,6 +391,9 @@ test('published Desktop draft verification accepts GitHub-normalized names but r
     await writeFile(join(draft, winName), 'tampered installer');
     assert.throws(() => verifyDesktopDraft(draft, tag, commit), /SHA-256 mismatch/);
     await copyFile(join(artifacts, win.target, win.name), join(draft, winName));
+    await rm(join(draft, winName));
+    assert.throws(() => verifyDesktopDraft(draft, tag, commit), { code: 'ENOENT' });
+    await copyFile(join(artifacts, win.target, win.name), join(draft, winName));
 
     await writeFile(join(draft, 'unverified.dmg'), 'untrusted asset');
     assert.throws(() => verifyDesktopDraft(draft, tag, commit), /missing or unexpected assets/);
@@ -411,6 +414,15 @@ test('release workflows split CI, tagging, and product publication and keep proc
   const npmPublish = workflow('npm-publish');
   const desktopPublish = workflow('desktop-publish');
   const ci = workflow('ci');
+  for (const config of [tag, npmPublish, desktopPublish, ci]) {
+    for (const job of Object.values(config.jobs)) {
+      for (const step of job.steps) {
+        if (/^actions\/(?:checkout|setup-node|upload-artifact|download-artifact)@/u.test(step.uses ?? '')) {
+          assert.match(step.uses ?? '', /@[a-f0-9]{40}$/u);
+        }
+      }
+    }
+  }
 
   assert.equal(tag.on.workflow_dispatch.inputs.action, undefined,
     'version preparation must be handled in normal development, not by a release-specific PR');
@@ -419,7 +431,7 @@ test('release workflows split CI, tagging, and product publication and keep proc
   assert.deepEqual(tag.on.workflow_dispatch.inputs.product.options, ['cli', 'desktop']);
   const setupJobs: [Workflow, string][] = [[npmPublish, 'npm'], [npmPublish, 'github-notes'], [desktopPublish, 'preflight'], [desktopPublish, 'draft'], [desktopPublish, 'publish']];
   for (const [workflowConfig, jobName] of setupJobs) {
-    const setup = workflowConfig.jobs[jobName].steps.find((step) => step.uses === 'actions/setup-node@v7');
+    const setup = workflowConfig.jobs[jobName].steps.find((step) => step.uses?.startsWith('actions/setup-node@'));
     assert.equal(setup?.with?.['package-manager-cache'], false,
       `${jobName} must disable pnpm auto-caching when pnpm is not installed`);
   }
@@ -476,9 +488,9 @@ test('release workflows split CI, tagging, and product publication and keep proc
   assert.doesNotMatch(JSON.stringify(npmPublish.jobs.checks), /pnpm test/);
   const releaseVerify = npmPublish.jobs.verify;
   assert.deepEqual(releaseVerify.strategy.matrix.os, ['ubuntu-24.04', 'windows-latest']);
-  assert.ok(npmPublish.jobs.checks.steps.some((step) => step.uses === 'actions/upload-artifact@v7'
+  assert.ok(npmPublish.jobs.checks.steps.some((step) => step.uses?.startsWith('actions/upload-artifact@')
     && step.with?.name === 'npm-tarball'));
-  assert.equal(releaseVerify.steps.filter((step) => step.uses === 'actions/download-artifact@v8')[0]?.with?.name, 'npm-tarball');
+  assert.equal(releaseVerify.steps.filter((step) => step.uses?.startsWith('actions/download-artifact@'))[0]?.with?.name, 'npm-tarball');
   assert.ok(releaseVerify.steps.some((step) => step.run?.includes('verify-install') && step.run.includes('realpath')),
     'Linux release verification must pass an absolute tarball path');
   assert.ok(releaseVerify.steps.some((step) => step.shell === 'pwsh' && step.run?.includes('verify-install') && step.run.includes('Resolve-Path')),
@@ -504,7 +516,7 @@ test('release workflows split CI, tagging, and product publication and keep proc
   const ciConsumer = ci.jobs['cli-consumer'];
   assert.deepEqual(ciConsumer.needs, 'cli-package');
   assert.deepEqual(ciConsumer.strategy.matrix.os, ['ubuntu-24.04', 'windows-latest']);
-  assert.equal(ciConsumer.steps.filter((step) => step.uses === 'actions/download-artifact@v8')[0]?.with?.name,
+  assert.equal(ciConsumer.steps.filter((step) => step.uses?.startsWith('actions/download-artifact@'))[0]?.with?.name,
     'ligule-cli-tarball-${{ github.run_id }}');
   assert.ok(ciConsumer.steps.some((step) => step.run?.includes('verify-install') && step.run.includes('realpath')),
     'Linux CI verification must pass an absolute tarball path');
@@ -522,7 +534,7 @@ test('release workflows split CI, tagging, and product publication and keep proc
   assert.ok(registrySteps.some((step) => step.run === 'pnpm install --frozen-lockfile'));
   // 只要求动作被钉在某个完整提交上，版本升级由 dependabot 改动作引用即可，不必同步改测试。
   const pnpmSetup = registrySteps.findIndex((step) => /^pnpm\/action-setup@[0-9a-f]{40}$/u.test(step.uses ?? ''));
-  assert.ok(pnpmSetup >= 0 && pnpmSetup < registrySteps.findIndex((step) => step.uses === 'actions/setup-node@v7'),
+  assert.ok(pnpmSetup >= 0 && pnpmSetup < registrySteps.findIndex((step) => step.uses?.startsWith('actions/setup-node@')),
   'pnpm must exist before setup-node configures pnpm caching');
 
   assert.ok(desktopPublish.on.workflow_dispatch);

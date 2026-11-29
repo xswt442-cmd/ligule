@@ -793,10 +793,13 @@ export function createFakeHost(options: { events?: number } = {}): Transport & {
       answer(JSON.parse(text) as Frame);
     },
     onFrame: (handle) => {
-      emit = (frame) => handle(JSON.stringify(frame));
+      const forward = (frame: Frame) => handle(JSON.stringify(frame));
+      emit = forward;
+      return () => { if (emit === forward) emit = () => {}; };
     },
     onLog: (handle) => {
       handle('宿主：这一份是开发用的假宿主，帧不经管道');
+      return () => {};
     },
     // 测量与手工试形状用的那一个入口：往现在开着的那一份会话上补一条刚落盘的事件。
     pushEvent: (event) => {
@@ -811,6 +814,7 @@ export function createFakeHost(options: { events?: number } = {}): Transport & {
     },
     onQuit: (handle) => {
       quitRequest = handle;
+      return () => { if (quitRequest === handle) quitRequest = undefined; };
     },
     // 假宿主不真收进程：记下界面确认了几次，检查按这一次数判（方案 6.4 那张确认的读数）。
     quit: async () => {

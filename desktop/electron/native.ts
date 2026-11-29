@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, Menu, Notification, Tray, shell } from 'ele
 import { execFile } from 'node:child_process';
 import { lstat, mkdir } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
-import type { DesktopNotification } from './api.js';
+import type { DesktopNotification } from './security.js';
 
 const STATUS_NOTIFIER_SERVICE = 'org.kde.StatusNotifierWatcher';
 const STATUS_NOTIFIER_PATH = '/StatusNotifierWatcher';

@@ -544,7 +544,7 @@ test('a cancelled run persists its terminal and answers every dispatched call', 
       session,
     });
     const controller = new AbortController();
-    kernel.register(tool('long', async (args, context) => {
+    kernel.register(tool('long', async (_args, context) => {
       setTimeout(() => controller.abort(), 5);
       await sleep(20);
       if (context.signal!.aborted) throw new KernelError('exec_cancelled');

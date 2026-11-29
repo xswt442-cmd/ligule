@@ -621,7 +621,7 @@ test('a tool reads the configuration snapshot and the logger from the context it
     },
   });
   kernel.register(makeTool('read', {
-    run: async (args, context) => {
+    run: async (_args, context) => {
       context.logger.log('reading');
       return (context.config.sandbox as Record<string, unknown>).network;
     },
@@ -635,7 +635,7 @@ test('a fresh kernel hands tools an empty read-only snapshot and a silent logger
   let logger!: Logger;
   const kernel = createKernel();
   kernel.register(makeTool('read', {
-    run: async (args, context) => {
+    run: async (_args, context) => {
       snapshot = context.config;
       logger = context.logger;
       return 'ok';
@@ -662,13 +662,14 @@ test('product manifests carry independent release versions while Core stays priv
   assert.equal(core.name, '@ligule/core');
   assert.equal(core.private, true);
   assert.equal(Object.hasOwn(core, 'version'), false);
-  for (const [name, manifest] of [['tui', tui], ['desktop', desktop], ['frontend', frontend]] as [string, PackageManifest][]) {
+  for (const [name, manifest] of [['tui', tui], ['desktop', desktop]] as [string, PackageManifest][]) {
     assert.match(manifest.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/, `${name} version must be stable X.Y.Z`);
   }
   assert.equal(tui.name, 'ligule');
   assert.equal(desktop.name, 'ligule-desktop');
   assert.equal(desktop.private, true);
   assert.equal(frontend.private, true);
+  assert.equal(Object.hasOwn(frontend, 'version'), false);
   assert.equal(desktop.main, 'electron/dist/main.js');
   assert.equal(desktop.scripts.build, 'node ./build.mjs');
   assert.equal(core.dependencies['@vscode/ripgrep'], '1.18.0');
@@ -696,4 +697,41 @@ test('provider diagnostics share one category table and one summary', async () =
 
   const withoutStatus = parseProviderDiagnostic({ category: 'transport', attempts: 1, responseReceived: false, streamReceived: false, recoverable: false });
   assert.equal(providerDiagnosticText(withoutStatus as ProviderDiagnostic).zh, 'HTTP 状态未知 · 传输故障 · 尝试 1 次 · 未收到响应 · 未收到响应流 · 不可安全重试');
+});
+
+test('kernel rechecks currentPermission after policy evaluation for non-file-write tools', async () => {
+  let activePermission = createPermissionContext('workspace-write', 'policy', {
+    filesystemRead: 'partial', filesystemWrite: 'partial', network: 'full', process: 'full',
+  });
+  let ran = false;
+  const policy = createDecisionChain({
+    mode: 'ask',
+    ask: async () => {
+      activePermission = createPermissionContext('workspace-write', 'disabled', {
+        filesystemRead: 'partial', filesystemWrite: 'partial', network: 'full', process: 'full',
+      });
+      return { decision: 'allow' };
+    },
+  });
+  const kernel = createKernel({
+    config: createConfig({ user: { boundary: process.cwd() } }),
+    permission: activePermission,
+    permissionForCall: () => activePermission,
+    policy,
+  });
+  kernel.register({
+    name: 'net_probe',
+    description: 'probe network',
+    access: 'network',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async run() {
+      ran = true;
+      return { ok: true };
+    },
+  });
+  await assert.rejects(
+    () => kernel.call('net_probe', {}),
+    (error) => error instanceof KernelError && error.code === 'permission_network_denied',
+  );
+  assert.equal(ran, false, 'tool must not run after permission was downgraded during approval');
 });

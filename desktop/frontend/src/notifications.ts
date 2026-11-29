@@ -1,14 +1,14 @@
 import type { Locale } from './locale';
+import type { NotificationRequest } from '../../electron/api';
 
 export const NOTIFICATION_KINDS = ['question', 'approval', 'completed', 'failed', 'disconnected'] as const;
-export type NotificationKind = typeof NOTIFICATION_KINDS[number];
+export type NotificationKind = NotificationRequest['kind'];
 export type NotificationPreferences = { enabled: boolean } & Record<NotificationKind, boolean>;
-export type NotificationTarget = { sessionId: string; projectRoot: string };
-export type NativeNotification = { title: string; body: string; target: string; openLabel: string };
+export type NotificationTarget = NonNullable<NotificationRequest['target']>;
 export type NotificationBridge = {
   permission: () => Promise<boolean>;
   requestPermission: () => Promise<'granted' | 'denied' | 'default'>;
-  show: (notification: NativeNotification) => Promise<void>;
+  show: (notification: NotificationRequest) => Promise<void>;
   onOpen: (handler: (target: string) => void) => Promise<() => void>;
   updateTray: (label: string, attention: boolean, language: Locale) => Promise<void>;
 };
@@ -25,22 +25,8 @@ export function notificationsFrom(value: unknown): NotificationPreferences {
   ])) as NotificationPreferences;
 }
 
-export function notificationOf(kind: NotificationKind, locale: Locale, target?: NotificationTarget, name = ''): NativeNotification {
-  const labels: Record<NotificationKind, [string, string]> = {
-    question: ['需要你的回答', 'Your answer is needed'],
-    approval: ['有操作等待审批', 'An action needs approval'],
-    completed: ['本轮已完成', 'Turn completed'],
-    failed: ['本轮运行失败', 'Turn failed'],
-    disconnected: ['连接已中断', 'Connection interrupted'],
-  };
-  const label = labels[kind][locale === 'zh' ? 0 : 1];
-  // 通知只使用产品状态与会话名称，不带密钥、命令、模型正文或提问内容。
-  return {
-    title: 'ligule',
-    body: name === '' ? label : `${name} · ${label}`,
-    target: target === undefined ? '' : JSON.stringify(target),
-    openLabel: locale === 'zh' ? '打开会话' : 'Open conversation',
-  };
+export function notificationOf(kind: NotificationKind, locale: Locale, target?: NotificationTarget, sessionName = ''): NotificationRequest {
+  return { kind, locale, target: target ?? null, sessionName };
 }
 
 export function notificationTarget(value: string): NotificationTarget | null {
