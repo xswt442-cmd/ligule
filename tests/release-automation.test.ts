@@ -391,6 +391,9 @@ test('published Desktop draft verification accepts GitHub-normalized names but r
     await writeFile(join(draft, winName), 'tampered installer');
     assert.throws(() => verifyDesktopDraft(draft, tag, commit), /SHA-256 mismatch/);
     await copyFile(join(artifacts, win.target, win.name), join(draft, winName));
+    await rm(join(draft, winName));
+    assert.throws(() => verifyDesktopDraft(draft, tag, commit), { code: 'ENOENT' });
+    await copyFile(join(artifacts, win.target, win.name), join(draft, winName));
 
     await writeFile(join(draft, 'unverified.dmg'), 'untrusted asset');
     assert.throws(() => verifyDesktopDraft(draft, tag, commit), /missing or unexpected assets/);
