@@ -301,8 +301,8 @@ async function createApplication() {
     },
     onFault: () => {},
   });
-  const sendHostFrame = host.send.bind(host);
-  host.send = frame => {
+  const sendHostFrame = host.sendRendererFrame.bind(host);
+  host.sendRendererFrame = frame => {
     try {
       const request = JSON.parse(frame);
       if (['session.open', 'session.read', 'session.observe', 'session.control', 'prefs.read', 'prefs.write', 'status.get'].includes(request.method)) {
@@ -463,9 +463,11 @@ async function selectNewSessionPermission(profile) {
   assert.ok(confirmations.includes('workspace-trust'), 'new_session_workspace_trust_confirmation_missing');
   await waitFor(`(() => {
     const label = document.querySelector('button.permission-trigger')?.textContent ?? '';
-    return document.querySelector('.permission-panel') === null
+    return document.querySelector('.confirm') === null
       && (label.includes('工作区可写') || label.includes('Workspace write'));
   })()`, 5_000, 'new_session_permission_not_applied');
+  await evaluate(`document.querySelector('.permission-head button')?.click(); true`);
+  await waitFor(`document.querySelector('.permission-panel') === null`, 5_000, 'new_session_permission_panel_not_closed');
 }
 
 async function verifyExternalControlEventGap({ observerSessionId, draftAwaySessionId, mcpClient, takeoverAfter = false }) {
@@ -1605,6 +1607,10 @@ async function runChecks() {
             return true;
           })()`);
           await waitFor(`document.documentElement.lang === ${JSON.stringify(language === 'zh' ? 'zh-CN' : 'en')}`, 5_000, 'language_setting_not_adopted');
+          const shortcuts = language === 'en' ? 'Keyboard shortcuts' : '快捷键';
+          await evaluate(`[...document.querySelectorAll('.sheet-nav [role="tab"]')].find(tab => tab.textContent === ${JSON.stringify(shortcuts)}).click(); true`);
+          const shortcutLabel = language === 'en' ? 'Open command palette' : '打开命令面板';
+          await waitFor(`document.querySelector('.shortcut-settings')?.textContent.includes(${JSON.stringify(shortcutLabel)})`, 5_000, 'shortcut_settings_not_localized');
           await evaluate(`document.querySelector('.sheet-head button').click(); true`);
           await waitFor(`!document.querySelector('.sheet')`, 5_000, 'settings_did_not_close');
           assert.equal(await evaluate(`document.querySelector('.code-copy').textContent`), language === 'en' ? 'Copy code' : '复制代码');
@@ -1617,6 +1623,14 @@ async function runChecks() {
           const clipboardText = await require('electron').clipboard.readText();
           const expectedCode = 'console.log("原始代码🙂 <img src=x onerror=alert(1)>");';
           assert.equal(clipboardText === expectedCode, true, 'code_copy_changed_original_text');
+          await clickWithMouse('.sidebar-foot button.entry:last-child', 'help_menu_trigger_missing');
+          const guideMenu = language === 'en' ? 'User guide' : '使用手册';
+          await waitFor(`[...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === ${JSON.stringify(guideMenu)})`, 5_000, 'guide_menu_entry_missing');
+          await evaluate(`[...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === ${JSON.stringify(guideMenu)}).click(); true`);
+          const guideHeading = language === 'en' ? 'ligule user guide' : 'Ligule 使用手册';
+          await waitFor(`document.querySelector('.workbench-dock .markdown h1')?.textContent === ${JSON.stringify(guideHeading)}`, 10_000, 'localized_guide_not_loaded');
+          const closeWorkbench = language === 'en' ? 'Hide workbench' : '隐藏工作台';
+          await evaluate(`[...document.querySelectorAll('.workbench-dock button')].find(button => button.getAttribute('aria-label') === ${JSON.stringify(closeWorkbench)}).click(); true`);
         }
         const image = await mainWindow.webContents.capturePage();
         writeFileSync(join(evidenceRoot, 'code-copy-localized.png'), image.toPNG());
@@ -1632,7 +1646,7 @@ async function runChecks() {
         await evaluate(`document.querySelector('.sheet-head button').click(); true`);
         await waitFor(`!document.querySelector('.sheet')`, 5_000, 'settings_did_not_close');
       }
-      return '真实 Electron 页面切换中英文，复制按钮与成功反馈跟随语言，系统剪贴板保留原始代码';
+      return '真实 Electron 页面切换中英文，快捷键面板、帮助文档和代码复制反馈跟随语言，系统剪贴板保留原始代码';
     });
     await check(`${providerLabel}Skill 与 MCP 权限边界`, async () => {
       if (typeof sessionId !== 'string') throw Object.assign(new Error('skill_mcp_session_unavailable'), { code: 'skill_mcp_session_unavailable' });
