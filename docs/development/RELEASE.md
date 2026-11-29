@@ -12,7 +12,7 @@ Ligule 分为两条独立发行线，版本可分别推进：
 ## 发行流程
 
 - **版本准备随功能或修复 PR 一起完成：**
-  - 决定随某次合并发行时，把对应产品的版本号与双语 Changelog 条目放进同一个 PR，随正常审查与 CI 合并进 `main`。版本号由 `node scripts/release-version.js prepare cli minor` 等命令生成（更新 `package.json`、`tui/src/version.ts`）。
+  - 决定随某次合并发行时，把对应产品的版本号与双语 Changelog 条目放进同一个 PR，随正常审查与 CI 合并进 `main`。例如，`node scripts/release-version.js prepare cli minor` 会更新 `tui/package.json`、`tui/src/version.ts` 和 `tui/CHANGELOG.md`。
   - 合并完成后该提交即具备发布资格，未准备版本号的合并不具备发布资格。版本准备不额外创建 `release/*` 分支或版本专用 PR。
 - **在 CI 通过的 `main` 头部打 Tag：**
   - 运行 [`tag.yml`](../../.github/workflows/tag.yml)，在 `main` 上选择 `product=cli|desktop` 与精确 `version=X.Y.Z`。

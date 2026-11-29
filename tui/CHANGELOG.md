@@ -6,6 +6,32 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-11-29
+
+### 简体中文
+
+**改进**
+
+- 快捷键帮助使用当前语言显示空格键。
+- 空闲会话在切换模型生成预算后，使用新预算计算上下文压缩阈值。
+
+**修复**
+
+- 外控转录刷新遇到临时读取错误时会自动重试，并补齐尚未显示的持久记录。
+- 工具审批后的配置与权限复检会保留当前运行的工作区信任。
+
+### English
+
+**Improved**
+
+- Shortcut help displays the space key in the current language.
+- Idle sessions use the new generation budget to calculate the context compaction threshold after a model budget change.
+
+**Fixed**
+
+- External transcript refresh retries transient read failures and recovers persisted entries that have yet to be displayed.
+- Configuration and permission rechecks after tool approval preserve workspace trust for the current run.
+
 ## [0.1.3] - 2026-11-21
 
 ### 简体中文

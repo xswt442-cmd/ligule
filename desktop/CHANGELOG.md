@@ -6,6 +6,34 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-11-29
+
+### 简体中文
+
+**改进**
+
+- 设置、帮助和低频面板按需加载。打开帮助时只加载当前语言的指南。
+- 转录更新时复用未变化的 Markdown 与代码高亮结果，减少流式输出中的重复处理。
+- 空闲会话在切换模型生成预算后，使用新预算计算上下文压缩阈值。
+
+**修复**
+
+- 系统通知在 Electron 主进程校验内容，并按应用语言生成显示文本。
+- 工具审批后的配置与权限复检会保留当前运行的工作区信任。
+
+### English
+
+**Improved**
+
+- Settings, Help, and less frequently used panels load on demand. Help loads only the guide for the current language.
+- Transcript updates reuse unchanged Markdown and syntax highlighting during streaming.
+- Idle sessions use the new generation budget to calculate the context compaction threshold after a model budget change.
+
+**Fixed**
+
+- Electron Main validates system notification payloads and formats the displayed text in the application's language.
+- Configuration and permission rechecks after tool approval preserve workspace trust for the current run.
+
 ## [0.1.3] - 2026-11-21
 
 ### 简体中文
