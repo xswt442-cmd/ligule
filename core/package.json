@@ -21,6 +21,10 @@
       "types": "./dist/host/control.d.ts",
       "import": "./dist/host/control.js"
     },
+    "./host/desktop-entry.js": {
+      "types": "./dist/host/desktop-entry.d.ts",
+      "import": "./dist/host/desktop-entry.js"
+    },
     "./host/mcp-server.js": {
       "types": "./dist/host/mcp-server.d.ts",
       "import": "./dist/host/mcp-server.js"
@@ -50,7 +54,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@modelcontextprotocol/sdk": "1.32.0",
     "@napi-rs/canvas": "1.0.13",
     "@napi-rs/keyring": "2.1.1",
     "@opentelemetry/api": "1.10.0",
@@ -67,8 +71,8 @@
     "sharp": "0.35.5",
     "smol-toml": "^1.9.0",
     "toml-eslint-parser": "1.0.3",
-    "tree-sitter": "^0.25.1",
-    "tree-sitter-bash": "^0.25.1",
+    "tree-sitter": "0.25.1",
+    "tree-sitter-bash": "0.25.1",
     "tree-sitter-pwsh": "0.38.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "yaml": "^2.9.1",
