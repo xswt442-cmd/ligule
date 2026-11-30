@@ -21,7 +21,7 @@
 
 ## 权限与执行
 
-文件/命令 Permission 与危险操作 Policy 分别生效。完整访问和不受限网络需要明确授权，Agent Control 控制者不能超过 Grant 的上限。受限 Shell 需要操作系统提供足够的 Sandbox 能力，不满足时会拒绝执行。Electron 负责窗口与本机交互，模型请求、工具和会话由独立 Node.js Host 处理。
+文件/命令 Permission 与危险操作 Policy 分别生效。完整访问和不受限网络需要明确授权，Agent Control 控制者不能超过 Grant 的上限。受限 Shell 需要操作系统提供足够的沙箱机制，不满足时会拒绝执行。Electron 负责窗口与本机交互，模型请求、工具和会话由独立 Node.js Host 处理。
 
 ## 更多信息
 

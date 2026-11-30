@@ -144,7 +144,7 @@ otlpEndpoint = "http://127.0.0.1:4318/v1/traces"
 | `provider_empty_response` | 正常结束但没有有效正文或工具调用 |
 | `provider_stream_incomplete` | 缺少协议结束标记、结束原因或完整分片 |
 | `provider_stream_interrupted` | 响应流读取中断 |
-| `provider_finish_reason_invalid` | 提供方返回了不支持的结束原因 |
+| `provider_finish_reason_invalid` | 提供方返回了协议未定义的结束原因 |
 | `provider_tool_call_invalid` | 工具调用缺少有效标识、名称或出现重复标识 |
 | `provider_tool_args_invalid` | 工具参数不是合法 JSON，未执行该批调用 |
 | `exec_script_binding_unavailable` | 脚本或解释器无法安全绑定到审批，本次执行被拒绝 |
