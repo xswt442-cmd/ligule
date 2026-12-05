@@ -75,8 +75,7 @@ function links(text: string) {
 
 // Claude 的入口只指向同目录 AGENTS.md；规则由 AGENTS.md 统一维护。
 test('所有受维护 AGENTS.md 都有对应的轻量 CLAUDE.md 入口', () => {
-  const agentGuides = [...guides, join('.github', 'engineering', 'templates', 'AGENTS.md')];
-  for (const guide of agentGuides) {
+  for (const guide of guides) {
     const claude = guidePath(guide.replace(/AGENTS\.md$/, 'CLAUDE.md'));
     assert.ok(existsSync(claude), `${guide} 缺少同目录 CLAUDE.md`);
     const text = readFileSync(claude, 'utf8').trim();

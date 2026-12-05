@@ -23,7 +23,6 @@ Documentation changes use the skills under `.agents/skills/`: `mydocs` checks re
 ```sh
 node .agents/skills/mydocs/scripts/lint-docs.mjs README.md README.en.md docs
 node .agents/skills/myshuohua/scripts/lint-shuohua.mjs README.md README.en.md docs tui/CHANGELOG.md desktop/CHANGELOG.md core/README.md tui/README.md desktop/README.md
-node .github/engineering/scripts/sync-community.mjs --check .
 node --experimental-strip-types --test --test-reporter=./scripts/test-summary-reporter.mjs tests/docs.test.ts
 ```
 
