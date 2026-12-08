@@ -66,7 +66,7 @@
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "cross-spawn": "7.0.6",
-    "officeparser": "8.2.0",
+    "officeparser": "8.9.0",
     "pdfjs-dist": "6.4.299",
     "proper-lockfile": "4.1.2",
     "sharp": "0.35.5",
