@@ -89,7 +89,7 @@
     "@types/node": "^24.19.1",
     "@types/proper-lockfile": "^4.1.4",
     "@types/yauzl": "3.4.0",
-    "docx": "9.16.1",
+    "docx": "9.16.2",
     "exceljs": "4.4.0",
     "jszip": "3.10.2",
     "pdf-lib": "1.17.1",
