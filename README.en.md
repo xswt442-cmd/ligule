@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="tui/docs/app-icon.png" alt="Ligule" width="88" height="88">
+  <img src="logo/transparent-bg/ligule-logo-256.png" alt="Ligule" width="88" height="88">
   <h1>Ligule</h1>
   <p>A CLI, TUI, and desktop AI assistant built on a shared Agent Core</p>
   <p>
