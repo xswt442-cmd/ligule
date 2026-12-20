@@ -24,11 +24,11 @@
     "dompurify": "^3.5.1",
     "highlight.js": "11.12.0",
     "lucide-react": "1.53.0",
-    "marked": "18.4.1",
+    "marked": "18.4.2",
     "radix-ui": "1.7.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-virtuoso": "4.18.24"
+    "react-virtuoso": "4.18.26"
   },
   "devDependencies": {
     "@ligule/core": "workspace:*",
