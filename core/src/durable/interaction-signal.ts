@@ -5,7 +5,8 @@
  *
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
-import type { DurableEngine, DurableTaskRecord } from './index.js';
+import type { DurableEngine } from './engine.js';
+import type { DurableTaskRecord } from './types.js';
 
 /**
  * Caller identity source for approval/question responses.

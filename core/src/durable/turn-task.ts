@@ -5,7 +5,8 @@
  *
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
-import type { DurableEngine, DurableTaskRecord, SideEffectClass } from './index.js';
+import type { DurableEngine } from './engine.js';
+import type { DurableTaskRecord, SideEffectClass } from './types.js';
 
 /**
  * Phases recorded for a Turn parent task.
