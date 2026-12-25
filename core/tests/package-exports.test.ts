@@ -11,6 +11,8 @@ const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf
 
 const supported = [
   '.',
+  './daemon.js',
+  './durable.js',
   './tui.js',
   './wire.js',
   './host/control.js',
@@ -18,6 +20,7 @@ const supported = [
   './host/mcp-server.js',
   './kernel/result.js',
   './kernel/workspace-trust.js',
+  './runtime.js',
   './session/atif.js',
   './modes/*',
   './package.json',

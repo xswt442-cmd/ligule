@@ -25,7 +25,7 @@ test('the entry table only gates methods the wire protocol declares', () => {
 });
 
 test('every entry-gated method is denied without the trusted local UI and allowed with it', () => {
-  assert.equal(ENTRY_TRUSTED_UI.size, 20);
+  assert.equal(ENTRY_TRUSTED_UI.size, 21);
   const expected: Readonly<Record<string, string>> = {
     'workspace.trust': 'workspace_trust_control_unavailable',
     'session.side.create': 'side_session_trusted_ui_required',
@@ -47,6 +47,7 @@ test('every entry-gated method is denied without the trusted local UI and allowe
     'mcp.trust.tools': 'mcp_trust_trusted_ui_required',
     'settings.catalog': 'settings_catalog_trusted_ui_required',
     'extensions.set': 'extensions_set_trusted_ui_required',
+    'runtime.reload': 'runtime_reload_trusted_ui_required',
   };
   for (const [method, code] of Object.entries(expected)) {
     assert.equal(ENTRY_TRUSTED_UI.get(method) !== undefined, true, `${method} is missing from the entry table`);
