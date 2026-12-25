@@ -792,6 +792,102 @@ if (invalidLanguage) {
       printFailure(fields.code ?? 'cli_policy_failed', fields.detail);
     }
   }
+} else if (command === 'daemon') {
+  const [subcommand] = rest;
+  try {
+    const {
+      connectDaemonClient,
+      createDaemonServer,
+      isProcessAlive,
+      readDaemonDescriptor,
+    } = await import('@ligule/core/daemon.js');
+    if (subcommand === 'start') {
+      const server = createDaemonServer();
+      const descriptor = await server.start();
+      if (jsonFlag) {
+        console.log(JSON.stringify({
+          running: true,
+          pid: descriptor.pid,
+          instanceId: descriptor.instanceId,
+          endpoint: descriptor.endpoint,
+          protocolVersion: descriptor.protocolVersion,
+          startedAt: descriptor.startedAt,
+        }));
+      } else {
+        console.log(t(
+          `daemon 已启动：pid=${descriptor.pid} endpoint=${descriptor.endpoint}`,
+          `daemon started: pid=${descriptor.pid} endpoint=${descriptor.endpoint}`,
+        ));
+      }
+      await new Promise<void>((resolve) => {
+        let closing = false;
+        const shutdown = () => {
+          if (closing) return;
+          closing = true;
+          void server.stop().finally(() => resolve());
+        };
+        process.once('SIGINT', shutdown);
+        process.once('SIGTERM', shutdown);
+        const timer = setInterval(() => {
+          void readDaemonDescriptor().then((current) => {
+            if (current === undefined || current.instanceId !== descriptor.instanceId) {
+              clearInterval(timer);
+              shutdown();
+            }
+          }).catch(() => {});
+        }, 250);
+        timer.unref();
+      });
+    } else if (subcommand === 'status') {
+      const descriptor = await readDaemonDescriptor();
+      if (descriptor === undefined || !isProcessAlive(descriptor.pid)) {
+        if (jsonFlag) console.log(JSON.stringify({ running: false }));
+        else console.log(t('daemon 未运行', 'daemon is not running'));
+        process.exitCode = 1;
+      } else {
+        const client = await connectDaemonClient(descriptor, 'cli');
+        try {
+          const status = await client.request<Record<string, unknown>>('daemon.status');
+          if (jsonFlag) console.log(JSON.stringify({ running: true, ...status }));
+          else console.log(t(
+            `daemon 运行中：pid=${String(status.pid)} endpoint=${String(status.endpoint)} clients=${String(status.connectedClients)} workspaces=${String(status.workspaceCount)}`,
+            `daemon running: pid=${String(status.pid)} endpoint=${String(status.endpoint)} clients=${String(status.connectedClients)} workspaces=${String(status.workspaceCount)}`,
+          ));
+        } finally {
+          client.close();
+        }
+      }
+    } else if (subcommand === 'stop') {
+      const descriptor = await readDaemonDescriptor();
+      if (descriptor === undefined || !isProcessAlive(descriptor.pid)) {
+        if (jsonFlag) console.log(JSON.stringify({ stopped: false, running: false }));
+        else console.log(t('daemon 未运行', 'daemon is not running'));
+      } else {
+        const client = await connectDaemonClient(descriptor, 'cli');
+        try {
+          await client.request('daemon.stop');
+        } finally {
+          client.close();
+        }
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const remaining = await readDaemonDescriptor().catch(() => undefined);
+          if (remaining === undefined || remaining.instanceId !== descriptor.instanceId) break;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        if (jsonFlag) console.log(JSON.stringify({ stopped: true, pid: descriptor.pid, instanceId: descriptor.instanceId }));
+        else console.log(t(`daemon 已停止：pid=${descriptor.pid}`, `daemon stopped: pid=${descriptor.pid}`));
+      }
+    } else {
+      printFailure(
+        'cli_daemon_subcommand_invalid',
+        t('daemon 需要子命令：start、status 或 stop', 'daemon requires a subcommand: start, status, or stop'),
+      );
+    }
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_daemon_failed', fields.detail);
+  }
 } else if (command === 'mcp-server') {
   try {
     if (projectFlag === undefined || rest.length > 0 || jsonFlag) throw new KernelError('control_project_required');
@@ -869,7 +965,7 @@ if (invalidLanguage) {
     try { setLocale((await configSnapshot()).config); } catch { setLocale(undefined); }
   }
   console.log(t(`ligule ${pkg.version} - 开发版本，请勿用于正式环境。`, `ligule ${pkg.version} - development build; do not use in production.`));
-  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
+  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
