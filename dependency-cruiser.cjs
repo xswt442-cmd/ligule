@@ -95,7 +95,19 @@ module.exports = {
       name: 'capability-no-kernel-or-session-runtime-imports',
       severity: 'error',
       from: { path: '^core/src/capability/' },
-      to: { path: '^core/src/(kernel|session|runtime)/', dependencyTypesNot: ['type-only'] },
+      to: { path: '^core/src/(kernel|session|runtime|durable|daemon)/', dependencyTypesNot: ['type-only'] },
+    },
+    {
+      name: 'durable-no-host-or-daemon-imports',
+      severity: 'error',
+      from: { path: '^core/src/durable/' },
+      to: { path: '^core/src/(host|daemon)/' },
+    },
+    {
+      name: 'runtime-no-daemon-imports',
+      severity: 'error',
+      from: { path: '^core/src/runtime/' },
+      to: { path: '^core/src/daemon/' },
     },
     {
       name: 'core-no-cycles',

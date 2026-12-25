@@ -1,0 +1,45 @@
+/**
+ * Resident Daemon, local authenticated transport, lifecycle, and replay barrel.
+ *
+ * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
+ */
+export {
+  connectDaemonClient,
+  type DaemonClient,
+  type DaemonNotification,
+} from './client.js';
+export {
+  claimDaemonDescriptor,
+  isProcessAlive,
+  readDaemonDescriptor,
+  releaseDaemonDescriptor,
+} from './lifecycle.js';
+export {
+  createSessionReplayBuffer,
+  type ReplayedSessionFrame,
+  type SessionReplayBuffer,
+  type SessionReplayBufferOptions,
+  type SessionReplaySnapshot,
+} from './replay.js';
+export {
+  createDaemonServer,
+  type DaemonServer,
+  type DaemonServerOptions,
+  type DaemonStatus,
+} from './server.js';
+export {
+  cleanupSocketEndpoint,
+  DAEMON_PROTOCOL_VERSION,
+  daemonDescriptorPath,
+  daemonDirectory,
+  generateDaemonToken,
+  prepareSocketEndpoint,
+  resolveDaemonEndpoint,
+  secureSocketEndpoint,
+  validateDaemonHandshake,
+  verifyDaemonToken,
+  type DaemonClientKind,
+  type DaemonDescriptor,
+  type DaemonHandshakeRequest,
+  type DaemonHandshakeResponse,
+} from './transport.js';

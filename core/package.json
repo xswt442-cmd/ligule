@@ -41,6 +41,18 @@
       "types": "./dist/session/atif.d.ts",
       "import": "./dist/session/atif.js"
     },
+    "./runtime.js": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
+    },
+    "./durable.js": {
+      "types": "./dist/durable.d.ts",
+      "import": "./dist/durable.js"
+    },
+    "./daemon.js": {
+      "types": "./dist/daemon.d.ts",
+      "import": "./dist/daemon.js"
+    },
     "./modes/*": "./modes/*",
     "./package.json": "./package.json"
   },
