@@ -41,7 +41,7 @@ import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
 import { createSessionLog, type SessionLog } from '../session/session.js';
 import { publishRunResult, type RunAcceptance } from '../session/run.js';
 import type { SessionEvent } from '../session/format.js';
-import { chooseResumeMode, sessionDirectory } from '../session/list.js';
+import { chooseResumeMode } from '../session/list.js';
 import { readConfig, writeConfig } from './handlers/config.js';
 import { createMcpExtensionHandlers } from './handlers/mcp-extensions.js';
 import { handleProjectRequest } from './handlers/project.js';
@@ -63,11 +63,10 @@ import { repairUnresolvedCalls } from '../session/repair.js';
 import { readPolicyOverride } from '../session/format.js';
 import { SPILL_NAME } from '../session/spill.js';
 import { assertNoLegacyTrashConfig, boundaryOf, limitsOf, workingDirectoryOf, type CapabilityConfig } from '../capability/limits.js';
-import { isWithin, resolveWithin } from '../capability/paths.js';
-import { runManagedExec, type ExecControlArguments, type ExecRunContext } from '../capability/exec.js';
-import { createFiniteCommandRegistry, type FiniteCommandOwner } from '../capability/finite-command.js';
+import { isWithin } from '../capability/paths.js';
+import type { ExecControlArguments, ExecRunContext } from '../capability/exec.js';
+import type { FiniteCommandOwner } from '../capability/finite-command.js';
 import { createProcessOwnership } from './process-ownership.js';
-import { createManagedProcessRegistry } from '../capability/managed-process.js';
 import { discoverSkills, skillDirectories } from '../kernel/skills.js';
 import { discoverTemplates, expandTemplate, findTemplate, parseInvocation, templateDirectories } from '../kernel/templates.js';
 import { createLoop, type LoopProgressEvent, type LoopProgressPhase } from '../kernel/loop.js';
@@ -104,6 +103,22 @@ import { createTelemetry, type TelemetryOptions } from '../kernel/telemetry.js';
 import type { SkillRegistry } from '../kernel/skills.js';
 import type { PolicyRule } from '../kernel/config-edit.js';
 import { adoptSessionMode, type SessionModeState } from './session-mode.js';
+import {
+  buildProfileFromLegacyEnvironment,
+  COMPACTION_SERVICE,
+  createRuntimeContainer,
+  createRuntimeReloader,
+  EXEC_SERVICE,
+  FS_SERVICE,
+  MEMORY_SERVICE,
+  MODEL_SERVICE,
+  registerDefaultRuntimeServices,
+  resolveProfileAssembly,
+  SANDBOX_SERVICE,
+  SESSION_STORE_SERVICE,
+  type RuntimeGenerationOptions,
+  type RuntimeModelProvider,
+} from '../runtime/index.js';
 import { providerFromConfig, modelSelectionOf, type HostGenerationOptions, type HostProvider } from './provider.js';
 import { createSessionReview, trustedReviewerConfig } from './session-review.js';
 import { approvalArgsDigest } from './approval.js';
@@ -373,9 +388,66 @@ export function createHost({
   config, provider, plugins = [minimalPlugin, networkPlugin], policy, logger, modeName, modePaths, skillRegistry,
   templateRegistry, extensions = { paths: [], ignored: [] }, loadEnvironment, configStore, configLayers, configStoreFor,
   deriveProvider = providerFromConfig, interactive = false, permission = DEFAULT_PERMISSION_CONTEXT, permissionControl = false,
-  agentControl, screenCaptureConsent = false, telemetry: telemetryOptions,
+  agentControl, screenCaptureConsent = false, telemetry: telemetryOptions, runtime: externalRuntime,
 }: HostOptions): Host {
   if (typeof screenCaptureConsent !== 'boolean') throw new KernelError('screen_capture_consent_invalid');
+  // Root runtime container owns the 7 default capability seams; if an external
+  // container is provided, create a child scope so Host disposal does not tear
+  // down caller-owned services.
+  const runtime = externalRuntime !== undefined
+    ? externalRuntime.createChild('workspace')
+    : createRuntimeContainer('root');
+  registerDefaultRuntimeServices(runtime, {
+    ...(externalRuntime?.has(MODEL_SERVICE)
+      ? { model: externalRuntime.resolve(MODEL_SERVICE) }
+      : {
+          model: {
+            resolveProvider: (cfg, gen) => deriveProvider(cfg, gen) as RuntimeModelProvider,
+            discoverModels,
+          },
+        }),
+    ...(externalRuntime?.has(FS_SERVICE) ? { fs: externalRuntime.resolve(FS_SERVICE) } : {}),
+    ...(externalRuntime?.has(EXEC_SERVICE) ? { exec: externalRuntime.resolve(EXEC_SERVICE) } : {}),
+    ...(externalRuntime?.has(SANDBOX_SERVICE) ? { sandbox: externalRuntime.resolve(SANDBOX_SERVICE) } : {}),
+    ...(externalRuntime?.has(SESSION_STORE_SERVICE) ? { sessionStore: externalRuntime.resolve(SESSION_STORE_SERVICE) } : {}),
+    ...(externalRuntime?.has(COMPACTION_SERVICE) ? { compaction: externalRuntime.resolve(COMPACTION_SERVICE) } : {}),
+    ...(externalRuntime?.has(MEMORY_SERVICE) ? { memory: externalRuntime.resolve(MEMORY_SERVICE) } : {}),
+  });
+  const modelService = runtime.resolve(MODEL_SERVICE);
+  const fsService = runtime.resolve(FS_SERVICE);
+  const execService = runtime.resolve(EXEC_SERVICE);
+  const sandboxService = runtime.resolve(SANDBOX_SERVICE);
+  const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
+  // Reserved for compaction and cross-session memory seams (v0.1.5+ / v0.1.6+).
+  void runtime.resolve(COMPACTION_SERVICE);
+  void runtime.resolve(MEMORY_SERVICE);
+  const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
+    modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
+  const profileReloader = createRuntimeReloader({
+    initial: {
+      value: () => {
+        const mapped = buildProfileFromLegacyEnvironment({
+          config: defaultEnvironment.config,
+          modeName: defaultEnvironment.modeName,
+          extensionPaths: defaultEnvironment.extensions.paths,
+          extensionDiagnostics: defaultEnvironment.extensions.ignored,
+          projectLayerConfig: defaultEnvironment.layers.project,
+        });
+        return resolveProfileAssembly(mapped.profile, mapped.diagnostics).inspect();
+      },
+      dispose() {},
+    },
+    isTurnActive: () => [...sessions.values()].some((state) => state.running !== undefined),
+    waitForTurnBoundary: async (signal) => {
+      while ([...sessions.values()].some((state) => state.running !== undefined)) {
+        if (signal.aborted) throw signal.reason ?? new KernelError('runtime_reload_turn_timeout');
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 25);
+          signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+    },
+  });
   // Share file mutation ordering across this Host's Session Kernels only.
   const fileWriteQueue = createFileWriteQueue();
   const telemetry = createTelemetry(telemetryOptions ?? telemetryOptionsOfUserLayer(configLayers?.user), code => {
@@ -414,7 +486,7 @@ export function createHost({
       templateRegistry: own.templateRegistry,
       extensions: own.extensions ?? { paths: [], ignored: [] },
       mcpConfigs: configuredMcp,
-      directory: sessionDirectory(runtimeConfig),
+      directory: sessionStoreService.sessionDirectory(runtimeConfig),
     };
   }
 
@@ -733,7 +805,7 @@ export function createHost({
       throw error;
     }
   }
-  const finiteCommands = createFiniteCommandRegistry({
+  const finiteCommands = execService.createFiniteCommandRegistry({
     validateOwner: async (owner) => {
       if (owner.grantId !== undefined) {
         const active = await activeDelegation();
@@ -987,7 +1059,7 @@ export function createHost({
       const boundary = boundaryOf(state.environment.config);
       const path = target === 'workspace'
         ? await realpath(boundary)
-        : await resolveWithin(boundary, args.path, { cwd: workingDirectoryOf(state.environment.config) });
+        : await fsService.resolveWithin(boundary, args.path, { cwd: workingDirectoryOf(state.environment.config) });
       rule = { tool, decision: 'allow', target, path };
     } else if (tool.startsWith('mcp:')) {
       if (identityDigest === undefined) throw new KernelError('policy_memory_identity_unavailable');
@@ -1367,7 +1439,7 @@ export function createHost({
     const search = await createSearchSupport(config, env.layers);
     const browser = await browserForEnvironment(env);
     // 新会话可能尚未选择模式，因此在创建记录时再解析模式身份。
-    const session = observedSession(createSessionLog({
+    const session = observedSession(sessionStoreService.openLog({
       directory,
       id,
       meta: () => ({
@@ -1400,13 +1472,13 @@ export function createHost({
     // 新会话继承项目当前有效的生成设置。配置写入后，初始快照可能已过期，优先读取环境的最新设置。
     const workspaceTrusted = await isTrusted(env.projectRoot);
     const basePermission = recover ? permission : initial?.permission?.context ?? permission;
-    const sessionPermission = createPermissionContext(
+    const sessionPermission = sandboxService.createPermissionContext(
       recover ? 'read-only' : basePermission.profile,
       recover ? 'policy' : basePermission.network,
       basePermission.capabilities,
       permissionOptionsOf(basePermission, recover ? false : basePermission.partialWorkspaceWriteConfirmed, workspaceTrusted),
     );
-    const managedProcesses = createManagedProcessRegistry({
+    const managedProcesses = execService.createManagedProcessRegistry({
       ...(agentControl === undefined ? {} : {
         validateOwner: async () => {
           const active = await activeDelegation();
@@ -1670,7 +1742,7 @@ export function createHost({
             session: commandSession, config: context.config, permissionAtStart: context.permission, currentPermission: () => state.permission,
           });
           try {
-            return await runManagedExec(args, context, (lease) => finiteCommands.attach(reservation, lease, context.signal, waitMs),
+            return await execService.runManagedExec(args, context, (lease) => finiteCommands.attach(reservation, lease, context.signal, waitMs),
               { capturePagedLogs: true });
           } catch (error) {
             await finiteCommands.failReservation(reservation, error).catch(() => undefined);
@@ -3378,6 +3450,45 @@ export function createHost({
             customToolDiagnostics: customTools.diagnostics.map((diagnostic) => ({ code: diagnostic.code, source: basename(diagnostic.path) })),
           };
         }
+        case 'runtime.profile.inspect': {
+          const env = await environmentFor(message.params.projectRoot);
+          const mapped = buildProfileFromLegacyEnvironment({
+            config: env.config,
+            modeName: env.modeName,
+            extensionPaths: env.extensions.paths,
+            extensionDiagnostics: env.extensions.ignored,
+            projectLayerConfig: env.layers.project,
+          });
+          return resolveProfileAssembly(mapped.profile, mapped.diagnostics).inspect();
+        }
+        case 'runtime.reload': {
+          const env = await environmentFor(message.params.projectRoot);
+          const timeoutMs = typeof message.params.timeoutMs === 'number' ? message.params.timeoutMs : undefined;
+          const result = await profileReloader.reload(() => {
+            const mapped = buildProfileFromLegacyEnvironment({
+              config: env.config,
+              modeName: env.modeName,
+              extensionPaths: env.extensions.paths,
+              extensionDiagnostics: env.extensions.ignored,
+              projectLayerConfig: env.layers.project,
+            });
+            const resolved = resolveProfileAssembly(mapped.profile, mapped.diagnostics);
+            const inspection = resolved.inspect();
+            return {
+              value: () => inspection,
+              digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
+              dispose() {},
+            };
+          }, timeoutMs === undefined ? undefined : { timeoutMs });
+          return {
+            ok: result.ok,
+            version: result.version,
+            waitedForTurn: result.waitedForTurn,
+            ...(result.digest === undefined ? {} : { digest: result.digest }),
+            ...(result.error === undefined ? {} : { error: result.error }),
+            inspection: result.value(),
+          };
+        }
         case 'config.get':
           return await readConfig(await environmentFor(message.params.projectRoot));
         case 'config.set':
@@ -3390,7 +3501,7 @@ export function createHost({
                 if (state.environment === environment) yield state.pendingGeneration ?? state.generation;
               }
             },
-            deriveProvider,
+            deriveProvider: resolveHostProvider,
             adoptWritten,
           });
         case 'session.compact': {
@@ -3441,6 +3552,9 @@ export function createHost({
         sessions.clear();
         pendingApprovalDetails.clear();
         await telemetry.shutdown().catch(() => {});
+        await profileReloader.dispose().catch(() => {});
+        try { runtime.dispose(); }
+        catch (error) { failures.push(error); }
         if (failures.length > 0) throw new AggregateError(failures, 'host_release_failed');
       })();
       return closing;

@@ -32,6 +32,7 @@ export const ENTRY_TRUSTED_UI: ReadonlyMap<string, TrustedUiCapability> = new Ma
   ['mcp.trust.tools', 'mcp-trust'],
   ['settings.catalog', 'settings'],
   ['extensions.set', 'extensions'],
+  ['runtime.reload', 'runtime-reload'],
 ]);
 
 /** 分发前的统一准入上下文；只由 Host 的通道判定与会话状态产生。 */

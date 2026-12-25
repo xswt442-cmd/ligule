@@ -135,6 +135,25 @@ export interface HostMethodParams extends Record<string, unknown> {
 const SESSION_ID: Record<string, unknown> = { type: 'string', description: 'the session this call refers to' };
 
 export const METHODS = Object.freeze({
+  'runtime.profile.inspect': {
+    description: 'Inspect the effective layered runtime profile assembly (experimental, v0.1.5)',
+    parameters: {
+      type: 'object',
+      properties: {
+        projectRoot: { type: 'string', description: 'optional project root to inspect' },
+      },
+    },
+  },
+  'runtime.reload': {
+    description: 'Trigger a controlled turn-boundary runtime reload; trusted local UI only (experimental, v0.1.5)',
+    parameters: {
+      type: 'object',
+      properties: {
+        projectRoot: { type: 'string', description: 'optional project root to reload' },
+        timeoutMs: { type: 'integer', minimum: 1, description: 'maximum wait for an active turn boundary in milliseconds' },
+      },
+    },
+  },
   'workspace.trust': {
     description: 'Trust or untrust a project for local project-code execution; only the trusted local UI can change this state',
     parameters: {

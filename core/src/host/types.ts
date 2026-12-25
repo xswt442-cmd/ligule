@@ -2,6 +2,7 @@ import type { BrowserSupport } from '../capability/browser.js';
 import type { ManagedProcessRegistry } from '../capability/managed-process.js';
 import type { mcpServerConfigs, McpRegistry } from '../capability/mcp.js';
 import type { DelegationSpec, RunValidation } from '../delegation.js';
+import type { RuntimeContainer } from '../runtime/container.js';
 import type { Assembly, Plugin } from '../kernel/assembly.js';
 import type { PolicyRule } from '../kernel/config-edit.js';
 import type { createConfigStore, LoadedLayers } from '../kernel/config-store.js';
@@ -113,6 +114,8 @@ export interface HostOptions {
   readonly permission?: PermissionContext;
   readonly permissionControl?: boolean;
   readonly screenCaptureConsent?: boolean;
+  /** Optional external root runtime container (experimental, v0.1.5). */
+  readonly runtime?: RuntimeContainer;
   readonly agentControl?: {
     readonly grantId: string;
     readonly storePath: string;

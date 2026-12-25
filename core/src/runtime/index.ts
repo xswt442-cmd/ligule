@@ -1,0 +1,65 @@
+/**
+ * Runtime container and capability seams public barrel.
+ *
+ * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
+ */
+export {
+  createRuntimeContainer,
+  createServiceToken,
+  type RuntimeContainer,
+  type RuntimeScope,
+  type ServiceToken,
+} from './container.js';
+export {
+  COMPACTION_SERVICE,
+  EXEC_SERVICE,
+  FS_SERVICE,
+  MEMORY_SERVICE,
+  MODEL_SERVICE,
+  SANDBOX_SERVICE,
+  SESSION_STORE_SERVICE,
+  type CompactionService,
+  type ExecService,
+  type FsService,
+  type MemoryEntry,
+  type MemoryService,
+  type ModelService,
+  type RuntimeGenerationOptions,
+  type RuntimeModelProvider,
+  type SandboxService,
+  type SessionStoreService,
+} from './seams.js';
+export {
+  createDefaultCompactionService,
+  createDefaultExecService,
+  createDefaultFsService,
+  createDefaultModelService,
+  createDefaultSandboxService,
+  createDefaultSessionStoreService,
+  createDisabledMemoryService,
+  registerDefaultRuntimeServices,
+  type DefaultRuntimeServiceOverrides,
+} from './default-providers.js';
+export {
+  buildProfileFromLegacyEnvironment,
+  checkProjectLayerExecutableDeclarations,
+  computeContentDigest,
+  PROFILE_LAYERS,
+  resolveProfileAssembly,
+  type LegacyEnvironmentProfileInput,
+  type ProfileAssemblyInspection,
+  type ProfileDiagnostic,
+  type ProfileLayer,
+  type ProfileServiceEntry,
+  type ResolvedProfileAssembly,
+  type ResolvedServiceDescriptor,
+  type RuntimeBundle,
+  type RuntimeProfile,
+} from './profile.js';
+export {
+  createRuntimeReloader,
+  type ReloadGeneration,
+  type ReloadResult,
+  type RuntimeReloader,
+  type RuntimeReloaderOptions,
+} from './reload.js';

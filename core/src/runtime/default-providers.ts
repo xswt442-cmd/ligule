@@ -1,0 +1,271 @@
+/**
+ * Default service providers wiring existing Ligule modules into `RuntimeContainer`.
+ *
+ * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
+ */
+import { KernelError } from '../kernel/error.js';
+import type { ConfigSnapshot } from '../kernel/config.js';
+import { resolveModel } from '../kernel/model-services.js';
+import { createPermissionContext } from '../kernel/permission.js';
+import { runManagedExec } from '../capability/exec.js';
+import { createFiniteCommandRegistry } from '../capability/finite-command.js';
+import { createManagedProcessRegistry } from '../capability/managed-process.js';
+import { isWithin, resolveWithin } from '../capability/paths.js';
+import {
+  createInteractivePermissionContext,
+  detectPermissionCapabilities,
+} from '../capability/permission-capabilities.js';
+import { createChatCompletionsProvider } from '../model/chat-completions.js';
+import { discoverModels } from '../model/discovery.js';
+import { DEFAULT_RETRY, type RetryPolicy } from '../model/http.js';
+import { createMessagesProvider } from '../model/messages.js';
+import { checkedThinkingEffort, thinkingCapabilityOf } from '../model/thinking.js';
+import { createCompaction } from '../session/compaction.js';
+import { listSessions, listWorkspaceSessions, sessionDirectory } from '../session/list.js';
+import { readSessionRecord } from '../session/record.js';
+import { createSessionLog } from '../session/session.js';
+import type { RuntimeContainer } from './container.js';
+import {
+  COMPACTION_SERVICE,
+  EXEC_SERVICE,
+  FS_SERVICE,
+  MEMORY_SERVICE,
+  MODEL_SERVICE,
+  SANDBOX_SERVICE,
+  SESSION_STORE_SERVICE,
+  type CompactionService,
+  type ExecService,
+  type FsService,
+  type MemoryService,
+  type ModelService,
+  type RuntimeGenerationOptions,
+  type RuntimeModelProvider,
+  type SandboxService,
+  type SessionStoreService,
+} from './seams.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function retryOf(model: Record<string, unknown>): RetryPolicy {
+  if (model.retry !== undefined && !isRecord(model.retry)) {
+    throw new KernelError('host_retry_invalid', { detail: 'retry must be an object' });
+  }
+  const retry = { ...DEFAULT_RETRY, ...(isRecord(model.retry) ? model.retry : {}) };
+  const positiveInteger = (value: unknown, key: 'maxAttempts' | 'baseDelayMs'): number => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw new KernelError('host_retry_invalid', { detail: `${key} must be an integer of at least 1` });
+    }
+    return value;
+  };
+  const boolean = (value: unknown, key: 'retry429' | 'retry5xx' | 'retryTransport'): boolean => {
+    if (typeof value !== 'boolean') throw new KernelError('host_retry_invalid', { detail: `${key} must be a boolean` });
+    return value;
+  };
+  return Object.freeze({
+    maxAttempts: positiveInteger(retry.maxAttempts, 'maxAttempts'),
+    baseDelayMs: positiveInteger(retry.baseDelayMs, 'baseDelayMs'),
+    retry429: boolean(retry.retry429, 'retry429'),
+    retry5xx: boolean(retry.retry5xx, 'retry5xx'),
+    retryTransport: boolean(retry.retryTransport, 'retryTransport'),
+  });
+}
+
+function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGenerationOptions = {}): RuntimeModelProvider {
+  if (!isRecord(config.model)) {
+    throw new KernelError('host_model_config_missing', { detail: 'config.model.baseURL and config.model.model' });
+  }
+  const configuredModel = config.model;
+  const model = resolveModel(configuredModel);
+  const api = model.api;
+  if (api !== 'messages' && api !== 'chat-completions') {
+    throw new KernelError('provider_api_form_required', { detail: 'model.api must be "messages" or "chat-completions"' });
+  }
+  const apiKeyEnv = model.apiKeyEnv;
+  if (apiKeyEnv !== undefined && typeof apiKeyEnv !== 'string') {
+    throw new KernelError('provider_credential_missing', { detail: 'model.apiKeyEnv must be a string' });
+  }
+  const capabilities = model.capabilities;
+  if (capabilities !== undefined && !isRecord(capabilities)) {
+    throw new KernelError('provider_capability_invalid', { detail: 'model.capabilities must be a table' });
+  }
+  const ceiling = generation.outputTokensCeiling;
+  const requestedOutput: unknown = generation.outputTokens ?? model.outputTokens;
+  const outputTokens = ceiling === undefined
+    ? requestedOutput
+    : requestedOutput === undefined
+      ? ceiling
+      : typeof requestedOutput !== 'number' ? requestedOutput : Math.min(requestedOutput, ceiling);
+  const options = {
+    baseUrl: model.baseURL,
+    model: model.model,
+    ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
+    ...(capabilities === undefined ? {} : { capabilities }),
+    ...(typeof model.serviceImageInput === 'boolean' ? { imageInput: model.serviceImageInput } : {}),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(generation.thinkingEffort === undefined ? {} : { thinkingEffort: generation.thinkingEffort }),
+    ...(model.serviceOutputLimit === true ? { declaredOutputLimit: model.outputTokens } : {}),
+    ...(model.serviceContextTokens !== undefined
+      ? { contextTokens: model.serviceContextTokens }
+      : isRecord(config.limits) && config.limits.contextTokens !== undefined ? { contextTokens: config.limits.contextTokens } : {}),
+    retry: retryOf(model),
+  };
+  const thinkingCapability = thinkingCapabilityOf(api, model.baseURL, model.model);
+  if (generation.thinkingEffort !== undefined) checkedThinkingEffort(generation.thinkingEffort, thinkingCapability);
+  const contextTokens = typeof model.serviceContextTokens === 'number'
+    ? model.serviceContextTokens
+    : isRecord(config.limits) && typeof config.limits.contextTokens === 'number' ? config.limits.contextTokens : undefined;
+  const provider = api === 'messages' ? createMessagesProvider(options) : createChatCompletionsProvider(options);
+  const serviceId = model.serviceId === undefined || model.serviceId === 'legacy' ? 'legacy' : model.serviceId;
+  const selectedConfig = {
+    ...configuredModel,
+    ...(serviceId === 'legacy' ? { model: model.model } : {}),
+    selection: { provider: serviceId, model: model.model },
+  };
+  return Object.freeze({
+    ...provider,
+    ...(contextTokens === undefined ? {} : { contextTokens }),
+    ...(thinkingCapability === undefined ? {} : { thinkingCapability }),
+    ...(generation.thinkingEffort === undefined ? {} : { thinkingEffort: generation.thinkingEffort }),
+    withModel(next: string) {
+      return defaultResolveProvider({ ...config, model: { ...selectedConfig, selection: { provider: serviceId, model: next } } }, generation);
+    },
+    withGeneration(next: RuntimeGenerationOptions) {
+      const ceilings = [next.outputTokensCeiling, generation.outputTokensCeiling]
+        .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+      const nextCeiling = ceilings.length === 0 ? undefined : Math.min(...ceilings);
+      const unusable = next.outputTokensCeiling ?? generation.outputTokensCeiling;
+      return defaultResolveProvider({ ...config, model: selectedConfig }, {
+        ...generation,
+        ...next,
+        ...(nextCeiling !== undefined ? { outputTokensCeiling: nextCeiling } : unusable === undefined ? {} : { outputTokensCeiling: unusable }),
+      });
+    },
+  });
+}
+
+/**
+ * Default disabled memory service used until v0.1.6 wires persistent memory pipelines.
+ *
+ * @experimental
+ */
+export function createDisabledMemoryService(): MemoryService {
+  return Object.freeze({
+    enabled: false,
+    async read() {
+      return Object.freeze([]);
+    },
+    async write() {
+      throw new KernelError('runtime_memory_disabled');
+    },
+    async remove() {
+      throw new KernelError('runtime_memory_disabled');
+    },
+  });
+}
+
+export function createDefaultModelService(): ModelService {
+  return Object.freeze({
+    resolveProvider: defaultResolveProvider,
+    discoverModels,
+  });
+}
+
+export function createDefaultFsService(): FsService {
+  return Object.freeze({
+    resolveWithin,
+    isWithin,
+  });
+}
+
+export function createDefaultExecService(): ExecService {
+  return Object.freeze({
+    runManagedExec,
+    createFiniteCommandRegistry,
+    createManagedProcessRegistry,
+  });
+}
+
+export function createDefaultSandboxService(): SandboxService {
+  return Object.freeze({
+    detectCapabilities: detectPermissionCapabilities,
+    createPermissionContext,
+    createInteractivePermissionContext,
+  });
+}
+
+export function createDefaultSessionStoreService(): SessionStoreService {
+  return Object.freeze({
+    sessionDirectory,
+    openLog: createSessionLog,
+    readRecord: readSessionRecord,
+    listSessions,
+    listWorkspaceSessions,
+  });
+}
+
+export function createDefaultCompactionService(): CompactionService {
+  return Object.freeze({
+    createCompaction,
+  });
+}
+
+/**
+ * Partial override map for default runtime services.
+ *
+ * @experimental
+ */
+export interface DefaultRuntimeServiceOverrides {
+  readonly model?: ModelService;
+  readonly fs?: FsService;
+  readonly exec?: ExecService;
+  readonly sandbox?: SandboxService;
+  readonly sessionStore?: SessionStoreService;
+  readonly compaction?: CompactionService;
+  readonly memory?: MemoryService;
+}
+
+/**
+ * Register all seven default capability services onto the given container.
+ * Returns a disposer that unwinds only the services registered by this call.
+ *
+ * @experimental
+ */
+export function registerDefaultRuntimeServices(
+  container: RuntimeContainer,
+  overrides: DefaultRuntimeServiceOverrides = {},
+): () => void {
+  const disposers: (() => void)[] = [];
+  const register = (fn: () => () => void): void => {
+    disposers.push(fn());
+  };
+
+  try {
+    register(() => container.register(MODEL_SERVICE, overrides.model ?? createDefaultModelService()));
+    register(() => container.register(FS_SERVICE, overrides.fs ?? createDefaultFsService()));
+    register(() => container.register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService()));
+    register(() => container.register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService()));
+    register(() => container.register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService()));
+    register(() => container.register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService()));
+    register(() => container.register(MEMORY_SERVICE, overrides.memory ?? createDisabledMemoryService()));
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    while (disposers.length > 0) {
+      try { disposers.pop()!(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], 'default runtime service registration failed');
+    }
+    throw error;
+  }
+
+  return () => {
+    const errors: unknown[] = [];
+    while (disposers.length > 0) {
+      try { disposers.pop()!(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'default runtime service cleanup failed');
+  };
+}

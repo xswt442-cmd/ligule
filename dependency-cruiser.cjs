@@ -95,7 +95,7 @@ module.exports = {
       name: 'capability-no-kernel-or-session-runtime-imports',
       severity: 'error',
       from: { path: '^core/src/capability/' },
-      to: { path: '^core/src/(kernel|session)/', dependencyTypesNot: ['type-only'] },
+      to: { path: '^core/src/(kernel|session|runtime)/', dependencyTypesNot: ['type-only'] },
     },
     {
       name: 'core-no-cycles',
