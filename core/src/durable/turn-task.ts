@@ -1,0 +1,130 @@
+/**
+ * Durable Turn task adapter mapping Run phases onto the durable state machine.
+ * Enforces single retry ownership: HTTP transport retries live in model adapters,
+ * while durable recovery only requeues non-dispatched or pure/idempotent phases.
+ *
+ * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
+ */
+import type { DurableEngine, DurableTaskRecord, SideEffectClass } from './index.js';
+
+/**
+ * Phases recorded for a Turn parent task.
+ *
+ * @experimental
+ */
+export type TurnTaskPhase = 'preparing' | 'model_request' | 'tool_batch' | 'settling' | 'completed';
+
+/**
+ * Handle controlling the durable lifecycle of one user-initiated Run/Turn.
+ *
+ * @experimental
+ */
+export interface DurableTurnTask {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly deduplicated: boolean;
+  start(): DurableTaskRecord;
+  enterPhase(phase: TurnTaskPhase, checkpoint?: unknown): DurableTaskRecord;
+  recordToolBatchStart(callIds: readonly string[], sideEffectClass: SideEffectClass): DurableTaskRecord;
+  recordToolBatchSettled(callIds: readonly string[]): DurableTaskRecord;
+  complete(outcome?: { readonly code?: string; readonly value?: unknown }): DurableTaskRecord;
+  fail(code: string, detail?: string): DurableTaskRecord[];
+  abort(reason?: string): DurableTaskRecord[];
+}
+
+/**
+ * Create or deduplicate a durable parent task for one Turn/Run.
+ *
+ * @experimental
+ */
+export function createDurableTurnTask(options: {
+  readonly engine: DurableEngine;
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly requestId?: string;
+  readonly maxAttempts?: number;
+  readonly checkpoint?: unknown;
+}): DurableTurnTask {
+  const requestId = options.requestId ?? `turn:${options.sessionId}:${options.runId}`;
+  const submission = options.engine.submit({
+    requestId,
+    sessionId: options.sessionId,
+    kind: 'turn',
+    phase: 'preparing',
+    sideEffectClass: 'idempotent',
+    maxAttempts: options.maxAttempts ?? 1,
+    checkpoint: options.checkpoint ?? { runId: options.runId },
+  });
+
+  const taskId = submission.taskId;
+  const toolTaskIds = new Map<string, string>();
+
+  return {
+    taskId,
+    sessionId: options.sessionId,
+    runId: options.runId,
+    deduplicated: submission.deduplicated,
+
+    start() {
+      return options.engine.start(taskId);
+    },
+
+    enterPhase(phase, checkpoint) {
+      return options.engine.commitPhase(taskId, {
+        phase,
+        ...(checkpoint === undefined ? {} : { checkpoint }),
+      });
+    },
+
+    recordToolBatchStart(callIds, sideEffectClass) {
+      for (const callId of callIds) {
+        const sub = options.engine.submit({
+          requestId: `tool:${options.sessionId}:${options.runId}:${callId}`,
+          sessionId: options.sessionId,
+          parentTaskId: taskId,
+          kind: 'tool',
+          phase: 'dispatched',
+          sideEffectClass,
+          maxAttempts: sideEffectClass === 'external_side_effect' ? 1 : 2,
+          checkpoint: { runId: options.runId, callId },
+        });
+        options.engine.start(sub.taskId);
+        if (sideEffectClass === 'external_side_effect') {
+          options.engine.markDispatched(sub.taskId);
+        }
+        toolTaskIds.set(callId, sub.taskId);
+      }
+      return options.engine.commitPhase(taskId, {
+        phase: 'tool_batch',
+        checkpoint: { runId: options.runId, callIds: [...callIds] },
+      });
+    },
+
+    recordToolBatchSettled(callIds) {
+      for (const callId of callIds) {
+        const toolTaskId = toolTaskIds.get(callId);
+        if (toolTaskId !== undefined) {
+          options.engine.complete(toolTaskId, { code: 'settled' });
+          toolTaskIds.delete(callId);
+        }
+      }
+      return options.engine.commitPhase(taskId, {
+        phase: 'model_request',
+        checkpoint: { runId: options.runId, lastSettledCallIds: [...callIds] },
+      });
+    },
+
+    complete(outcome) {
+      return options.engine.complete(taskId, outcome);
+    },
+
+    fail(code, detail) {
+      return options.engine.fail(taskId, { code, ...(detail === undefined ? {} : { detail }) });
+    },
+
+    abort(reason) {
+      return options.engine.abort(taskId, reason);
+    },
+  };
+}

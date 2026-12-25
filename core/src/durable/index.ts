@@ -29,3 +29,16 @@ export {
   type DurableTaskStatus,
   type SideEffectClass,
 } from './types.js';
+export {
+  createDurableTurnTask,
+  type DurableTurnTask,
+  type TurnTaskPhase,
+} from './turn-task.js';
+export {
+  interactionSignalKey,
+  parkInteraction,
+  settleInteraction,
+  type DurableInteractionMetadata,
+  type InteractionResponseSource,
+  type SettleInteractionResult,
+} from './interaction-signal.js';
