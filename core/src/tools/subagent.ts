@@ -322,6 +322,21 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         updatedAt: Date.now(),
       };
       registry.add(record);
+      if (deps.durable !== undefined) {
+        const parentTaskId = record.parentRunId === undefined
+          ? null
+          : deps.durable.store.getSubmissionTaskId(`turn:${deps.sessionId}:${record.parentRunId}`) ?? null;
+        const submitted = deps.durable.submit({
+          requestId: `subrun:${deps.sessionId}:${subrunId}`,
+          sessionId: deps.sessionId,
+          parentTaskId,
+          kind: 'subrun',
+          phase: 'starting',
+          sideEffectClass: 'external_side_effect',
+          checkpoint: { subrunId, parentRunId: record.parentRunId ?? null },
+        });
+        record.durableTaskId = submitted.taskId;
+      }
       let started = false;
       let referenceReady = false;
       const work = Promise.resolve().then(() => execute(prepared.args, { ...context, permission: prepared.permission, signal: controller.signal }, {
@@ -338,6 +353,10 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           record.state = 'running';
           record.phase = 'preparing';
           record.updatedAt = Date.now();
+          if (deps.durable !== undefined && record.durableTaskId !== undefined) {
+            deps.durable.start(record.durableTaskId);
+            deps.durable.markDispatched(record.durableTaskId);
+          }
           started = true;
           if (prepared.preset === undefined) {
             referenceReady = true;
@@ -366,6 +385,11 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         else if (record.state === 'failed' && typeof nested?.code === 'string') record.errorCode = nested.code;
         record.updatedAt = Date.now();
         record.completedAt = record.updatedAt;
+        if (deps.durable !== undefined && record.durableTaskId !== undefined) {
+          if (record.state === 'completed') deps.durable.complete(record.durableTaskId, { code: 'completed' });
+          else if (record.state === 'cancelled') deps.durable.abort(record.durableTaskId, record.errorCode ?? 'cancelled');
+          else deps.durable.fail(record.durableTaskId, { code: record.errorCode ?? 'subagent_failed' });
+        }
         if (!referenceReady) ready.reject(new KernelError(record.errorCode ?? (started ? 'agent_preset_snapshot_unavailable' : 'subagent_failed')));
         return result;
       }, (error: unknown) => {
@@ -373,6 +397,10 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         record.errorCode = stableErrorCode(error);
         record.updatedAt = Date.now();
         record.completedAt = record.updatedAt;
+        if (deps.durable !== undefined && record.durableTaskId !== undefined) {
+          if (record.state === 'cancelled') deps.durable.abort(record.durableTaskId, record.errorCode);
+          else deps.durable.fail(record.durableTaskId, { code: record.errorCode });
+        }
         if (!referenceReady) ready.reject(error);
         throw error;
       }).finally(() => {
@@ -565,7 +593,12 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
     closed = true;
     for (const record of registry.values()) {
       if (record.parentRunId !== undefined) closedParents.add(record.parentRunId);
-      if (record.state === 'starting' || record.state === 'running') record.controller.abort(new KernelError('subagent_host_closed'));
+      if (record.state === 'starting' || record.state === 'running') {
+        record.controller.abort(new KernelError('subagent_host_closed'));
+        if (deps.durable !== undefined && record.durableTaskId !== undefined) {
+          deps.durable.abort(record.durableTaskId, 'subagent_host_closed');
+        }
+      }
     }
     await Promise.all([...registry.values()].flatMap(record => record.work === undefined ? [] : [record.work.catch(() => undefined)]));
   }

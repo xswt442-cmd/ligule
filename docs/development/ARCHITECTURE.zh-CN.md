@@ -273,6 +273,13 @@ Host 协议在[协议表](../../core/src/host/protocol.ts)中定义方法、参�
 
 CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面前端通过固定的 Preload API 使用 IPC 连接 Electron Main，Main 只转发消息帧，不解释 Host 方法或会话数据。传输方式不同，Host 方法和 Kernel 行为保持共用。
 
+`v0.1.5` 引入以下标注 `@experimental` 的运行时模块（公共导出入口为 `@ligule/core/runtime.js`、`@ligule/core/durable.js` 与 `@ligule/core/daemon.js`）：
+
+- 运行时容器与能力接缝（`core/src/runtime/`）：提供 `root`、`workspace` 与 `session` 三级作用域、逆序卸载、分层 Profile 与 Bundle 装配，以及 Turn 边界原子热重载（`runtime.profile.inspect` 与受可信本地 UI 门禁保护的 `runtime.reload`）。
+- SQLite WAL 与会话索引桥（`core/src/storage/` 与 `core/src/session/sqlite-bridge.ts`）：基于 Node.js 24 内置 `node:sqlite`，继续以 append-only Session JSONL 为权威事实源，维护可重建的 `sessions`、`session_cursors`、`durable_tasks`、`durable_submissions` 与 `run_receipts` 表。
+- Durable 任务状态机（`core/src/durable/`）：支持单事务阶段检查点、幂等提交、可注入时钟休眠与外部信号等待，以及父子任务级联取消。已派发且结果未知的外部副作用工具不会自动重放，重启后收敛为 `tool_outcome_unknown`。
+- 常驻 Daemon（`core/src/daemon/`）：支持 Windows 命名管道与 POSIX Unix Domain Socket，区分 `token` 与 `controlToken` 认证角色，提供 `session.attach`、`session.replay` 与 `session.detach` 游标回放与多端审批互斥收口。
+
 ## 相关文档
 
 [术语表](GLOSSARY.zh-CN.md)定义项目用语，[贡献指南](../../.github/CONTRIBUTING.md)与[测试说明](TESTING.zh-CN.md)列出开发命令和检查范围，[使用手册](../guide.zh-CN.md)说明 CLI、TUI 和 Desktop 的用户操作。

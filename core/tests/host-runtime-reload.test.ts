@@ -88,9 +88,26 @@ test('Host handles runtime.profile.inspect and runtime.reload with trusted-UI ga
       assert.equal(reloaded.ok, true);
       assert.equal(reloaded.version, 2);
 
-      // Verify SQLite Session bridge recorded created session on append.
+      // Verify SQLite Session bridge actually persisted rows on append.
       const created = await host.handle({ method: 'session.create', params: {} }, hostConn) as { sessionId: string };
       assert.ok(typeof created.sessionId === 'string' && created.sessionId.length > 0);
+      await host.handle({ method: 'session.label', params: { sessionId: created.sessionId, name: 'Reload Verified' } }, hostConn);
+
+      const sessionRow = db.prepare('SELECT id, title, last_seq FROM sessions WHERE id = ?;').get(created.sessionId) as {
+        id: string;
+        title: string | null;
+        last_seq: number;
+      } | undefined;
+      assert.ok(sessionRow, 'expected sessions row to be persisted in SQLite');
+      assert.equal(sessionRow.id, created.sessionId);
+      assert.equal(sessionRow.title, 'Reload Verified');
+      assert.ok(sessionRow.last_seq >= 0);
+
+      const cursorRow = db.prepare('SELECT next_cursor FROM session_cursors WHERE session_id = ?;').get(created.sessionId) as {
+        next_cursor: number;
+      } | undefined;
+      assert.ok(cursorRow && cursorRow.next_cursor >= 2, 'expected session_cursors row to advance in SQLite');
+
       await new Promise((resolve) => setTimeout(resolve, 30));
       assert.ok(notifications.some((n) => n.notify === 'runtime.reloaded' && n.version === 2));
     } finally {

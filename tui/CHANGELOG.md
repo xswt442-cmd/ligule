@@ -6,6 +6,20 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 新增 `ligule daemon start`（支持 `--detach`）、`ligule daemon status` 与 `ligule daemon stop` 命令，提供本地认证常驻进程管理。
+- 新增 `@ligule/core/runtime.js`、`@ligule/core/durable.js` 与 `@ligule/core/daemon.js` 实验性导出入口（`@experimental`），涵盖运行时服务容器、SQLite WAL 会话索引桥、Durable 任务状态机与游标回放。
+
+### English
+
+**Added (experimental)**
+
+- Added `ligule daemon start` (with `--detach`), `ligule daemon status`, and `ligule daemon stop` for local authenticated resident daemon management.
+- Added experimental `@ligule/core/runtime.js`, `@ligule/core/durable.js`, and `@ligule/core/daemon.js` exports (`@experimental`) covering the runtime service container, SQLite WAL session index bridge, durable task state machine, and cursor replay.
+
 ## [0.1.4] - 2026-11-29
 
 ### 简体中文

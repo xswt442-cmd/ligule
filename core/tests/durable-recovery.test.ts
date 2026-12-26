@@ -1,34 +1,33 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { createDurableEngine } from '../dist/durable/index.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
 
-function withTempDb(fn: (dbPath: string) => void): void {
+function withTempDb(fn: (dbPath: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'ligule-durable-recovery-'));
   const dbPath = join(dir, 'state.sqlite');
-  try {
-    fn(dbPath);
-  } finally {
+  return fn(dbPath).finally(() => {
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {
       // Windows NTFS may briefly hold a released WAL handle during test teardown.
     }
-  }
+  });
 }
 
-test('resume recovers pure/idempotent tasks and NEVER replays dispatched external_side_effect tasks after hard child-process exit', () => {
-  withTempDb((dbPath) => {
+test('resume recovers pure/idempotent tasks and NEVER replays dispatched external_side_effect tasks after parent SIGKILL', async () => {
+  await withTempDb(async (dbPath) => {
     const sqliteModule = pathToFileURL(resolve(import.meta.dirname, '..', 'dist', 'storage', 'sqlite.js')).href;
     const durableModule = pathToFileURL(resolve(import.meta.dirname, '..', 'dist', 'durable', 'index.js')).href;
 
-    // Child process writes durable tasks, marks external tool dispatched, and hard-exits without closing DB.
-    const crashScript = `
+    // Child writes durable tasks, marks external tool dispatched, prints IDs, and hangs until parent kills it.
+    const hangScript = `
       import { openSqliteDatabase } from ${JSON.stringify(sqliteModule)};
       import { createDurableEngine } from ${JSON.stringify(durableModule)};
       const db = openSqliteDatabase({ path: process.argv[1] });
@@ -85,24 +84,56 @@ test('resume recovers pure/idempotent tasks and NEVER replays dispatched externa
         extNotDispatchedId: externalNotDispatched.taskId,
         exhaustedId: exhausted.taskId,
       }));
-      process.exit(42);
+      setInterval(() => {}, 10_000);
     `;
-    const child = spawnSync(process.execPath, ['--input-type=module', '-e', crashScript, dbPath], {
-      encoding: 'utf8',
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', hangScript, dbPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    assert.equal(child.status, 42, child.stderr);
-    const ids = JSON.parse(child.stdout.trim()) as {
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+
+    const line = await new Promise<string>((resolveLine, rejectLine) => {
+      const rl = createInterface({ input: child.stdout });
+      const timer = setTimeout(() => {
+        rl.close();
+        child.kill('SIGKILL');
+        rejectLine(new Error(`child did not report ready; stderr=${stderr}`));
+      }, 10_000);
+      rl.once('line', (text) => {
+        clearTimeout(timer);
+        rl.close();
+        resolveLine(text);
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        rl.close();
+        rejectLine(new Error(`child exited prematurely with code ${code}; stderr=${stderr}`));
+      });
+    });
+
+    const ids = JSON.parse(line) as {
       pureId: string;
       extDispatchedId: string;
       extNotDispatchedId: string;
       exhaustedId: string;
     };
 
+    // Hard-kill child process from parent (never self-exiting).
+    child.kill('SIGKILL');
+    await new Promise<void>((resolveExit) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolveExit();
+        return;
+      }
+      child.once('exit', () => resolveExit());
+    });
+
     // Process 2: reopen database and run resume().
     const db2 = openSqliteDatabase({ path: dbPath });
     const engine2 = createDurableEngine({ db: db2 });
 
-    // Idempotency survives hard process exit.
     const retrySubmit = engine2.submit({
       requestId: 'pure-1',
       sessionId: 's-1',
@@ -121,7 +152,6 @@ test('resume recovers pure/idempotent tasks and NEVER replays dispatched externa
     assert.equal(extRecord?.outcome?.unknown, true);
     assert.equal(extRecord?.outcome?.code, 'tool_outcome_unknown');
 
-    // Waiting signal survives hard crash and resumes when delivered.
     const delivered = engine2.deliverSignal('approval:restart', { approved: true });
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].status, 'pending');
