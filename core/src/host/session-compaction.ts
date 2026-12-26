@@ -1,8 +1,19 @@
 import type { LoopCompaction, LoopProgressEvent } from '../kernel/loop.js';
 import { hasRoleRoute, resolveModel, type ModelRole } from '../kernel/model-services.js';
+import { prefixDigestOf, staticSystemPrefixOf } from '../kernel/prompt.js';
+import {
+  classifyCacheAttribution,
+  historyHeadHashOf,
+  recordCacheLedgerEntry,
+  summarizeCacheHealth,
+  summarizeCacheRows,
+  type CacheHealthSummary,
+  type CacheLedgerRow,
+} from '../session/cache-ledger.js';
 import { createCompaction } from '../session/compaction.js';
 import type { SessionLog } from '../session/session.js';
 import { usageEvent } from '../session/usage.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { HostGenerationOptions, HostProvider } from './provider.js';
 import { compactionLimitsOf } from './runtime-limits.js';
 import type { HostSessionBase } from './types.js';
@@ -14,6 +25,8 @@ type CompactionContext = Pick<Parameters<typeof createCompaction>[0], 'directory
   readonly state: Pick<HostSessionBase, 'compaction' | 'generation'>;
   readonly createCompactionImpl?: typeof createCompaction;
   readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
+  readonly sqlite?: SqliteDatabase;
+  readonly telemetryModel?: () => { readonly provider?: string; readonly model?: string };
   reportProgress(event: LoopProgressEvent): void;
 };
 
@@ -42,7 +55,65 @@ function progressProvider(provider: HostProvider, onProgress: (event: LoopProgre
   };
 }
 
-export function createSessionCompaction({ config, provider, state, session, reportProgress, createCompactionImpl = createCompaction, resolveRoleProvider, ...options }: CompactionContext) {
+export function createSessionCompaction({
+  config, provider, state, session, reportProgress, createCompactionImpl = createCompaction, resolveRoleProvider, sqlite, telemetryModel, ...options
+}: CompactionContext) {
+  const memoryLedger: CacheLedgerRow[] = [];
+
+  function recordCache(request: Parameters<LoopCompaction['observe']>[0], events: Parameters<LoopCompaction['observe']>[1]): void {
+    const usage = usageEvent(request, events, 'agent', { unknownWhenUnreported: true });
+    if (usage === null) return;
+    const identity = telemetryModel?.() ?? { provider: provider.name, ...(provider.model === null ? {} : { model: provider.model }) };
+    const { prefixHash, toolsHash } = prefixDigestOf(staticSystemPrefixOf(request.system), Array.isArray(request.tools) ? request.tools : []);
+    const historyHeadHash = historyHeadHashOf(request.messages);
+    const entry = {
+      sessionId: options.id,
+      purpose: usage.purpose,
+      provider: identity.provider ?? 'unknown',
+      model: identity.model ?? 'unknown',
+      prefixHash,
+      toolsHash,
+      historyHeadHash,
+      inputTokens: usage.input,
+      hitInputTokens: usage.cache?.hitInputTokens ?? null,
+      missInputTokens: usage.cache?.missInputTokens ?? null,
+      creationInputTokens: usage.cache?.creationInputTokens ?? null,
+      outputTokens: usage.output,
+    };
+    if (sqlite !== undefined) {
+      recordCacheLedgerEntry(sqlite, entry);
+      return;
+    }
+    const previous = memoryLedger.filter((row) => row.purpose === entry.purpose).at(-1);
+    const hitRate = entry.inputTokens !== null && entry.hitInputTokens !== null && entry.inputTokens > 0
+      ? Math.round((Math.max(0, Math.min(entry.hitInputTokens, entry.inputTokens)) / entry.inputTokens) * 10000) / 10000
+      : null;
+    memoryLedger.push({
+      id: `mem-${memoryLedger.length + 1}`,
+      sessionId: entry.sessionId,
+      runId: null,
+      seq: null,
+      purpose: entry.purpose,
+      provider: entry.provider,
+      model: entry.model,
+      prefixHash: entry.prefixHash,
+      toolsHash: entry.toolsHash,
+      historyHeadHash: entry.historyHeadHash,
+      inputTokens: entry.inputTokens,
+      hitInputTokens: entry.hitInputTokens,
+      missInputTokens: entry.missInputTokens,
+      creationInputTokens: entry.creationInputTokens,
+      outputTokens: entry.outputTokens,
+      hitRate,
+      attribution: classifyCacheAttribution(previous, entry),
+      createdAt: Date.now(),
+    });
+  }
+
+  function cacheHealth(): CacheHealthSummary {
+    return sqlite !== undefined ? summarizeCacheHealth(sqlite, options.id) : summarizeCacheRows(memoryLedger);
+  }
+
   function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options) {
     const selectedModel = resolveModel(model);
     const outputTokens = generationOptions.outputTokens ?? selectedModel.outputTokens;
@@ -65,10 +136,11 @@ export function createSessionCompaction({ config, provider, state, session, repo
         const usage = usageEvent(request, events, 'agent', { unknownWhenUnreported: true });
         if (usage !== null) await session.append(usage);
       }
+      recordCache(request, events);
     },
     diagnostics: () => state.compaction?.diagnostics(),
     seedDiagnostics: (diagnostics) => state.compaction?.seedDiagnostics(diagnostics),
     resetDiagnostics: () => state.compaction?.resetDiagnostics(),
   };
-  return { rebuild, loop };
+  return { rebuild, loop, cacheHealth };
 }

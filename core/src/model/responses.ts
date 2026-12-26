@@ -677,6 +677,7 @@ export function createResponsesProvider({
       input: toWireInput(request.messages ?? [], toolNames, images),
       max_output_tokens: budget,
       parallel_tool_calls: effective.parallelToolCalls,
+      ...(typeof request.cacheAffinityKey === 'string' && request.cacheAffinityKey !== '' ? { prompt_cache_key: request.cacheAffinityKey } : {}),
       ...(request.system ? { instructions: request.system } : {}),
       ...(previousResponseId === undefined ? {} : { previous_response_id: previousResponseId }),
       ...(request.tools === undefined || request.tools.length === 0 ? {} : {

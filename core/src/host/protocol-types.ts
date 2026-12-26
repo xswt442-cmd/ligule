@@ -8,6 +8,7 @@ import type { SessionEvent, SessionHeader } from '../session/format.js';
 import type { SessionSummary } from '../session/list.js';
 import type { SearchHit } from '../session/search.js';
 import type { UsageSummary } from '../session/usage-summary.js';
+import type { CacheHealthSummary } from '../session/cache-ledger.js';
 import type { AskAnswer, AskQuestion } from '../tools/ask-user.js';
 import type { AgentPresetPreview, SubrunReference, SubrunStatus } from '../tools/subagent.js';
 import type { SessionControlSnapshot, SessionReadPage } from '../wire.js';
@@ -607,7 +608,11 @@ export interface HostMethodMap {
   };
   readonly 'usage.diagnostics': {
     readonly params: { readonly sessionId: string; readonly action?: 'enable' | 'disable' | 'read' };
-    readonly result: { readonly enabled: boolean; readonly entries: readonly Record<string, unknown>[] };
+    readonly result: {
+      readonly enabled: boolean;
+      readonly entries: readonly Record<string, unknown>[];
+      readonly cacheHealth?: CacheHealthSummary;
+    };
   };
   readonly 'session.configure': {
     readonly params: {

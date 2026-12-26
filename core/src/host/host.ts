@@ -795,6 +795,7 @@ export function createHost({
   }
 
   const sessions = new Map<string, HostSessionState>();
+  const cacheHealthBySession = new WeakMap<object, () => import('../session/cache-ledger.js').CacheHealthSummary>();
   const finiteCheckContexts = new Map<string, {
     readonly session: SessionLog;
     readonly config: CapabilityConfig;
@@ -2032,16 +2033,20 @@ export function createHost({
     if (initial?.persistLoopIterations === true && initial.loopIterations !== undefined) {
       await session.append({ kind: 'sessionLoopIterations', ignorable: true, iterations: initial.loopIterations });
     }
-    const { rebuild: rebuildCompaction, loop: loopCompaction } = createSessionCompaction({
+    const { rebuild: rebuildCompaction, loop: loopCompaction, cacheHealth } = createSessionCompaction({
       config, provider: live, state, session, directory, id, logger,
       createCompactionImpl: compactionService.createCompaction,
       resolveRoleProvider: (role, gen, model) =>
         resolveHostRoleProvider({ ...config, ...(model === undefined ? {} : { model }) }, role, gen),
+      ...(sqlite === undefined ? {} : { sqlite }),
+      telemetryModel: () => ({ provider: state.generation.provider.name,
+        ...(state.generation.provider.model === null ? {} : { model: state.generation.provider.model }) }),
       requestPrefix: () => ({ system: prompt.render(), tools: kernel.manifest() }),
       reportProgress(event) {
         if (state.progressId !== undefined) observeLoopProgress(state as HostSessionState, connection, state.progressId, event);
       },
     });
+    cacheHealthBySession.set(state, cacheHealth);
     const compaction = rebuildCompaction(state.generation.model ?? {});
     const loop = createLoop({
       kernel,
@@ -3269,7 +3274,11 @@ export function createHost({
             state.compaction?.resetDiagnostics();
             return configureRequestDiagnostics(state.requestDiagnostics, false);
           }
-          if (action === 'read') return requestDiagnosticSnapshot(state.requestDiagnostics);
+          if (action === 'read') {
+            const readHealth = cacheHealthBySession.get(state);
+            const snapshot = requestDiagnosticSnapshot(state.requestDiagnostics);
+            return readHealth === undefined ? snapshot : { ...snapshot, cacheHealth: readHealth() };
+          }
           throw new KernelError('protocol_args_invalid');
         }
         case 'status.get': {

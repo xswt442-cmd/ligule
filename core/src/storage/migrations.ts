@@ -103,6 +103,75 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
         ON run_receipts (session_id, created_at DESC);
     `,
   }),
+  Object.freeze({
+    version: 2,
+    name: 'v016_cache_and_memory',
+    sql: `
+      CREATE TABLE IF NOT EXISTS cache_ledger (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        run_id TEXT,
+        seq INTEGER,
+        purpose TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prefix_hash TEXT NOT NULL,
+        tools_hash TEXT NOT NULL,
+        history_head_hash TEXT NOT NULL,
+        input_tokens INTEGER,
+        hit_input_tokens INTEGER,
+        miss_input_tokens INTEGER,
+        creation_input_tokens INTEGER,
+        output_tokens INTEGER,
+        hit_rate REAL,
+        attribution TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cache_ledger_session
+        ON cache_ledger (session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS memory_extractions (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_identity TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('succeeded', 'succeeded_no_output', 'failed')),
+        raw_memory TEXT,
+        rollout_summary TEXT,
+        slug TEXT,
+        scope TEXT NOT NULL,
+        attempt INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT,
+        source_last_seq INTEGER NOT NULL DEFAULT -1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_used_at INTEGER,
+        usage_count INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_memory_extractions_workspace
+        ON memory_extractions (workspace_identity, status, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS memory_items (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        body TEXT NOT NULL,
+        source_extraction_ids_json TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        usage_count INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (scope, slug)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_memory_items_rank
+        ON memory_items (scope, pinned DESC, usage_count DESC, last_used_at DESC);
+    `,
+  }),
 ]);
 
 function validateMigrations(migrations: readonly SqliteMigration[]): void {

@@ -1,9 +1,37 @@
 // 系统提示由静态段、分界标记、动态片段和尾部追加依次组成。
 // `replace` 替换分界标记前的静态段；`append` 在完整提示末尾追加文本。
 // 空段不产生额外空行。分界标记始终保留，以便不同执行复用相同静态前缀并命中模型缓存。
+import { createHash } from 'node:crypto';
 import { KernelError } from './error.js';
 
 export const PROMPT_BOUNDARY = '--- ligule: dynamic context below ---';
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** Split rendered system prompt at `PROMPT_BOUNDARY`, keeping dynamic tail out of the static cache prefix. */
+export function staticSystemPrefixOf(renderedSystem: string): string {
+  const index = renderedSystem.indexOf(PROMPT_BOUNDARY);
+  return index >= 0 ? renderedSystem.slice(0, index).trimEnd() : renderedSystem;
+}
+
+/** Compute deterministic SHA-256 digests for the static system prefix and tool manifest. */
+export function prefixDigestOf(
+  staticPrefix: string,
+  tools: readonly unknown[] = [],
+): { readonly prefixHash: string; readonly toolsHash: string; readonly combinedHash: string } {
+  const prefixHash = createHash('sha256').update(staticPrefix).digest('hex');
+  const toolsHash = createHash('sha256').update(canonicalJson(tools)).digest('hex');
+  const combinedHash = createHash('sha256').update(`${prefixHash}\n${toolsHash}`).digest('hex');
+  return { prefixHash, toolsHash, combinedHash };
+}
 
 export interface PromptFragment {
   readonly name: string;

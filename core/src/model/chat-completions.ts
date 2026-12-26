@@ -258,6 +258,7 @@ export function createChatCompletionsProvider({
       ...(effective.streaming && effective.streamUsage ? { stream_options: { include_usage: true } } : {}),
       max_tokens: budget,
       parallel_tool_calls: effective.parallelToolCalls,
+      ...(typeof request.cacheAffinityKey === 'string' && request.cacheAffinityKey !== '' ? { prompt_cache_key: request.cacheAffinityKey } : {}),
       ...(thinkingEffort === undefined ? {} : {
         thinking: { type: thinkingEffort === 'none' ? 'disabled' : 'enabled' },
         reasoning_effort: thinkingEffort,

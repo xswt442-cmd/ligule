@@ -46,6 +46,7 @@ export interface ModelRequest {
   readonly tools: readonly ModelTool[];
   readonly messages: readonly ModelMessage[];
   readonly resolveImage?: (reference: ImageReference, signal?: AbortSignal) => Promise<Buffer>;
+  readonly cacheAffinityKey?: string;
   readonly previousResponseId?: string;
   readonly previousResponseScope?: { readonly baseUrl: string; readonly model: string };
 }
@@ -778,6 +779,7 @@ export function createLoop({
                   system,
                   tools,
                   messages: modelMessages,
+                  ...(sessionId === undefined || sessionId === '' ? {} : { cacheAffinityKey: sessionId }),
                   ...(resolveImage === undefined ? {} : {
                     resolveImage: !diagnosticEnabled ? resolveImage : async (reference, signal) => {
                       const bytes = await resolveImage(reference, signal);
