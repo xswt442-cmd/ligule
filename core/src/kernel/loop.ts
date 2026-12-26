@@ -46,13 +46,15 @@ export interface ModelRequest {
   readonly tools: readonly ModelTool[];
   readonly messages: readonly ModelMessage[];
   readonly resolveImage?: (reference: ImageReference, signal?: AbortSignal) => Promise<Buffer>;
+  readonly previousResponseId?: string;
+  readonly previousResponseScope?: { readonly baseUrl: string; readonly model: string };
 }
 
 export type ProviderEvent =
   | { readonly type: 'text' | 'reasoning'; readonly text: string }
   | { readonly type: 'tool-call'; readonly id: string; readonly name: string; readonly args: unknown }
   | ProviderUsageEvent
-  | { readonly type: 'finish'; readonly reason: 'stop' | 'tool_calls' | 'length' | 'max_tokens' };
+  | { readonly type: 'finish'; readonly reason: 'stop' | 'tool_calls' | 'length' | 'max_tokens'; readonly responseId?: string };
 
 export interface ModelProvider {
   readonly imageInput?: boolean;

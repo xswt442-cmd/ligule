@@ -50,6 +50,9 @@ export interface RuntimeModelProvider extends ModelProvider {
   readonly contextTokens?: number;
   readonly thinkingCapability?: ThinkingCapability;
   readonly thinkingEffort?: DeepSeekThinkingEffort;
+  readonly responsesWebSocket?: boolean;
+  readonly lastResponseId?: string;
+  close?(): void;
   withModel(model: string): RuntimeModelProvider;
   withGeneration(options: RuntimeGenerationOptions): RuntimeModelProvider;
 }

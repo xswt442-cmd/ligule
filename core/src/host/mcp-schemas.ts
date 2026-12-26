@@ -422,7 +422,7 @@ const configurationOutput = object({
     permissionProfiles: { type: 'array', items: { type: 'string', enum: ['read-only', 'workspace-write', 'full-access'] } },
     permissionNetworks: { type: 'array', items: { type: 'string', enum: ['policy', 'unrestricted', 'disabled'] } },
     services: { type: 'array', items: object({
-      id, name: { type: 'string' }, api: { type: 'string', enum: ['chat-completions', 'messages'] },
+      id, name: { type: 'string' }, api: { type: 'string', enum: ['chat-completions', 'messages', 'responses', 'gemini'] },
       models: { type: 'array', items: object({
         id: { type: 'string', maxLength: 256 }, name: { type: 'string' }, contextTokens: { type: 'integer', minimum: 1 }, outputTokens: { type: 'integer', minimum: 1 },
         thinking: { type: 'object', additionalProperties: false, properties: {

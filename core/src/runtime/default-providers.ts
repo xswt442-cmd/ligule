@@ -18,8 +18,10 @@ import {
 } from '../capability/permission-capabilities.js';
 import { createChatCompletionsProvider } from '../model/chat-completions.js';
 import { discoverModels } from '../model/discovery.js';
+import { createGeminiProvider } from '../model/gemini.js';
 import { DEFAULT_RETRY, type RetryPolicy } from '../model/http.js';
 import { createMessagesProvider } from '../model/messages.js';
+import { createResponsesProvider } from '../model/responses.js';
 import { checkedThinkingEffort, thinkingCapabilityOf } from '../model/thinking.js';
 import { createCompaction } from '../session/compaction.js';
 import { listSessions, listWorkspaceSessions, sessionDirectory } from '../session/list.js';
@@ -82,8 +84,8 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
   const configuredModel = config.model;
   const model = resolveModel(configuredModel);
   const api = model.api;
-  if (api !== 'messages' && api !== 'chat-completions') {
-    throw new KernelError('provider_api_form_required', { detail: 'model.api must be "messages" or "chat-completions"' });
+  if (api !== 'messages' && api !== 'chat-completions' && api !== 'responses' && api !== 'gemini') {
+    throw new KernelError('provider_api_form_required', { detail: 'model.api must be "messages", "chat-completions", "responses", or "gemini"' });
   }
   const apiKeyEnv = model.apiKeyEnv;
   if (apiKeyEnv !== undefined && typeof apiKeyEnv !== 'string') {
@@ -119,18 +121,37 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
   const contextTokens = typeof model.serviceContextTokens === 'number'
     ? model.serviceContextTokens
     : isRecord(config.limits) && typeof config.limits.contextTokens === 'number' ? config.limits.contextTokens : undefined;
-  const provider = api === 'messages' ? createMessagesProvider(options) : createChatCompletionsProvider(options);
+  const responsesWebSocket = api === 'responses' ? model.responsesWebSocket === true : false;
+  if (model.responsesWebSocket !== undefined && typeof model.responsesWebSocket !== 'boolean') {
+    throw new KernelError('model_service_invalid', { detail: 'responsesWebSocket must be a boolean' });
+  }
+  if (model.responsesWebSocket === true && api !== 'responses') {
+    throw new KernelError('model_service_invalid', { detail: 'responsesWebSocket is only supported when api is responses' });
+  }
+  const responsesProvider = api === 'responses' ? createResponsesProvider({ ...options, responsesWebSocket }) : undefined;
+  const provider = responsesProvider
+    ?? (api === 'messages'
+      ? createMessagesProvider(options)
+      : api === 'chat-completions'
+        ? createChatCompletionsProvider(options)
+        : createGeminiProvider(options));
   const serviceId = model.serviceId === undefined || model.serviceId === 'legacy' ? 'legacy' : model.serviceId;
   const selectedConfig = {
     ...configuredModel,
     ...(serviceId === 'legacy' ? { model: model.model } : {}),
     selection: { provider: serviceId, model: model.model },
   };
-  return Object.freeze({
+  const runtimeProvider: RuntimeModelProvider = {
     ...provider,
     ...(contextTokens === undefined ? {} : { contextTokens }),
     ...(thinkingCapability === undefined ? {} : { thinkingCapability }),
     ...(generation.thinkingEffort === undefined ? {} : { thinkingEffort: generation.thinkingEffort }),
+    ...(responsesProvider === undefined ? {} : {
+      responsesWebSocket,
+      close() {
+        responsesProvider.close();
+      },
+    }),
     withModel(next: string) {
       return defaultResolveProvider({ ...config, model: { ...selectedConfig, selection: { provider: serviceId, model: next } } }, generation);
     },
@@ -145,7 +166,14 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
         ...(nextCeiling !== undefined ? { outputTokensCeiling: nextCeiling } : unusable === undefined ? {} : { outputTokensCeiling: unusable }),
       });
     },
-  });
+  };
+  if (responsesProvider !== undefined) {
+    Object.defineProperty(runtimeProvider, 'lastResponseId', {
+      enumerable: true,
+      get: () => responsesProvider.lastResponseId,
+    });
+  }
+  return Object.freeze(runtimeProvider);
 }
 
 /**

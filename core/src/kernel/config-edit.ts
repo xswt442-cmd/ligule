@@ -34,7 +34,7 @@ export type EditableField = {
 
 // Host 维护可写字段白名单；客户端不能指定其他键或文件路径。
 export const EDITABLE: Readonly<Record<string, EditableField>> = {
-  'model.api': { path: ['model', 'api'], kind: 'enum', oneOf: ['messages', 'chat-completions'] },
+  'model.api': { path: ['model', 'api'], kind: 'enum', oneOf: ['messages', 'chat-completions', 'responses', 'gemini'] },
   'model.model': { path: ['model', 'model'], kind: 'string' },
   'model.baseURL': { path: ['model', 'baseURL'], kind: 'url' },
   'model.apiKeyEnv': { path: ['model', 'apiKeyEnv'], kind: 'envName' },

@@ -4,11 +4,12 @@ import { checkedImageReferences, type ImageReference } from '../media.js';
 import type { ModelRequest } from '../kernel/loop.js';
 
 /** Explicit per-model declarations override the small set of verified official routes. */
-export function imageInputOf(baseUrl: string, model: string, declared?: boolean, api: 'messages' | 'chat-completions' = 'chat-completions'): boolean {
+export function imageInputOf(baseUrl: string, model: string, declared?: boolean, api: 'messages' | 'chat-completions' | 'responses' | 'gemini' = 'chat-completions'): boolean {
   if (declared !== undefined) {
     if (typeof declared !== 'boolean') throw new KernelError('provider_image_capability_invalid');
     return declared;
   }
+  if (api === 'responses' || api === 'gemini') return false;
   const url = new URL(baseUrl);
   const paths = api === 'messages' ? ['/anthropic/v1'] : ['', '/v1'];
   return url.protocol === 'https:' && url.hostname === 'api.deepseek.com' && url.port === ''

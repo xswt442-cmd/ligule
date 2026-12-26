@@ -1,19 +1,22 @@
 import { KernelError } from './error.js';
 import { trimTrailingSeparators } from './workspace.js';
 
+export type ModelServiceApi = 'messages' | 'chat-completions' | 'responses' | 'gemini';
+
 export type ModelService = {
   id: string;
   name: string;
-  api: 'messages' | 'chat-completions';
+  api: ModelServiceApi;
   baseURL: string;
   apiKeyEnv: string;
   models: string[];
+  responsesWebSocket?: boolean;
   modelSettings?: ModelServiceModelSettings[];
 };
 export type ModelServiceModelSettings = { id: string; name?: string; contextTokens?: number; outputTokens?: number; imageInput?: boolean };
 export type ModelSelection = { provider: string; model: string };
 
-const SERVICE_FIELDS = ['id', 'name', 'api', 'baseURL', 'apiKeyEnv', 'models', 'modelSettings'];
+const SERVICE_FIELDS = ['id', 'name', 'api', 'baseURL', 'apiKeyEnv', 'models', 'responsesWebSocket', 'modelSettings'];
 const MODEL_SETTINGS_FIELDS = ['id', 'name', 'contextTokens', 'outputTokens', 'imageInput'];
 const serviceError = (detail: string): never => { throw new KernelError('model_service_invalid', { detail }); };
 
@@ -39,7 +42,19 @@ export function modelServices(value: unknown): ModelService[] {
     ids.add(id);
     const name = textOf(given.name, 'name', 100);
     const api = given.api;
-    if (api !== 'messages' && api !== 'chat-completions') return serviceError('api must be messages or chat-completions');
+    if (api !== 'messages' && api !== 'chat-completions' && api !== 'responses' && api !== 'gemini') {
+      return serviceError('api must be messages, chat-completions, responses, or gemini');
+    }
+    let responsesWebSocket: boolean | undefined;
+    if (given.responsesWebSocket !== undefined) {
+      if (typeof given.responsesWebSocket !== 'boolean') {
+        return serviceError('responsesWebSocket must be a boolean');
+      }
+      if (api !== 'responses') {
+        return serviceError('responsesWebSocket is only supported when api is responses');
+      }
+      responsesWebSocket = given.responsesWebSocket;
+    }
     const baseURL = textOf(given.baseURL, 'baseURL', 2048);
     let url: URL;
     try { url = new URL(baseURL); } catch { return serviceError('baseURL must be a full HTTP(S) URL'); }
@@ -77,7 +92,9 @@ export function modelServices(value: unknown): ModelService[] {
         return modelSetting;
       });
     }
-    return { id, name, api, baseURL: trimTrailingSeparators(baseURL), apiKeyEnv, models, ...(modelSettings === undefined ? {} : { modelSettings }) };
+    return { id, name, api, baseURL: trimTrailingSeparators(baseURL), apiKeyEnv, models,
+      ...(responsesWebSocket === undefined ? {} : { responsesWebSocket }),
+      ...(modelSettings === undefined ? {} : { modelSettings }) };
   });
 }
 
@@ -92,6 +109,7 @@ export function resolveModel(model: Record<string, unknown>, selection?: ModelSe
   delete baseModel.serviceOutputLimit;
   delete baseModel.serviceContextTokens;
   delete baseModel.serviceImageInput;
+  if (selection !== undefined) delete baseModel.responsesWebSocket;
   const services = modelServices(model.services);
   const chosen = selection ?? (model.selection === undefined ? undefined : modelSelection(model.selection));
   const legacyReady = typeof model.api === 'string' && typeof model.baseURL === 'string' && typeof model.model === 'string';
@@ -103,6 +121,7 @@ export function resolveModel(model: Record<string, unknown>, selection?: ModelSe
   const modelSetting = service.modelSettings?.find((entry) => entry.id === selected.model);
   return {
     ...baseModel, api: service.api, baseURL: service.baseURL, apiKeyEnv: service.apiKeyEnv, model: selected.model, serviceId: service.id,
+    ...(service.responsesWebSocket === undefined ? {} : { responsesWebSocket: service.responsesWebSocket }),
     ...(modelSetting?.outputTokens === undefined ? {} : { outputTokens: modelSetting.outputTokens, serviceOutputLimit: true }),
     ...(modelSetting?.contextTokens === undefined ? {} : { serviceContextTokens: modelSetting.contextTokens }),
     ...(modelSetting?.imageInput === undefined ? {} : { serviceImageInput: modelSetting.imageInput }),
@@ -121,7 +140,7 @@ export function servicesLiteral(services: ModelService[]): string {
       if (setting.imageInput !== undefined) fields.push(`imageInput = ${setting.imageInput}`);
       return `{ ${fields.join(', ')} }`;
     });
-    return `\n  { id = ${quote(service.id)}, name = ${quote(service.name)}, api = ${quote(service.api)}, baseURL = ${quote(service.baseURL)}, apiKeyEnv = ${quote(service.apiKeyEnv)}, models = [${service.models.map(quote).join(', ')}]${modelSettings === undefined ? '' : `, modelSettings = [${modelSettings.join(', ')}]`} }`;
+    return `\n  { id = ${quote(service.id)}, name = ${quote(service.name)}, api = ${quote(service.api)}, baseURL = ${quote(service.baseURL)}, apiKeyEnv = ${quote(service.apiKeyEnv)}, models = [${service.models.map(quote).join(', ')}]${service.responsesWebSocket === undefined ? '' : `, responsesWebSocket = ${service.responsesWebSocket}`}${modelSettings === undefined ? '' : `, modelSettings = [${modelSettings.join(', ')}]`} }`;
   }).join(',')}\n]`;
 }
 

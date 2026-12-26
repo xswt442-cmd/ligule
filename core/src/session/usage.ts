@@ -7,7 +7,7 @@ export interface ModelRequest {
 }
 
 export interface ProviderCacheUsage {
-  readonly source: 'chat-completions' | 'anthropic-messages';
+  readonly source: 'chat-completions' | 'anthropic-messages' | 'openai-responses' | 'gemini';
   // Exact response field paths and values prevent an OpenAI-compatible endpoint from being mislabeled as DeepSeek.
   readonly sourceFields: readonly { readonly field: string; readonly tokens: number | null }[];
   readonly hitInputTokens: number | null;
@@ -48,7 +48,7 @@ export function tokenCount(value: unknown): number | null {
 function cacheUsage(value: unknown): ProviderCacheUsage | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const item = value as Record<string, unknown>;
-  if (item.source !== 'chat-completions' && item.source !== 'anthropic-messages') return undefined;
+  if (item.source !== 'chat-completions' && item.source !== 'anthropic-messages' && item.source !== 'openai-responses' && item.source !== 'gemini') return undefined;
   if (!Array.isArray(item.sourceFields) || item.sourceFields.length > 8 || !item.sourceFields.every((field) =>
     typeof field === 'object' && field !== null && !Array.isArray(field)
     && typeof (field as Record<string, unknown>).field === 'string'
