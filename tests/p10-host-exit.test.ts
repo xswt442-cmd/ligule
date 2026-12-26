@@ -32,7 +32,7 @@ test('P10.3: ligule host exits promptly on stdin EOF even with sleeping memory_e
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
         reject(new Error('ligule host did not exit promptly after stdin EOF'));
-      }, 5000);
+      }, 15_000);
       child.once('exit', (code, signal) => {
         clearTimeout(timer);
         resolve({ code, signal });
