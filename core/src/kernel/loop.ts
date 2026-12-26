@@ -21,13 +21,15 @@ import type {
   ExtensionRequestPreparationInput,
   ExtensionRequestPreparationResult,
 } from './extensions.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { canonicalJson } from '../shared/guards.js';
 import { emitTelemetry, telemetryEnabled, withTelemetryContext, type Telemetry } from './telemetry.js';
 
 export interface ToolCall {
   readonly id: string;
   readonly name: string;
   readonly args?: unknown;
+  readonly thoughtSignature?: string;
 }
 
 export type ModelMessage =
@@ -57,7 +59,7 @@ export interface ModelRequest {
 
 export type ProviderEvent =
   | { readonly type: 'text' | 'reasoning'; readonly text: string }
-  | { readonly type: 'tool-call'; readonly id: string; readonly name: string; readonly args: unknown }
+  | { readonly type: 'tool-call'; readonly id: string; readonly name: string; readonly args: unknown; readonly thoughtSignature?: string }
   | ProviderUsageEvent
   | { readonly type: 'finish'; readonly reason: 'stop' | 'tool_calls' | 'length' | 'max_tokens'; readonly responseId?: string };
 
@@ -211,7 +213,8 @@ function sequenceOf(event: unknown): number | undefined {
 
 function isToolCall(value: unknown): value is ToolCall {
   return typeof value === 'object' && value !== null && 'id' in value && typeof value.id === 'string'
-    && 'name' in value && typeof value.name === 'string';
+    && 'name' in value && typeof value.name === 'string'
+    && (!('thoughtSignature' in value) || value.thoughtSignature === undefined || typeof value.thoughtSignature === 'string');
 }
 
 function isModelMessage(value: unknown): value is ModelMessage {
@@ -651,10 +654,20 @@ export function createLoop({
         let turnPreviousResponseId: string | undefined;
         let turnPreviousResponseScope: { readonly baseUrl: string; readonly model: string } | undefined;
         let turnPreviousMessageCount: number | undefined;
+        let turnPreviousSentHashes: string[] | undefined;
+        let turnPreviousRequestDigest: string | undefined;
+        const hashRequestEnvelope = (sys: string, reqTools: readonly ModelTool[]): string => (
+          createHash('sha256').update(canonicalJson({ system: sys, tools: reqTools })).digest('hex')
+        );
+        const hashModelMessage = (msg: ModelMessage): string => (
+          createHash('sha256').update(canonicalJson(msg)).digest('hex')
+        );
         const resetPreviousResponse = (): void => {
           turnPreviousResponseId = undefined;
           turnPreviousResponseScope = undefined;
           turnPreviousMessageCount = undefined;
+          turnPreviousSentHashes = undefined;
+          turnPreviousRequestDigest = undefined;
         };
         runLoop: for (let iteration = 1; iteration <= limits.iterations; iteration += 1) {
           if (controller.signal.aborted) throw cancelled();
@@ -807,10 +820,16 @@ export function createLoop({
                   && sessionId !== undefined && runOptions.runId !== undefined;
                 const diagnosticRequestId = observing || diagnosticEnabled ? randomUUID() : undefined;
                 const resolvedImages = { count: 0, bytes: 0 };
-                const matchingScope = turnPreviousResponseId !== undefined
-                  && turnPreviousResponseScope !== undefined
+                const currentDigest = hashRequestEnvelope(system, tools);
+                const prefixMatches = turnPreviousSentHashes !== undefined
                   && turnPreviousMessageCount !== undefined
                   && modelMessages.length > turnPreviousMessageCount
+                  && turnPreviousSentHashes.length <= modelMessages.length
+                  && turnPreviousSentHashes.every((expectedHash, idx) => hashModelMessage(modelMessages[idx]!) === expectedHash);
+                const matchingScope = turnPreviousResponseId !== undefined
+                  && turnPreviousResponseScope !== undefined
+                  && prefixMatches
+                  && turnPreviousRequestDigest === currentDigest
                   && provider.baseUrl === turnPreviousResponseScope.baseUrl
                   && provider.model === turnPreviousResponseScope.model;
                 if (!matchingScope) {
@@ -946,7 +965,12 @@ export function createLoop({
                 if (partialText !== '') text = partialText;
                 const partialReasoning = events.flatMap((event) => event.type === 'reasoning' ? [event.text] : []).join('');
                 const partialCalls = events.flatMap((event) => event.type === 'tool-call'
-                  ? [{ id: event.id, name: event.name, args: event.args ?? {} }]
+                  ? [{
+                      id: event.id,
+                      name: event.name,
+                      args: event.args ?? {},
+                      ...(event.thoughtSignature === undefined ? {} : { thoughtSignature: event.thoughtSignature }),
+                    }]
                   : []);
                 if (session && (partialText !== '' || partialReasoning !== '' || partialCalls.length > 0)) {
                   if (partialReasoning !== '') await session.append({ kind: 'reasoning', text: partialReasoning });
@@ -973,9 +997,12 @@ export function createLoop({
             && typeof provider.model === 'string' && provider.model !== '') {
             turnPreviousResponseId = finish.responseId;
             turnPreviousResponseScope = { baseUrl: provider.baseUrl, model: provider.model };
+            const sentMessages = modelMessagesOf(messages);
             // Next step's `modelMessages` appends the assistant message produced here plus tool results;
-            // delta items start right after that assistant message.
-            turnPreviousMessageCount = modelMessagesOf(messages).length + 1;
+            // delta items start right after that assistant message, and the sent prefix must stay intact.
+            turnPreviousMessageCount = sentMessages.length + 1;
+            turnPreviousSentHashes = sentMessages.map(hashModelMessage);
+            turnPreviousRequestDigest = hashRequestEnvelope(system, tools);
           } else {
             resetPreviousResponse();
           }
@@ -1006,7 +1033,12 @@ export function createLoop({
           text = events.flatMap((event) => event.type === 'text' ? [event.text] : []).join('');
           const reasoning = events.flatMap((event) => event.type === 'reasoning' ? [event.text] : []).join('');
           const toolCalls = events.flatMap((event) => event.type === 'tool-call'
-            ? [{ id: event.id, name: event.name, args: event.args ?? {} }]
+            ? [{
+                id: event.id,
+                name: event.name,
+                args: event.args ?? {},
+                ...(event.thoughtSignature === undefined ? {} : { thoughtSignature: event.thoughtSignature }),
+              }]
             : []);
           // 推理事件写入记录供界面和恢复查看，但不进入模型投影，以免后续请求重复占用上下文。
           if (session && reasoning !== '') await session.append({ kind: 'reasoning', text: reasoning });

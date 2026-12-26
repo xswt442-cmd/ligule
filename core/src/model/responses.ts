@@ -20,6 +20,7 @@ import {
 import {
   apiRoot,
   assertAllAnswered,
+  assertSecureTransport,
   DEFAULT_RETRY,
   open,
   parseSse,
@@ -197,6 +198,7 @@ interface PendingCall {
 function wsUrlOf(root: string): string {
   const parsed = new URL(`${root}/responses`);
   parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  assertSecureTransport(parsed.toString());
   return parsed.toString();
 }
 
@@ -490,6 +492,7 @@ export function createResponsesProvider({
   retry = DEFAULT_RETRY,
 }: ResponsesProviderOptions = {}): ResponsesModelProvider {
   const root = apiRoot(baseUrl);
+  assertSecureTransport(root);
   if (typeof model !== 'string' || model === '') throw new KernelError('provider_model_required');
   if (typeof responsesWebSocket !== 'boolean') {
     throw new KernelError('model_service_invalid', { detail: 'responsesWebSocket must be a boolean' });
@@ -564,8 +567,10 @@ export function createResponsesProvider({
     const onClose = (event: CloseEvent) => push({ kind: 'close', reason: `websocket closed (${event.code})` });
     const onAbort = () => push({ kind: 'error', reason: '__aborted__' });
     try {
+      const wsUrl = wsUrlOf(root);
+      assertSecureTransport(wsUrl);
       const apiKey = await readCredential(apiKeyEnv);
-      const opened = await wsSession.ensureOpen(wsUrlOf(root), apiKey, retry, signal);
+      const opened = await wsSession.ensureOpen(wsUrl, apiKey, retry, signal);
       ws = opened.ws;
       attempts = opened.attempts;
       ws.addEventListener('message', onMessage);
@@ -672,6 +677,7 @@ export function createResponsesProvider({
     }
 
     body.stream = effective.streaming;
+    assertSecureTransport(`${root}/responses`);
     const response = await open(`${root}/responses`, {
       method: 'POST',
       redirect: 'error',

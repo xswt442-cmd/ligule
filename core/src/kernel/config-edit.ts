@@ -276,6 +276,92 @@ export function editTomlValue(text: string, path: readonly [string, string], lit
     return { text: applyTextEdits(text, [changeTomlValue(existing, literal)]), created: false };
   }
 
+  // Handle structured updates against an existing `[model.routing]` (or `[model.routing.*]`) table
+  // without emitting a duplicate `routing = { ... }` key under `[model]`.
+  if (structured && path[0] === 'model' && path[1] === 'routing') {
+    const routingTable = standardTable(parsed.tables, path);
+    const subTables = parsed.tables.filter((candidate) => (
+      startsWithTomlPath(candidate.resolvedKey, path) && candidate.resolvedKey.length === path.length + 1
+    ));
+    const descendantPairs = parsed.pairs.filter((pair) => (
+      startsWithTomlPath(pair.path, path) && pair.path.length > path.length
+    ));
+    if (routingTable !== undefined || subTables.length > 0 || descendantPairs.length > 0) {
+      const desired = (parse(`value = ${literal}`) as { value: Record<string, Record<string, unknown>> }).value;
+      const roleEntryLiteral = (entry: Record<string, unknown>): string => {
+        const parts: string[] = [];
+        if (typeof entry.provider === 'string') parts.push(`provider = ${JSON.stringify(entry.provider)}`);
+        if (typeof entry.model === 'string') parts.push(`model = ${JSON.stringify(entry.model)}`);
+        return `{ ${parts.join(', ')} }`;
+      };
+      const edits: { start: number; end: number; text: string }[] = [];
+      const handledRoles = new Set<string>();
+
+      for (const pair of descendantPairs) {
+        if (pair.path.length !== path.length + 1) continue;
+        const role = String(pair.path[path.length]!);
+        if (pair.node.parent !== routingTable && routingTable !== undefined) continue;
+        if (Object.hasOwn(desired, role)) {
+          edits.push(changeTomlValue(pair, roleEntryLiteral(desired[role]!)));
+          handledRoles.add(role);
+        } else {
+          const lineStart = text.lastIndexOf('\n', pair.node.range[0] - 1) + 1;
+          const after = lineEnd(text, pair.node.range[1]);
+          edits.push({ start: lineStart, end: after, text: '' });
+        }
+      }
+
+      for (const sub of subTables) {
+        const role = String(sub.resolvedKey[path.length]!);
+        if (Object.hasOwn(desired, role)) {
+          const entry = desired[role]!;
+          const subPairs = parsed.pairs.filter((pair) => pair.node.parent === sub && pair.path.length === path.length + 2);
+          for (const key of ['provider', 'model'] as const) {
+            const subPair = subPairs.find((p) => p.path[path.length + 1] === key);
+            if (typeof entry[key] === 'string' && subPair !== undefined) {
+              edits.push(changeTomlValue(subPair, JSON.stringify(entry[key])));
+            } else if (typeof entry[key] === 'string' && subPair === undefined) {
+              const anchor = subPairs.at(-1)?.node.range[1] ?? sub.key.range[0];
+              const at = lineEnd(text, anchor);
+              const eol = lineEndingAt(text, anchor);
+              edits.push({ start: at, end: at, text: `${key} = ${JSON.stringify(entry[key])}${eol}` });
+            } else if (entry[key] === undefined && subPair !== undefined) {
+              const lineStart = text.lastIndexOf('\n', subPair.node.range[0] - 1) + 1;
+              edits.push({ start: lineStart, end: lineEnd(text, subPair.node.range[1]), text: '' });
+            }
+          }
+          handledRoles.add(role);
+        } else {
+          const start = leadingCommentStart(text, parsed.root, sub);
+          const next = parsed.tables.find((t) => t.range[0] > sub.range[0]);
+          const end = next !== undefined ? leadingCommentStart(text, parsed.root, next) : text.length;
+          edits.push({ start, end, text: '' });
+        }
+      }
+
+      const missingRoles = Object.keys(desired).filter((role) => !handledRoles.has(role));
+      if (missingRoles.length > 0) {
+        if (routingTable !== undefined) {
+          const directPairs = parsed.pairs.filter((pair) => pair.node.parent === routingTable && pair.path.length === path.length + 1);
+          const anchor = directPairs.at(-1)?.node.range[1] ?? routingTable.key.range[0];
+          const at = lineEnd(text, anchor);
+          const eol = lineEndingAt(text, anchor);
+          const prefix = at === text.length && !text.endsWith('\n') ? eol : '';
+          const lines = missingRoles.map((role) => `${role} = ${roleEntryLiteral(desired[role]!)}${eol}`).join('');
+          edits.push({ start: at, end: at, text: `${prefix}${lines}` });
+        } else {
+          const anchor = subTables.at(-1) ?? parsed.tables.at(-1);
+          const eol = anchor === undefined ? '\n' : lineEndingAt(text, anchor.range[0]);
+          const prefix = text === '' || text.endsWith(`${eol}${eol}`) ? '' : text.endsWith(eol) ? eol : `${eol}${eol}`;
+          const lines = missingRoles.map((role) => `${role} = ${roleEntryLiteral(desired[role]!)}${eol}`).join('');
+          edits.push({ start: text.length, end: text.length, text: `${prefix}[model.routing]${eol}${lines}` });
+        }
+      }
+
+      return { text: applyTextEdits(text, edits), created: false };
+    }
+  }
+
   const [tableName, key] = path;
   const table = standardTable(parsed.tables, [tableName]);
   if (table !== undefined) {

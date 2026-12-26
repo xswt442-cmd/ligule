@@ -1,5 +1,6 @@
 // 原生 Gemini API 适配器：`POST <base>/v1beta/models/<model>:streamGenerateContent?alt=sse` 与 `:generateContent`。
 // 鉴权统一使用 `x-goog-api-key` 请求头，严禁将密钥拼入 URL query string。
+import { randomUUID } from 'node:crypto';
 import { KernelError } from '../kernel/error.js';
 import type { ModelMessage, ModelRequest, ProviderEvent } from '../kernel/loop.js';
 import type { ImageReference } from '../media.js';
@@ -17,6 +18,7 @@ import {
 import {
   apiRoot,
   assertAllAnswered,
+  assertSecureTransport,
   DEFAULT_RETRY,
   open,
   parseSse,
@@ -67,13 +69,14 @@ export function geminiCapabilities(requested: Readonly<Record<string, unknown>> 
 
 function geminiRoot(baseUrl: unknown): string {
   const root = apiRoot(baseUrl);
+  assertSecureTransport(root);
   return root.endsWith('/v1beta') ? root : `${root}/v1beta`;
 }
 
 type GeminiPart =
   | { readonly text: string }
   | { readonly inlineData: { readonly mimeType: string; readonly data: string } }
-  | { readonly functionCall: { readonly id?: string; readonly name: string; readonly args: unknown } }
+  | { readonly functionCall: { readonly id?: string; readonly name: string; readonly args: unknown }; readonly thoughtSignature?: string }
   | { readonly functionResponse: { readonly id?: string; readonly name: string; readonly response: Record<string, unknown> } };
 
 interface GeminiContent {
@@ -106,6 +109,7 @@ function toGeminiContents(
             name: wireName,
             args: call.args ?? {},
           },
+          ...(call.thoughtSignature === undefined ? {} : { thoughtSignature: call.thoughtSignature }),
         });
       }
       if (parts.length > 0) contents.push({ role: 'model', parts });
@@ -176,16 +180,23 @@ function geminiUsageEvent(usage: JsonRecord): ProviderEvent | undefined {
   };
 }
 
+interface ParsedGeminiToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly args: unknown;
+  readonly thoughtSignature?: string;
+}
+
 interface ParsedGeminiChunk {
   readonly events: ProviderEvent[];
-  readonly toolCalls: { readonly id: string; readonly name: string; readonly args: unknown }[];
+  readonly toolCalls: ParsedGeminiToolCall[];
   readonly usage?: JsonRecord;
   readonly finishReason?: string;
 }
 
 function parseGeminiPayload(
   raw: unknown,
-  callCounter: { value: number },
+  callCounter: { value: number; prefix: string },
   seenCallIds: Set<string>,
 ): ParsedGeminiChunk {
   const chunk = asRecord(raw, 'a Gemini response chunk is not an object');
@@ -196,7 +207,7 @@ function parseGeminiPayload(
     ? undefined
     : asRecord(chunk.usageMetadata, 'Gemini usageMetadata is not an object');
   const events: ProviderEvent[] = [];
-  const toolCalls: { id: string; name: string; args: unknown }[] = [];
+  const toolCalls: ParsedGeminiToolCall[] = [];
   let finishReason: string | undefined;
 
   if (chunk.candidates !== undefined) {
@@ -224,11 +235,14 @@ function parseGeminiPayload(
               const name = typeof call.name === 'string' ? call.name : '';
               if (name === '') throw new KernelError('provider_tool_call_invalid', { detail: 'Gemini functionCall missing name' });
               const rawId = typeof call.id === 'string' && call.id !== '' ? call.id : undefined;
-              const id = rawId ?? `gemini_call_${++callCounter.value}`;
+              const id = rawId ?? `gemini_call_${callCounter.prefix}_${++callCounter.value}`;
               if (seenCallIds.has(id)) throw new KernelError('provider_tool_call_invalid', { detail: 'duplicate Gemini tool call id' });
               seenCallIds.add(id);
               const args = call.args === undefined ? {} : call.args;
-              toolCalls.push({ id, name, args });
+              const thoughtSignature = typeof part.thoughtSignature === 'string' && part.thoughtSignature !== ''
+                ? part.thoughtSignature
+                : undefined;
+              toolCalls.push({ id, name, args, ...(thoughtSignature === undefined ? {} : { thoughtSignature }) });
             }
           }
         }
@@ -240,7 +254,7 @@ function parseGeminiPayload(
 
 function finalizeGeminiEvents(
   finishReason: string | undefined,
-  toolCalls: readonly { readonly id: string; readonly name: string; readonly args: unknown }[],
+  toolCalls: readonly ParsedGeminiToolCall[],
   usage: JsonRecord | undefined,
   toolNames: ToolNameMapping,
 ): ProviderEvent[] {
@@ -258,7 +272,13 @@ function finalizeGeminiEvents(
     throw new KernelError('provider_finish_reason_invalid', { detail: finishReason });
   }
   for (const call of toolCalls) {
-    events.push({ type: 'tool-call', id: call.id, name: toolNames.decode(call.name), args: call.args });
+    events.push({
+      type: 'tool-call',
+      id: call.id,
+      name: toolNames.decode(call.name),
+      args: call.args,
+      ...(call.thoughtSignature === undefined ? {} : { thoughtSignature: call.thoughtSignature }),
+    });
   }
   if (usage !== undefined) {
     const event = geminiUsageEvent(usage);
@@ -310,7 +330,7 @@ export function createGeminiProvider({
           functionDeclarations: request.tools.map((tool) => ({
             name: toolNames.encode(tool.name),
             description: tool.description,
-            parameters: tool.parameters,
+            parametersJsonSchema: tool.parameters,
           })),
         }],
       }),
@@ -319,6 +339,7 @@ export function createGeminiProvider({
     const endpoint = effective.streaming
       ? `${root}/models/${encodedModel}:streamGenerateContent?alt=sse`
       : `${root}/models/${encodedModel}:generateContent`;
+    assertSecureTransport(endpoint);
     const response = await open(endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -332,7 +353,7 @@ export function createGeminiProvider({
     }, retry);
     if (response.body === null) throw new KernelError('provider_stream_missing');
 
-    const callCounter = { value: 0 };
+    const callCounter = { value: 0, prefix: randomUUID().slice(0, 8) };
     const seenCallIds = new Set<string>();
     if (!effective.streaming) {
       const parsed = parseGeminiPayload(await readJson(response, signal), callCounter, seenCallIds);
@@ -341,7 +362,7 @@ export function createGeminiProvider({
       return;
     }
 
-    const toolCalls: { id: string; name: string; args: unknown }[] = [];
+    const toolCalls: ParsedGeminiToolCall[] = [];
     let usage: JsonRecord | undefined;
     let finishReason: string | undefined;
     for await (const rawEvent of parseSse(response.body, { signal })) {

@@ -74,6 +74,17 @@ export function apiRoot(baseUrl: unknown): string {
   return trimTrailingSeparators(trimmed);
 }
 
+/**
+ * Reject non-loopback cleartext HTTP/WS endpoints before reading or sending credentials.
+ */
+export function assertSecureTransport(url: string, errorCode = 'provider_insecure_transport'): void {
+  const parsed = new URL(url);
+  const loopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+  if (parsed.protocol === 'https:' || parsed.protocol === 'wss:') return;
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'ws:') && loopback) return;
+  throw new KernelError(errorCode, { detail: `cleartext transport is only allowed for loopback hosts: ${parsed.origin}` });
+}
+
 // 发送请求时才解析凭据；运行中更新密钥不需要重建提供方，配置快照也不保存密钥值。
 export async function readCredential(apiKeyEnv: string): Promise<string> {
   const apiKey = await resolveCredential(apiKeyEnv);

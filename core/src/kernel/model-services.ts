@@ -167,8 +167,8 @@ export function resolveModel(model: Record<string, unknown>, selection?: ModelSe
   if (model.routing !== undefined) modelRouting(model.routing, services);
   const legacyReady = typeof model.api === 'string' && typeof model.baseURL === 'string' && typeof model.model === 'string';
   const selected = chosen ?? (!legacyReady && services.length > 0 ? { provider: services[0].id, model: services[0].models[0] } : undefined);
-  if (selected !== undefined) delete baseModel.responsesWebSocket;
   if (selected === undefined || selected.provider === 'legacy') return { ...baseModel, ...(selected === undefined ? {} : { model: selected.model }), serviceId: 'legacy' };
+  delete baseModel.responsesWebSocket;
   const service = services.find((entry) => entry.id === selected.provider);
   if (service === undefined) throw new KernelError('model_service_not_found', { detail: selected.provider });
   if (!service.models.includes(selected.model)) throw new KernelError('model_not_available', { detail: 'the selected model is not listed for this service' });
