@@ -103,10 +103,12 @@ test('Host handles runtime.profile.inspect and runtime.reload with trusted-UI ga
       assert.equal(sessionRow.title, 'Reload Verified');
       assert.ok(sessionRow.last_seq >= 0);
 
-      const cursorRow = db.prepare('SELECT next_cursor FROM session_cursors WHERE session_id = ?;').get(created.sessionId) as {
+      const cursorRow = db.prepare('SELECT next_cursor, last_event_seq FROM session_cursors WHERE session_id = ?;').get(created.sessionId) as {
         next_cursor: number;
+        last_event_seq: number;
       } | undefined;
-      assert.ok(cursorRow && cursorRow.next_cursor >= 2, 'expected session_cursors row to advance in SQLite');
+      assert.ok(cursorRow && cursorRow.last_event_seq >= 0, 'expected session_cursors row to track last_event_seq in SQLite');
+      assert.equal(cursorRow.next_cursor, 1, 'JSONL append must not double-increment Daemon frame cursor next_cursor');
 
       await new Promise((resolve) => setTimeout(resolve, 30));
       assert.ok(notifications.some((n) => n.notify === 'runtime.reloaded' && n.version === 2));
