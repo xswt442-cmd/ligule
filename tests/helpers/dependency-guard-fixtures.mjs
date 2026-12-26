@@ -119,6 +119,52 @@ export async function verifyDependencyFixtures({ repositoryRoot, config, tempRoo
     ], fixtureRoot);
     assertStatus(desktopDevelopmentRuntime, 1, 'desktop_runtime_dev_dependency_negative_fixture', 'desktop-main-no-runtime-dev-dependencies');
 
+    // v0.1.5 layered boundary fixtures: capability -> runtime/durable/daemon, durable -> host/daemon, runtime -> daemon
+    await writeFixture(fixtureRoot, 'core/src/runtime/svc.ts', 'export const svc = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/durable/eng.ts', 'export const eng = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/daemon/srv.ts', 'export const srv = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-runtime.ts', "import { svc } from '../runtime/svc.js';\nexport const x = svc;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-runtime.ts'], fixtureRoot),
+      1,
+      'capability_to_runtime_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-durable.ts', "import { eng } from '../durable/eng.js';\nexport const x = eng;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-durable.ts'], fixtureRoot),
+      1,
+      'capability_to_durable_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const x = srv;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-daemon.ts'], fixtureRoot),
+      1,
+      'capability_to_daemon_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/durable/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const x = srv;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/durable/leak-daemon.ts'], fixtureRoot),
+      1,
+      'durable_to_daemon_negative_fixture',
+      'durable-no-host-or-daemon-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/runtime/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const x = srv;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/runtime/leak-daemon.ts'], fixtureRoot),
+      1,
+      'runtime_to_daemon_negative_fixture',
+      'runtime-no-daemon-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/durable/ok-runtime.ts', "import type { svc } from '../runtime/svc.js';\nexport type S = typeof svc;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/durable/ok-runtime.ts'], fixtureRoot),
+      0,
+      'durable_to_runtime_positive_fixture',
+    );
+
     await writeFixture(fixtureRoot, 'desktop/frontend/package.json', '{"name":"fixture-frontend","devDependencies":{"vite":"8.3.2"}}\n');
     await writeFixture(fixtureRoot, 'node_modules/vite/package.json', '{"name":"vite","version":"8.3.2","main":"index.js"}\n');
     await writeFixture(fixtureRoot, 'node_modules/vite/index.js', 'export const defineConfig = config => config;\n');
