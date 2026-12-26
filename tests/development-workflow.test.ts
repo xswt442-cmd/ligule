@@ -39,7 +39,7 @@ test('G01–G04: isolated Node project, defect repair, repository README, design
   const permission = await measuredPermissionContext('full-access', 'unrestricted');
   if (permission.capabilities.process !== 'full') return t.skip('the platform process ownership backend is unavailable');
   await withTuiHost(async (context) => {
-    const { client, projectDirectory, sessionDirectory, sessionId, providerRequests } = context;
+    const { client, projectDirectory, sessionId, providerRequests } = context;
     await client.request('workspace.trust', {
       projectRoot: projectDirectory, trusted: true, confirmWorkspaceTrust: true,
     });
@@ -158,7 +158,7 @@ test('G01–G04: isolated Node project, defect repair, repository README, design
     assert.equal(providerRequests.length, requestsBeforeClose, 'opening a completed session must not ask the model to replay work');
     assert.deepEqual(afterOpen.events, beforeClose.events, 'opening a completed session must not append recovery events');
     assert.equal((await readFile(join(projectDirectory, 'run-count.txt'), 'utf8')), 'ran\n', 'the exec side effect happened once');
-    assert.ok((await readFile(join(sessionDirectory, `${sessionId}.jsonl`), 'utf8')).includes('tool_outcome_unknown') === false,
+    assert.ok(afterOpen.events.every((event) => (event as { kind?: unknown }).kind !== 'tool_outcome_unknown'),
       'the completed session has no unresolved tool outcome to repair');
   }, {
     setup: stageReferences,
