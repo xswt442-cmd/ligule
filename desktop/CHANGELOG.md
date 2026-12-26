@@ -6,19 +6,31 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-26
+
 ### 简体中文
+
+**新增（实验性）**
+
+- Electron 主进程在设置 `LIGULE_DAEMON=1` 时附着本地常驻 Daemon 并转发协议帧。默认仍以独立子进程启动 Host，桌面界面布局保持不变。
 
 **改进**
 
-- Desktop Host 入口默认打开 SQLite WAL 状态库并在启动时执行 Durable 任务恢复与未决外部工具结果对账；Electron Main 支持通过 `LIGULE_DAEMON=1` 附着到本地常驻 Daemon。
-- 前端会话流缓冲支持按游标记录状态，并在打开会话与流式更新时应用 `provisionalOutput` 快照。
+- Desktop Host 启动时打开 SQLite WAL 状态库，执行 Durable 任务恢复，并将未决外部工具结果幂等对账到 Session JSONL。
+- 前端会话流缓冲记录单调游标，并在打开或重连会话时应用服务端持久化的 `provisionalOutput` 快照。
+- `Host` 支持在回合边界通过 `runtime.reload` 受控重载配置与 Provider 代次。
 
 ### English
 
+**Added (experimental)**
+
+- Electron Main attaches to a local resident Daemon and bridges protocol frames when `LIGULE_DAEMON=1` is set. Spawning an isolated Host child process remains the default, and desktop layouts are unchanged.
+
 **Improved**
 
-- The Desktop Host entry now opens the SQLite WAL state database and runs durable task recovery with unknown-outcome reconciliation at startup; Electron Main supports attaching to a local resident Daemon when `LIGULE_DAEMON=1` is set.
-- The frontend session stream buffer now tracks monotonic cursors and applies `provisionalOutput` snapshots when opening sessions and receiving streaming deltas.
+- Desktop Host opens the SQLite WAL state database on startup, runs durable task recovery, and idempotently reconciles unknown external tool outcomes to Session JSONL.
+- The frontend session stream buffer tracks monotonic cursors and applies persisted `provisionalOutput` snapshots when opening or reconnecting to a session.
+- `Host` supports controlled configuration and provider-generation reloads at turn boundaries via `runtime.reload`.
 
 ## [0.1.4] - 2026-11-29
 

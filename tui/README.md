@@ -39,6 +39,7 @@ CLI 单轮任务默认只读。只有明确使用 `ligule run --allow-full-acces
 
 - **CLI**：适合命令行中的一次性任务与自动化调用。
 - **TUI**：通过 `/model` 选择模型，`/permission` 与 `/policy` 分别管理 Session 权限和审批规则。
+- **常驻 Daemon（实验性）**：运行 `ligule daemon start --detach` 启动本地认证常驻进程，再用 `ligule --daemon` 附着会话并支持断线游标回放。
 - **Agent Control（外部控制）**：使用 `/control` 创建、查看和撤销项目专属 Grant，允许其他 Agent 通过本地 MCP 控制 Ligule。Grant 上限与 Policy 硬拒绝仍然生效。
 
 ## 本地 MCP

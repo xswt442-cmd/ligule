@@ -6,19 +6,31 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-26
+
 ### 简体中文
 
 **新增（实验性）**
 
-- 新增 `ligule daemon start`（支持 `--detach`）、`ligule daemon status` 与 `ligule daemon stop` 命令，提供本地认证常驻进程管理。
-- 新增 `@ligule/core/runtime.js`、`@ligule/core/durable.js` 与 `@ligule/core/daemon.js` 实验性导出入口（`@experimental`），涵盖运行时服务容器、SQLite WAL 会话索引桥、Durable 任务状态机与游标回放。
+- 新增 `ligule daemon start`（支持 `--detach`）、`ligule daemon status`、`ligule daemon stop` 与 `ligule --daemon`，用于启动和附着本地认证常驻 Daemon。Daemon 按工作区托管真实 Host，拆分特权 UI 描述符（`runtime.json`）与低权限控制描述符（`control-runtime.json`），支持游标回放、磁盘 JSONL 兜底、双向审批转发与心跳驱逐僵尸连接。
+- 新增 `@ligule/core/runtime.js`、`@ligule/core/durable.js` 与 `@ligule/core/daemon.js` 实验性导出（`@experimental`），涵盖 `RuntimeScope` 服务容器、不可变 `ProfileSnapshot`、SQLite WAL 会话索引桥、Durable 任务状态机与游标回放。
+
+**改进**
+
+- `Host` 支持 `runtime.profile.inspect` 与 `runtime.reload`，在独立子 Scope 校验新配置并于回合边界原子切换工作区环境与 Provider 代次。
+- 基于 Node 24 内置 `node:sqlite` 持久化 Turn、Subagent 与审批/提问生命周期。崩溃恢复仅续跑只读或幂等任务，不重放已派发的外部副作用工具，并向 Session JSONL 幂等补写 `tool_outcome_unknown` 记录。
 
 ### English
 
 **Added (experimental)**
 
-- Added `ligule daemon start` (with `--detach`), `ligule daemon status`, and `ligule daemon stop` for local authenticated resident daemon management.
-- Added experimental `@ligule/core/runtime.js`, `@ligule/core/durable.js`, and `@ligule/core/daemon.js` exports (`@experimental`) covering the runtime service container, SQLite WAL session index bridge, durable task state machine, and cursor replay.
+- Added `ligule daemon start` (with `--detach`), `ligule daemon status`, `ligule daemon stop`, and `ligule --daemon` to run and attach to a local authenticated resident Daemon. The Daemon hosts real workspace `Host` instances, separates privileged UI (`runtime.json`) and control (`control-runtime.json`) descriptors, and supports cursor replay with Session JSONL fallback, bidirectional approval forwarding, and heartbeat zombie eviction.
+- Added experimental `@ligule/core/runtime.js`, `@ligule/core/durable.js`, and `@ligule/core/daemon.js` exports (`@experimental`) covering `RuntimeScope`, immutable `ProfileSnapshot`, the SQLite WAL session index bridge, the durable task state machine, and cursor replay.
+
+**Improved**
+
+- Added `runtime.profile.inspect` and `runtime.reload` on `Host`, validating candidate configurations in a staged child scope and atomically swapping workspace environments and provider generations at turn boundaries.
+- Persisted Turn, Subagent, and approval/question lifecycles in Node 24's built-in `node:sqlite`. Crash recovery resumes only read-only or idempotent tasks, never replays dispatched external side-effect tools, and idempotently appends `tool_outcome_unknown` entries to Session JSONL.
 
 ## [0.1.4] - 2026-11-29
 

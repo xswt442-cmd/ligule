@@ -39,6 +39,7 @@ Run `ligule` to open the interactive TUI for ongoing conversations, session and 
 
 - **CLI:** one-off command-line tasks and automation.
 - **TUI:** choose models with `/model`, and manage session Permission and approval Policy separately with `/permission` and `/policy`.
+- **Resident Daemon (experimental):** run `ligule daemon start --detach` to start a local authenticated daemon, then attach with `ligule --daemon` for cursor-based replay across disconnects.
 - **Agent Control:** use `/control` to create, view, and revoke project-bound grants so other agents can control Ligule through local MCP. Grant ceilings and hard Policy denials remain in force.
 
 ## Local MCP
