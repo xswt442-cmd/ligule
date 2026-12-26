@@ -2,7 +2,17 @@
 // 压力触发在请求发送前根据本地估算判断，估算值会用服务端报告的用量校准。
 // 超长触发只在服务端报告上下文超限后执行；一次运行最多压缩并重试一次。原始事件日志保持不变。
 import { createHash } from 'node:crypto';
-import { createBlock, createCheckpointFile, loadCheckpointFile, PROJECTED_KINDS, writeCheckpointFile, type CompactionBlock } from './checkpoint.js';
+import {
+  activeBlocksOf,
+  createBlock,
+  createCheckpointFile,
+  formatMessageRef,
+  loadCheckpointFile,
+  PROJECTED_KINDS,
+  writeCheckpointFile,
+  type CompactionBlock,
+  type CompactionTier,
+} from './checkpoint.js';
 import { spillContent } from './spill.js';
 import { KernelError } from '../errors.js';
 import type { SessionEvent } from './format.js';
@@ -76,10 +86,55 @@ function pairingBreaks(events: SessionEvent[], fromSeq: number, toSeq: number): 
   return false;
 }
 
-// 尚未被块覆盖、又不在当前轮次内的最大可压缩范围。
+export const DEFAULT_PROMOTION_THRESHOLD = 3;
+export const DEFAULT_MIN_OLD_GEN_BLOCKS = 4;
+export const DEFAULT_MAX_SUMMARY_LENGTH = 8000;
+
+export interface ContextSearchHit {
+  readonly source: 'block' | 'event';
+  readonly ref: string;
+  readonly active?: boolean;
+  readonly folded?: boolean;
+  readonly blockId?: number;
+  readonly fromSeq?: number;
+  readonly toSeq?: number;
+  readonly seq?: number;
+  readonly role?: string;
+  readonly excerpt: string;
+}
+
+function isSafeRegexPattern(pattern: string): boolean {
+  if (pattern.length === 0 || pattern.length > 256) return false;
+  // Reject nested quantifier structures prone to catastrophic backtracking.
+  return !/\((?:[^()]*[+*])[^()]*\)[+*{]|\(\?[^)]*\)[+*{]/u.test(pattern);
+}
+
+function excerptAround(text: string, index: number, matchLength: number, radius = 80): string {
+  const start = Math.max(0, index - radius);
+  const end = Math.min(text.length, index + Math.max(matchLength, 1) + radius);
+  const prefix = start > 0 ? '...' : '';
+  const suffix = end < text.length ? '...' : '';
+  return `${prefix}${text.slice(start, end)}${suffix}`;
+}
+
+function eventTextOf(event: SessionEvent): string {
+  if (event.kind === 'user') return String(event.text ?? '');
+  if (event.kind === 'assistant') {
+    const calls = (event.toolCalls as { name?: unknown }[] | undefined) ?? [];
+    return `${String(event.text ?? '')}${calls.length === 0 ? '' : ` [called ${calls.map((call) => String(call?.name)).join(', ')}]`}`;
+  }
+  if (event.kind === 'tool') {
+    const result = event.result as { content?: unknown } | undefined;
+    return typeof result?.content === 'string' ? result.content : JSON.stringify(result?.content ?? null);
+  }
+  return '';
+}
+
+// 尚未被活跃块覆盖、又不在当前轮次内的最大可压缩范围。
 // 结束边界必须落在 user 或 assistant 消息上，且不悬空调用/结果对。
 export function compressibleRange(events: SessionEvent[], blocks: CompactionBlock[]): { fromSeq: number; toSeq: number } | null {
-  const fromSeq = blocks.length === 0 ? 0 : Number(blocks[blocks.length - 1].toSeq) + 1;
+  const active = activeBlocksOf(blocks);
+  const fromSeq = active.length === 0 ? 0 : Number(active[active.length - 1].toSeq) + 1;
   for (let end = compressibleToSeq(events); end >= fromSeq; end -= 1) {
     const event = events.find((item) => Number(item.seq) === end);
     if (event === undefined) continue;
@@ -132,7 +187,19 @@ function fitExcerpt(text: string, budgetTokens: number): string {
   return `[earlier turns dropped from this excerpt]\n${bytes.subarray(bytes.length - limit).toString('utf8')}`;
 }
 
-export function createCompaction({ provider, session, directory, id, limits, logger, requestPrefix = () => ({ system: '', tools: [] }), usagePurpose = 'agent' }: {
+export function createCompaction({
+  provider,
+  session,
+  directory,
+  id,
+  limits,
+  logger,
+  requestPrefix = () => ({ system: '', tools: [] }),
+  usagePurpose = 'agent',
+  promotionThreshold = DEFAULT_PROMOTION_THRESHOLD,
+  minOldGenBlocks = DEFAULT_MIN_OLD_GEN_BLOCKS,
+  maxSummaryLength = DEFAULT_MAX_SUMMARY_LENGTH,
+}: {
   provider: ModelProvider;
   session: {
     read: () => Promise<SessionEvent[]>;
@@ -146,6 +213,9 @@ export function createCompaction({ provider, session, directory, id, limits, log
   logger?: { log?: (message: string, fields?: Record<string, unknown>) => void };
   requestPrefix?: () => { system: string; tools: readonly ModelTool[] };
   usagePurpose?: UsagePurpose;
+  promotionThreshold?: number;
+  minOldGenBlocks?: number;
+  maxSummaryLength?: number;
 }) {
   if (!(limits.compactRetainRatio < limits.compactThresholdRatio)) {
     throw new Error('compaction_retain_must_be_below_threshold');
@@ -321,7 +391,8 @@ export function createCompaction({ provider, session, directory, id, limits, log
     await seedFromRecord();
     const events = await session.read();
     const { blocks } = await loadCheckpointFile({ directory, id, events });
-    const last = blocks.at(-1);
+    const active = activeBlocksOf(blocks);
+    const last = active.at(-1);
     const fromSeq = last === undefined ? 0 : last.toSeq + 1;
     const tail = events.filter((event) => event.seq >= fromSeq);
     // 被排除在模型投影之外的事件不占用保留预算，也不计入压缩后的 Token 数。
@@ -368,12 +439,13 @@ export function createCompaction({ provider, session, directory, id, limits, log
 
   // 校验块级不变量后写入块文件与压缩事件。压缩结果必须小于原投影，否则块只增加
   // 文件和验证成本，却让原有历史无法再进入模型上下文；此时不写并返回 null。
-  async function writeBlock({ blocks, covered, text, reason, tokensBefore }: {
+  async function writeBlock({ blocks, covered, text, reason, tokensBefore, topic }: {
     blocks: CompactionBlock[];
     covered: SessionEvent[];
     text: string;
     reason: CompactionReason;
     tokensBefore: number;
+    topic?: string;
   }): Promise<CompactResult | null> {
     const fromSeq = Number(covered[0].seq);
     const toSeq = Number(covered[covered.length - 1].seq);
@@ -384,16 +456,29 @@ export function createCompaction({ provider, session, directory, id, limits, log
       directory,
       name: `summary-${fromSeq}-${toSeq + 1}-${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 8)}.txt`,
     });
-    const block = createBlock({ events: covered, text: kept, fromSeq, toSeq, blockId: (blocks.at(-1)?.blockId ?? 0) + 1 });
+    const nextBlockId = Math.max(0, ...blocks.map((block) => block.blockId)) + 1;
+    const block = createBlock({
+      events: covered,
+      text: kept,
+      fromSeq,
+      toSeq,
+      blockId: nextBlockId,
+      tier: 1,
+      generation: 'young',
+      survivedCount: 0,
+      active: true,
+      ...(topic === undefined ? {} : { topic }),
+    });
     // 与真实请求使用同一投影，忽略 responseId 等非模型元数据。
-    const tokensAfter = estimateTokens(projectModelView(await session.read(), [...blocks, block]));
+    const updatedBlocks = [...blocks, block];
+    const tokensAfter = estimateTokens(projectModelView(await session.read(), updatedBlocks));
     if (tokensAfter >= tokensBefore) {
       logger?.log?.('compaction would not shrink the projection, skipping', {
         sessionId: id, tokensBefore, tokensAfter, covered: covered.length,
       });
       return null;
     }
-    await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: [...blocks, block] }));
+    await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updatedBlocks }));
     // 压缩事实写入记录：界面与导出据此说明第几块覆盖哪段、为什么压。
     if (typeof session.append === 'function') {
       await session.append({
@@ -415,19 +500,21 @@ export function createCompaction({ provider, session, directory, id, limits, log
     return { blockId: block.blockId, fromSeq, toSeq, tokensBefore, tokensAfter };
   }
 
-  // 模型主动压缩：模型自己选择范围并撰写摘要，不再发起独立的摘要请求。
-  // 范围只能覆盖当前轮次之前的完整历史，且不得悬空任何调用/结果对。
-  async function compactRange({ fromSeq, toSeq, summary }: {
+  // 模型主动压缩：支持任意未覆盖的已完成区间，不再要求紧接最后一个块。
+  // 范围只能覆盖当前轮次之前的完整历史，不得与活跃块重叠，且不得悬空任何调用/结果对。
+  async function compactRange({ fromSeq, toSeq, summary, topic }: {
     fromSeq?: number;
     toSeq?: number;
     summary: string;
+    topic?: string;
   }): Promise<CompactResult | null> {
     if (typeof summary !== 'string' || summary.trim() === '') {
       throw new KernelError('compact_summary_required', { detail: 'compress takes the summary text you wrote for the covered range' });
     }
     const events = await session.read();
     const { blocks } = await loadCheckpointFile({ directory, id, events });
-    const last = blocks.at(-1);
+    const active = activeBlocksOf(blocks);
+    const last = active.at(-1);
     const start = fromSeq ?? (last === undefined ? 0 : last.toSeq + 1);
     const limit = compressibleToSeq(events);
     const end = toSeq ?? compressibleRange(events, blocks)?.toSeq;
@@ -442,9 +529,10 @@ export function createCompaction({ provider, session, directory, id, limits, log
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end) {
       throw new KernelError('compact_range_invalid', { detail: 'fromSeq and toSeq must be event sequence numbers with fromSeq <= toSeq' });
     }
-    if (start <= (last?.toSeq ?? -1)) {
+    const overlapping = active.find((block) => start <= block.toSeq && end >= block.fromSeq);
+    if (overlapping !== undefined) {
       throw new KernelError('compact_range_invalid', {
-        detail: `events up to ${last?.toSeq} are already covered by block ${last?.blockId}; start after that`,
+        detail: `events ${start}..${end} overlap active block ${overlapping.blockId} (${overlapping.fromSeq}..${overlapping.toSeq})`,
       });
     }
     const covered = events.filter((event) => Number(event.seq) >= start && Number(event.seq) <= end);
@@ -463,7 +551,223 @@ export function createCompaction({ provider, session, directory, id, limits, log
       });
     }
     const tokensBefore = estimateTokens(await session.modelView());
-    return await writeBlock({ blocks, covered, text: summary, reason: 'model', tokensBefore });
+    return await writeBlock({ blocks, covered, text: summary, reason: 'model', tokensBefore, ...(topic === undefined ? {} : { topic }) });
+  }
+
+  /** Advance survival counts for active young blocks and promote blocks reaching `promotionThreshold` to `old`. */
+  async function advanceSurvival(): Promise<{ readonly promoted: number[]; readonly blocks: CompactionBlock[] }> {
+    const events = await session.read();
+    const { blocks } = await loadCheckpointFile({ directory, id, events });
+    if (blocks.length === 0) return { promoted: [], blocks: [] };
+    const promoted: number[] = [];
+    let changed = false;
+    const updated = blocks.map((block) => {
+      if (block.active === false || block.generation === 'old') return block;
+      const survivedCount = (block.survivedCount ?? 0) + 1;
+      changed = true;
+      if (survivedCount >= promotionThreshold) {
+        promoted.push(block.blockId);
+        return { ...block, survivedCount, generation: 'old' as const };
+      }
+      return { ...block, survivedCount };
+    });
+    if (changed) {
+      await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updated }));
+    }
+    return { promoted, blocks: updated };
+  }
+
+  /** Merge contiguous active `old` blocks into a higher-tier block, retaining old blocks as inactive audit history. */
+  async function mergeOldBlocks(options: {
+    readonly blockIds?: readonly number[];
+    readonly summary?: string;
+    readonly topic?: string;
+    readonly signal?: AbortSignal;
+  } = {}): Promise<{ readonly blockId: number; readonly fromSeq: number; readonly toSeq: number; readonly tier: CompactionTier; readonly parentBlockIds: number[] } | null> {
+    const events = await session.read();
+    const { blocks } = await loadCheckpointFile({ directory, id, events });
+    const active = activeBlocksOf(blocks);
+    let targets: CompactionBlock[];
+    if (options.blockIds !== undefined) {
+      const requested = new Set(options.blockIds);
+      targets = active.filter((block) => requested.has(block.blockId));
+      if (targets.length !== requested.size || targets.length < 2) {
+        throw new KernelError('compact_range_invalid', { detail: 'mergeOldBlocks requires at least 2 active old blockIds' });
+      }
+      if (targets.some((block) => block.generation !== 'old')) {
+        throw new KernelError('compact_range_invalid', { detail: 'only old-generation blocks can be merged' });
+      }
+      for (let i = 1; i < targets.length; i += 1) {
+        const prevIndex = active.indexOf(targets[i - 1]);
+        const nextIndex = active.indexOf(targets[i]);
+        if (nextIndex !== prevIndex + 1 || targets[i].fromSeq !== targets[i - 1].toSeq + 1) {
+          throw new KernelError('compact_range_invalid', { detail: 'merged old blocks must be contiguous with no intervening events' });
+        }
+      }
+    } else {
+      let run: CompactionBlock[] = [];
+      targets = [];
+      for (const block of active) {
+        if (block.generation === 'old' && (run.length === 0 || block.fromSeq === run[run.length - 1].toSeq + 1)) {
+          run.push(block);
+          if (run.length >= minOldGenBlocks) targets = [...run];
+        } else if (block.generation === 'old') {
+          run = [block];
+        } else {
+          run = [];
+        }
+      }
+      if (targets.length < minOldGenBlocks) return null;
+    }
+
+    const fromSeq = targets[0].fromSeq;
+    const toSeq = targets[targets.length - 1].toSeq;
+    const covered = events.filter((event) => Number(event.seq) >= fromSeq && Number(event.seq) <= toSeq);
+    if (covered.length !== toSeq - fromSeq + 1) {
+      throw new KernelError('compact_range_invalid', { detail: `events ${fromSeq}..${toSeq} are not contiguous` });
+    }
+    let summaryText: string;
+    if (options.summary !== undefined) {
+      if (typeof options.summary !== 'string' || options.summary.trim() === '') {
+        throw new KernelError('compact_summary_required', { detail: 'merge summary must be non-empty text' });
+      }
+      summaryText = options.summary.trim();
+    } else {
+      const combined = targets.map((block) => `[block ${block.blockId} ${formatMessageRef(block.fromSeq)}..${formatMessageRef(block.toSeq)}]\n${block.text}`).join('\n\n');
+      summaryText = await summarise(covered, combined, options.signal);
+    }
+    if (summaryText.length > maxSummaryLength) {
+      summaryText = `${summaryText.slice(0, Math.max(0, maxSummaryLength - 16))}\n...[truncated]`;
+    }
+    const targetIds = new Set(targets.map((block) => block.blockId));
+    const nextTier = Math.min(3, Math.max(...targets.map((block) => block.tier ?? 1)) + 1) as CompactionTier;
+    const nextBlockId = Math.max(0, ...blocks.map((block) => block.blockId)) + 1;
+    const parentBlockIds = targets.map((block) => block.blockId);
+    const merged = createBlock({
+      events: covered,
+      text: summaryText,
+      fromSeq,
+      toSeq,
+      blockId: nextBlockId,
+      tier: nextTier,
+      generation: 'old',
+      survivedCount: 0,
+      active: true,
+      parentBlockIds,
+      ...(options.topic === undefined ? {} : { topic: options.topic }),
+    });
+    const updatedBlocks = [
+      ...blocks.map((block) => (targetIds.has(block.blockId) ? { ...block, active: false } : block)),
+      merged,
+    ];
+    await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updatedBlocks }));
+    return { blockId: merged.blockId, fromSeq, toSeq, tier: nextTier, parentBlockIds };
+  }
+
+  /** Decompress an active compaction block back to raw events (or its direct parent blocks when `expandMerged` is true). */
+  async function decompressBlock({ blockId, expandMerged = false }: {
+    readonly blockId: number;
+    readonly expandMerged?: boolean;
+  }): Promise<{ readonly blockId: number; readonly fromSeq: number; readonly toSeq: number; readonly restoredParentBlockIds: number[] }> {
+    const events = await session.read();
+    const { blocks } = await loadCheckpointFile({ directory, id, events });
+    const target = blocks.find((block) => block.blockId === blockId && block.active !== false);
+    if (target === undefined) {
+      throw new KernelError('compact_block_not_found', { detail: `active compaction block ${blockId} was not found` });
+    }
+    const parentIds = expandMerged && target.parentBlockIds !== undefined ? new Set(target.parentBlockIds) : new Set<number>();
+    const restoredParentBlockIds: number[] = [];
+    const updated = blocks.map((block) => {
+      if (block.blockId === blockId) return { ...block, active: false };
+      if (parentIds.has(block.blockId)) {
+        restoredParentBlockIds.push(block.blockId);
+        return { ...block, active: true };
+      }
+      return block;
+    });
+    const active = activeBlocksOf(updated);
+    for (let index = 1; index < active.length; index += 1) {
+      if (active[index].fromSeq <= active[index - 1].toSeq) {
+        throw new KernelError('compact_range_invalid', { detail: `restoring parents of block ${blockId} would overlap an active block` });
+      }
+    }
+    await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updated }));
+    return { blockId: target.blockId, fromSeq: target.fromSeq, toSeq: target.toSeq, restoredParentBlockIds };
+  }
+
+  /** Search across active summaries, inactive historical blocks, folded raw events, and visible events. */
+  async function searchContext({ query, regex = false, limit = 20 }: {
+    readonly query: string;
+    readonly regex?: boolean;
+    readonly limit?: number;
+  }): Promise<ContextSearchHit[]> {
+    if (typeof query !== 'string' || query.trim() === '' || query.length > 256) {
+      throw new KernelError('compact_range_invalid', { detail: 'search query must be non-empty text of at most 256 characters' });
+    }
+    const maxHits = Math.max(1, Math.min(Math.floor(limit), 100));
+    let matcher: (text: string) => { readonly index: number; readonly length: number } | null;
+    if (regex) {
+      if (!isSafeRegexPattern(query)) {
+        throw new KernelError('compact_range_invalid', { detail: 'regex pattern rejected for safety or length' });
+      }
+      let compiled: RegExp;
+      try {
+        compiled = new RegExp(query, 'iu');
+      } catch {
+        throw new KernelError('compact_range_invalid', { detail: 'invalid regex pattern' });
+      }
+      matcher = (text) => {
+        const match = compiled.exec(text);
+        return match === null ? null : { index: match.index, length: match[0].length };
+      };
+    } else {
+      const needle = query.toLowerCase();
+      matcher = (text) => {
+        const index = text.toLowerCase().indexOf(needle);
+        return index < 0 ? null : { index, length: needle.length };
+      };
+    }
+
+    const events = await session.read();
+    const { blocks } = await loadCheckpointFile({ directory, id, events });
+    const active = activeBlocksOf(blocks);
+    const hits: ContextSearchHit[] = [];
+
+    for (const block of blocks) {
+      if (hits.length >= maxHits) break;
+      const found = matcher(block.text);
+      if (found !== null) {
+        hits.push({
+          source: 'block',
+          ref: formatMessageRef(block.fromSeq),
+          active: block.active !== false,
+          blockId: block.blockId,
+          fromSeq: block.fromSeq,
+          toSeq: block.toSeq,
+          excerpt: excerptAround(block.text, found.index, found.length),
+        });
+      }
+    }
+
+    for (const event of events) {
+      if (hits.length >= maxHits) break;
+      if (!PROJECTED_KINDS.includes(String(event.kind))) continue;
+      const text = eventTextOf(event);
+      const found = matcher(text);
+      if (found !== null) {
+        const seq = Number(event.seq);
+        const folded = active.some((block) => seq >= block.fromSeq && seq <= block.toSeq);
+        hits.push({
+          source: 'event',
+          ref: formatMessageRef(seq),
+          folded,
+          seq,
+          role: String(event.kind),
+          excerpt: excerptAround(text, found.index, found.length),
+        });
+      }
+    }
+    return hits;
   }
 
   // 识别服务端明确报告的上下文超限错误，通常是 HTTP 400 响应。
@@ -531,6 +835,10 @@ export function createCompaction({ provider, session, directory, id, limits, log
 
     // 模型主动压缩入口：范围与摘要都由模型提供，校验失败抛出带指引的错误。
     compactRange,
+    advanceSurvival,
+    mergeOldBlocks,
+    decompressBlock,
+    searchContext,
 
     // 手动压缩只能在没有活动轮次时执行；无法缩短时返回明确结果。
     compactNow: (signal?: AbortSignal) => compact('manual', signal),

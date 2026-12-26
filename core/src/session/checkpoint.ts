@@ -7,10 +7,13 @@ import { open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SessionEvent } from './event-types.js';
 
-// 版本 1 是单个摘要的旧布局，读取时折算为一个块；版本 2 起保存块列表。
-export const CHECKPOINT_FORMAT_VERSION = 2;
+// 版本 1 是单个摘要的旧布局，读取时折算为一个块；版本 2 保存块列表；版本 3 增加分代、存活计数与可逆解压标记。
+export const CHECKPOINT_FORMAT_VERSION = 3;
 // 哈希输入包含独立版本号，避免无关记录字段变化使所有检查点失效。
 export const CHECKPOINT_INPUT_VERSION = 2;
+
+export type CompactionTier = 1 | 2 | 3;
+export type CompactionGeneration = 'young' | 'old';
 
 export interface CompactionBlock {
   // 会话内单调递增，永不复用；用于界面展示与后续按块操作。
@@ -19,6 +22,37 @@ export interface CompactionBlock {
   toSeq: number;
   digest: string;
   text: string;
+  tier?: CompactionTier;
+  generation?: CompactionGeneration;
+  topic?: string;
+  survivedCount?: number;
+  active?: boolean;
+  parentBlockIds?: number[];
+}
+
+/** Deterministic short reference derived directly from Session JSONL `seq`. */
+export function formatMessageRef(seq: number): string {
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new RangeError(`invalid message seq for reference: ${String(seq)}`);
+  }
+  return `m${String(seq).padStart(4, '0')}`;
+}
+
+/** Parse a `mNNNN` message reference back to its Session JSONL `seq`. */
+export function parseMessageRef(ref: string): number | null {
+  if (typeof ref !== 'string') return null;
+  const match = /^m(\d{4,})$/u.exec(ref.trim());
+  if (match === null) return null;
+  const seq = Number(match[1]);
+  return Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+}
+
+/** Return only active compaction blocks sorted in ascending `fromSeq` order. */
+export function activeBlocksOf(blocks: readonly CompactionBlock[]): CompactionBlock[] {
+  return blocks
+    .filter((block) => block.active !== false)
+    .slice()
+    .sort((left, right) => left.fromSeq - right.fromSeq);
 }
 
 export interface CheckpointFile {
@@ -72,14 +106,38 @@ export function createBlock({
   fromSeq,
   toSeq,
   blockId,
+  tier = 1,
+  generation = 'young',
+  topic,
+  survivedCount = 0,
+  active = true,
+  parentBlockIds,
 }: {
   events: SessionEvent[];
   text: string;
   fromSeq: number;
   toSeq: number;
   blockId: number;
+  tier?: CompactionTier;
+  generation?: CompactionGeneration;
+  topic?: string;
+  survivedCount?: number;
+  active?: boolean;
+  parentBlockIds?: number[];
 }): CompactionBlock {
-  return { blockId, fromSeq, toSeq, digest: prefixDigest(events), text };
+  return {
+    blockId,
+    fromSeq,
+    toSeq,
+    digest: prefixDigest(events),
+    text,
+    tier,
+    generation,
+    survivedCount,
+    active,
+    ...(topic === undefined ? {} : { topic }),
+    ...(parentBlockIds === undefined ? {} : { parentBlockIds: [...parentBlockIds] }),
+  };
 }
 
 export function createCheckpointFile({ id, blocks }: { id: string; blocks: CompactionBlock[] }): CheckpointFile {
@@ -131,11 +189,48 @@ function blockShape(block: unknown): { block: CompactionBlock } | { reason: stri
     || fromSeq < 0 || fromSeq > toSeq) return { reason: 'checkpoint_range_shape' };
   if (typeof digest !== 'string') return { reason: 'checkpoint_digest_mismatch' };
   if (typeof text !== 'string' || text === '') return { reason: 'checkpoint_text_missing' };
-  return { block: { blockId, fromSeq, toSeq, digest, text } };
+  const tier = value.tier === undefined ? 1 : value.tier;
+  if (tier !== 1 && tier !== 2 && tier !== 3) return { reason: 'checkpoint_range_shape' };
+  const generation = value.generation === undefined ? 'young' : value.generation;
+  if (generation !== 'young' && generation !== 'old') return { reason: 'checkpoint_range_shape' };
+  const survivedCount = value.survivedCount === undefined ? 0 : value.survivedCount;
+  if (typeof survivedCount !== 'number' || !Number.isInteger(survivedCount) || survivedCount < 0) {
+    return { reason: 'checkpoint_range_shape' };
+  }
+  const active = value.active === undefined ? true : value.active;
+  if (typeof active !== 'boolean') return { reason: 'checkpoint_range_shape' };
+  let topic: string | undefined;
+  if (value.topic !== undefined) {
+    if (typeof value.topic !== 'string') return { reason: 'checkpoint_range_shape' };
+    topic = value.topic;
+  }
+  let parentBlockIds: number[] | undefined;
+  if (value.parentBlockIds !== undefined) {
+    if (!Array.isArray(value.parentBlockIds)
+      || !value.parentBlockIds.every((id) => typeof id === 'number' && Number.isInteger(id) && id >= 1)) {
+      return { reason: 'checkpoint_block_ids' };
+    }
+    parentBlockIds = [...value.parentBlockIds];
+  }
+  return {
+    block: {
+      blockId,
+      fromSeq,
+      toSeq,
+      digest,
+      text,
+      tier,
+      generation,
+      survivedCount,
+      active,
+      ...(topic === undefined ? {} : { topic }),
+      ...(parentBlockIds === undefined ? {} : { parentBlockIds }),
+    },
+  };
 }
 
 // 只有范围、哈希和版本全部匹配时才使用块；否则返回失败原因并从原始日志生成投影。
-// 块必须按范围升序排列且互不重叠，保证投影中每段历史最多由一个摘要代表。
+// v1/v2/v3 均支持无损读取；活跃块必须互不重叠，非活跃块保留用于审计与解压历史。
 export function usableCheckpointFile(value: unknown, id: string, events: SessionEvent[]): CheckpointRead {
   if (typeof value !== 'object' || value === null) return { blocks: [], reason: 'checkpoint_shape' };
   const file = value as Partial<CheckpointFile> & Partial<LegacyCheckpoint>;
@@ -145,9 +240,11 @@ export function usableCheckpointFile(value: unknown, id: string, events: Session
   if (file.formatVersion === 1) {
     const legacy = blockShape({ blockId: 1, fromSeq: file.fromSeq, toSeq: file.toSeq, digest: file.digest, text: file.text });
     if ('reason' in legacy) return { blocks: [], reason: legacy.reason };
-    return usableBlocks([legacy.block], events);
+    return usableBlocks([legacy.block], events, true);
   }
-  if (file.formatVersion !== CHECKPOINT_FORMAT_VERSION) return { blocks: [], reason: 'checkpoint_format_version' };
+  if (file.formatVersion !== 2 && file.formatVersion !== CHECKPOINT_FORMAT_VERSION) {
+    return { blocks: [], reason: 'checkpoint_format_version' };
+  }
   if (!Array.isArray(file.blocks) || file.blocks.length === 0) return { blocks: [], reason: 'checkpoint_blocks_empty' };
   const shaped: CompactionBlock[] = [];
   for (const block of file.blocks) {
@@ -155,23 +252,37 @@ export function usableCheckpointFile(value: unknown, id: string, events: Session
     if ('reason' in parsed) return { blocks: [], reason: parsed.reason };
     shaped.push(parsed.block);
   }
-  return usableBlocks(shaped, events);
+  return usableBlocks(shaped, events, file.formatVersion === 2);
 }
 
-function usableBlocks(blocks: CompactionBlock[], events: SessionEvent[]): CheckpointRead {
-  let previous: CompactionBlock | undefined;
+function usableBlocks(blocks: CompactionBlock[], events: SessionEvent[], strictSequential: boolean): CheckpointRead {
+  const seenIds = new Set<number>();
+  let previousId = 0;
   for (const block of blocks) {
-    if (previous !== undefined && block.fromSeq <= previous.toSeq) {
-      return { blocks: [], reason: 'checkpoint_block_overlap' };
-    }
-    if (block.blockId <= (previous?.blockId ?? 0)) {
+    if (seenIds.has(block.blockId) || (strictSequential && block.blockId <= previousId)) {
       return { blocks: [], reason: 'checkpoint_block_ids' };
     }
+    seenIds.add(block.blockId);
+    previousId = block.blockId;
+  }
+  const active = activeBlocksOf(blocks);
+  for (let index = 1; index < active.length; index += 1) {
+    if (active[index].fromSeq <= active[index - 1].toSeq) {
+      return { blocks: [], reason: 'checkpoint_block_overlap' };
+    }
+  }
+  if (strictSequential) {
+    for (let index = 1; index < blocks.length; index += 1) {
+      if (blocks[index].fromSeq <= blocks[index - 1].toSeq) {
+        return { blocks: [], reason: 'checkpoint_block_overlap' };
+      }
+    }
+  }
+  for (const block of blocks) {
     const covered = events.filter((event) => event.seq >= block.fromSeq && event.seq <= block.toSeq);
     // 覆盖范围必须对应连续事件；缺少事件时拒绝使用块，即使计算出的哈希偶然匹配。
     if (covered.length !== block.toSeq - block.fromSeq + 1) return { blocks: [], reason: 'checkpoint_range_missing' };
     if (block.digest !== prefixDigest(covered)) return { blocks: [], reason: 'checkpoint_digest_mismatch' };
-    previous = block;
   }
   return { blocks, reason: '' };
 }
