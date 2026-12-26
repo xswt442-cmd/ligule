@@ -51,6 +51,7 @@ export function createDurableTurnTask(options: {
   readonly requestId?: string;
   readonly maxAttempts?: number;
   readonly checkpoint?: unknown;
+  readonly sessionDir?: string;
 }): DurableTurnTask {
   const requestId = options.requestId ?? `turn:${options.sessionId}:${options.runId}`;
   const submission = options.engine.submit({
@@ -61,6 +62,7 @@ export function createDurableTurnTask(options: {
     sideEffectClass: 'idempotent',
     maxAttempts: options.maxAttempts ?? 1,
     checkpoint: options.checkpoint ?? { runId: options.runId },
+    sessionDir: options.sessionDir ?? null,
   });
 
   const taskId = submission.taskId;
@@ -99,6 +101,7 @@ export function createDurableTurnTask(options: {
             sideEffectClass,
             maxAttempts: sideEffectClass === 'external_side_effect' ? 1 : 2,
             checkpoint: { runId: options.runId, callId, ...(toolName === undefined ? {} : { tool: toolName }) },
+            sessionDir: options.sessionDir ?? null,
           });
           options.engine.start(sub.taskId);
           if (sideEffectClass === 'external_side_effect') {

@@ -3,6 +3,7 @@
 // 预览与真实启动都必须经过这里的同一份判定；调用方只负责把当前授权与运行状态传进来，
 // 不允许在启动路径上再写一套更宽松的校验。该模块不启动 Run，也不接触会话记录。
 import { createHash } from 'node:crypto';
+import { canonicalJson } from '../shared/guards.js';
 import {
   resolveModeSelection,
   type ModeDirectories,
@@ -135,15 +136,6 @@ function childProvider(args: { outputTokens?: number; thinkingEffort?: ThinkingE
   const thinkingEffort = args.thinkingEffort ?? provider.thinkingEffort;
   if (thinkingEffort !== undefined) options.thinkingEffort = thinkingEffort;
   return provider.withGeneration(options);
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (typeof value === 'object' && value !== null) {
-    const object = value as Record<string, unknown>;
-    return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
 }
 
 const PROFILE_RANK: Record<PermissionProfile, number> = { 'read-only': 0, 'workspace-write': 1, 'full-access': 2 };

@@ -17,6 +17,7 @@ import type { TuiClient } from './app.js';
 export interface TuiDaemonAttachment {
   readonly client: DaemonClient;
   readonly sessionId: string;
+  readonly initialFrames: readonly { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[];
   lastCursor(): number;
   replayMissed(): Promise<{
     readonly latestCursor: number;
@@ -52,28 +53,57 @@ export async function attachTuiToDaemon(
   if (descriptor === undefined || !isProcessAlive(descriptor.pid)) return undefined;
   const client = await connectDaemonClient(descriptor, 'tui');
   let cursor = afterCursor;
-  const attached = await client.request<{
+  let hasTruncatedGap = false;
+  let diskNextEventSeq: number | null = null;
+  let attached: {
     latestCursor: number;
     frames: readonly { cursor: number; kind: string; payload: Record<string, unknown> }[];
     truncated: boolean;
-  }>('session.attach', { sessionId, afterCursor: cursor });
-  cursor = Math.max(cursor, attached.latestCursor);
+    recoveredFromDisk?: boolean;
+    nextEventSeq?: number | null;
+  };
+  try {
+    attached = await client.request('session.attach', { sessionId, afterCursor: cursor });
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+  hasTruncatedGap = attached.truncated;
+  diskNextEventSeq = attached.recoveredFromDisk ? (attached.nextEventSeq ?? null) : null;
+  if (!attached.truncated) {
+    cursor = Math.max(cursor, attached.latestCursor);
+  } else if (attached.frames.length > 0 && !attached.recoveredFromDisk) {
+    cursor = Math.max(cursor, attached.frames[attached.frames.length - 1]!.cursor);
+  }
   client.onNotification((notification) => {
-    if (notification.sessionId === sessionId && notification.cursor > cursor) {
+    if (!hasTruncatedGap && notification.sessionId === sessionId && notification.cursor > cursor) {
       cursor = notification.cursor;
     }
   });
   return {
     client,
     sessionId,
+    initialFrames: attached.frames,
     lastCursor: () => cursor,
     async replayMissed() {
       const replayed = await client.request<{
         latestCursor: number;
-        frames: readonly { cursor: number; kind: string; readonly payload: Record<string, unknown> }[];
+        frames: readonly { cursor: number; kind: string; payload: Record<string, unknown> }[];
         truncated: boolean;
-      }>('session.replay', { sessionId, afterCursor: cursor });
-      cursor = Math.max(cursor, replayed.latestCursor);
+        recoveredFromDisk?: boolean;
+        nextEventSeq?: number | null;
+      }>('session.replay', {
+        sessionId,
+        afterCursor: cursor,
+        ...(diskNextEventSeq === null ? {} : { afterEventSeq: diskNextEventSeq }),
+      });
+      hasTruncatedGap = replayed.truncated;
+      diskNextEventSeq = replayed.recoveredFromDisk && replayed.truncated ? (replayed.nextEventSeq ?? diskNextEventSeq) : null;
+      if (!replayed.truncated) {
+        cursor = Math.max(cursor, replayed.latestCursor);
+      } else if (replayed.frames.length > 0 && !replayed.recoveredFromDisk) {
+        cursor = Math.max(cursor, replayed.frames[replayed.frames.length - 1]!.cursor);
+      }
       return replayed;
     },
     close() {
@@ -95,15 +125,26 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
     throw new KernelError('daemon_not_running', { detail: 'no active local daemon found; start one with `ligule daemon start`' });
   }
   const daemonClient = await connectDaemonClient(descriptor, 'tui');
-  await daemonClient.request('workspace.register', { workspace: projectRoot });
+  try {
+    await daemonClient.request('workspace.register', { workspace: projectRoot });
+  } catch (error) {
+    daemonClient.close();
+    throw error;
+  }
 
+  const LONG_RUNNING_METHODS = new Set(['run.start', 'run.resume', 'session.compact']);
   const cursors = new Map<string, number>();
+  const attachingBuffers = new Map<string, { readonly sessionId: string; readonly cursor: number; readonly notify: string; readonly payload: Record<string, unknown> }[]>();
   const notificationHandlers = new Set<(message: Record<string, unknown>) => void>();
   const requestHandlers = new Set<(message: HostRequest) => unknown | Promise<unknown>>();
   const pendingInboundRequests = new Map<string, { readonly sessionId: string; readonly requestId: string; readonly kind: 'approval' | 'question' }>();
+  const bufferedInitialFrames: { readonly sessionId: string; readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[] = [];
 
-  daemonClient.onNotification((notification) => {
-    if (notification.sessionId !== '' && notification.cursor > (cursors.get(notification.sessionId) ?? 0)) {
+  const dispatchFrame = (notification: { readonly sessionId: string; readonly cursor: number; readonly notify: string; readonly payload: Record<string, unknown> }, skipCursorCheck = false): void => {
+    if (!skipCursorCheck && notification.sessionId !== '' && notification.cursor <= (cursors.get(notification.sessionId) ?? 0)) {
+      return;
+    }
+    if (!skipCursorCheck && notification.sessionId !== '' && notification.cursor > (cursors.get(notification.sessionId) ?? 0)) {
       cursors.set(notification.sessionId, notification.cursor);
     }
     const payload = notification.payload;
@@ -138,21 +179,190 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
       cursor: notification.cursor,
     };
     for (const handler of notificationHandlers) handler(message);
+  };
+
+  const flushBufferedFrames = (): void => {
+    if (bufferedInitialFrames.length === 0) return;
+    if (notificationHandlers.size === 0 && requestHandlers.size === 0) return;
+    const batch = bufferedInitialFrames.splice(0, bufferedInitialFrames.length);
+    for (const frame of batch) {
+      dispatchFrame({ sessionId: frame.sessionId, cursor: frame.cursor, notify: frame.kind, payload: frame.payload }, true);
+    }
+  };
+
+  daemonClient.onNotification((notification) => {
+    if (notification.sessionId !== '') {
+      const liveBuffer = attachingBuffers.get(notification.sessionId);
+      if (liveBuffer !== undefined) {
+        liveBuffer.push(notification);
+        return;
+      }
+    }
+    dispatchFrame(notification);
   });
+
+  const attachSession = async (sessionId: string, afterCursor?: number) => {
+    const since = afterCursor ?? cursors.get(sessionId) ?? 0;
+    const liveBuffer: { readonly sessionId: string; readonly cursor: number; readonly notify: string; readonly payload: Record<string, unknown> }[] = [];
+    attachingBuffers.set(sessionId, liveBuffer);
+    type ReplayFrame = { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> };
+    type AttachResponse = {
+      readonly latestCursor: number;
+      readonly frames: readonly ReplayFrame[];
+      readonly truncated: boolean;
+      readonly recoveredFromDisk?: boolean;
+      readonly nextEventSeq?: number | null;
+      readonly provisionalOutput?: unknown;
+    };
+    let attached: AttachResponse;
+    const collectedFrames: ReplayFrame[] = [];
+    let truncated = false;
+    let recoveredFromDisk = false;
+    let serverLatestCursor = since;
+    let lastNonDiskDeliveredCursor = since;
+    try {
+      attached = await daemonClient.request<AttachResponse>('session.attach', { sessionId, afterCursor: since, projectRoot });
+      serverLatestCursor = Math.max(serverLatestCursor, attached.latestCursor);
+      recoveredFromDisk = attached.recoveredFromDisk === true;
+      truncated = attached.truncated;
+      collectedFrames.push(...attached.frames);
+      let nextEventSeq = attached.nextEventSeq ?? null;
+      let pageCursor = attached.frames.length > 0 ? attached.frames[attached.frames.length - 1]!.cursor : since;
+      if (!recoveredFromDisk && attached.frames.length > 0) {
+        lastNonDiskDeliveredCursor = Math.max(lastNonDiskDeliveredCursor, pageCursor);
+      }
+      for (let pageIndex = 0; truncated && pageIndex < 64; pageIndex += 1) {
+        const page = await daemonClient.request<AttachResponse>('session.replay', {
+          sessionId,
+          afterCursor: pageCursor,
+          ...(recoveredFromDisk && typeof nextEventSeq === 'number' ? { afterEventSeq: nextEventSeq } : {}),
+          projectRoot,
+        });
+        serverLatestCursor = Math.max(serverLatestCursor, page.latestCursor);
+        truncated = page.truncated;
+        if (page.frames.length === 0) break;
+        collectedFrames.push(...page.frames);
+        pageCursor = page.frames[page.frames.length - 1]!.cursor;
+        if (page.recoveredFromDisk) {
+          recoveredFromDisk = true;
+          nextEventSeq = page.nextEventSeq ?? nextEventSeq;
+        } else if (!recoveredFromDisk) {
+          lastNonDiskDeliveredCursor = Math.max(lastNonDiskDeliveredCursor, pageCursor);
+        }
+      }
+    } finally {
+      attachingBuffers.delete(sessionId);
+    }
+
+    let mergedFrames: ReplayFrame[];
+    if (recoveredFromDisk) {
+      const diskByKey = new Map<string, ReplayFrame>();
+      for (const frame of collectedFrames) {
+        const key = typeof frame.payload.seq === 'number' ? `seq:${frame.payload.seq}` : `cur:${frame.cursor}`;
+        diskByKey.set(key, frame);
+      }
+      const diskOrdered = [...diskByKey.values()].sort((a, b) => {
+        const sa = typeof a.payload.seq === 'number' ? a.payload.seq : a.cursor - 1;
+        const sb = typeof b.payload.seq === 'number' ? b.payload.seq : b.cursor - 1;
+        return sa - sb;
+      });
+      const liveByCursor = new Map<number, ReplayFrame>();
+      for (const frame of liveBuffer) {
+        if (since === 0 || frame.cursor > since) {
+          liveByCursor.set(frame.cursor, { cursor: frame.cursor, kind: frame.notify, payload: frame.payload });
+        }
+      }
+      const liveOrdered = [...liveByCursor.values()].sort((a, b) => a.cursor - b.cursor);
+      mergedFrames = [...diskOrdered, ...liveOrdered];
+    } else {
+      const byCursor = new Map<number, ReplayFrame>();
+      for (const frame of collectedFrames) {
+        if (frame.cursor > since) byCursor.set(frame.cursor, frame);
+      }
+      for (const frame of liveBuffer) {
+        if (frame.cursor > since) {
+          byCursor.set(frame.cursor, { cursor: frame.cursor, kind: frame.notify, payload: frame.payload });
+        }
+      }
+      mergedFrames = [...byCursor.values()].sort((a, b) => a.cursor - b.cursor);
+    }
+
+    // Skip approval/question requests already settled by a later frame in the same batch.
+    const settledIds = new Set<string>();
+    for (const frame of mergedFrames) {
+      const inner = typeof frame.payload.notify === 'string' ? frame.payload.notify : frame.kind;
+      if ((inner === 'approval.settled' || inner === 'question.settled') && typeof frame.payload.requestId === 'string') {
+        settledIds.add(frame.payload.requestId);
+      }
+    }
+    const toDeliver = mergedFrames.filter((frame) => {
+      const inner = typeof frame.payload.notify === 'string' ? frame.payload.notify : frame.kind;
+      if ((inner === 'approval.request' || inner === 'question.request') && typeof frame.payload.requestId === 'string') {
+        return !settledIds.has(frame.payload.requestId);
+      }
+      return true;
+    });
+    if (notificationHandlers.size === 0 && requestHandlers.size === 0) {
+      for (const frame of toDeliver) bufferedInitialFrames.push({ sessionId, ...frame });
+    } else {
+      for (const frame of toDeliver) {
+        dispatchFrame({ sessionId, cursor: frame.cursor, notify: frame.kind, payload: frame.payload }, true);
+      }
+    }
+    if (!truncated) {
+      const maxLiveCursor = liveBuffer.reduce((max, frame) => Math.max(max, frame.cursor), 0);
+      cursors.set(sessionId, Math.max(since, serverLatestCursor, maxLiveCursor, cursors.get(sessionId) ?? 0));
+    } else if (!recoveredFromDisk) {
+      cursors.set(sessionId, Math.max(since, lastNonDiskDeliveredCursor, cursors.get(sessionId) ?? 0));
+    }
+    return {
+      latestCursor: serverLatestCursor,
+      frames: toDeliver,
+      truncated,
+      ...(attached.provisionalOutput === undefined ? {} : { provisionalOutput: attached.provisionalOutput }),
+    };
+  };
 
   const client: TuiClient = {
     request(method: string, params?: unknown) {
-      const body = typeof params === 'object' && params !== null && !Array.isArray(params)
-        ? { projectRoot, ...(params as Record<string, unknown>) }
-        : { projectRoot };
-      return daemonClient.request(method, body) as ReturnType<TuiClient['request']>;
+      const paramObj = typeof params === 'object' && params !== null && !Array.isArray(params)
+        ? (params as Record<string, unknown>)
+        : {};
+      const body = { projectRoot, ...paramObj };
+      const timeoutMs = LONG_RUNNING_METHODS.has(method) ? 0 : undefined;
+      const promise = daemonClient.request<Record<string, unknown>>(method, body, timeoutMs);
+      if (method === 'session.create' || method === 'session.open' || method === 'session.observe') {
+        return promise.then(async (result) => {
+          const nextId = typeof result?.sessionId === 'string'
+            ? result.sessionId
+            : typeof paramObj.sessionId === 'string'
+              ? paramObj.sessionId
+              : '';
+          if (nextId !== '') {
+            await attachSession(nextId).catch(() => {});
+          }
+          return result;
+        }) as ReturnType<TuiClient['request']>;
+      }
+      if (method === 'session.close') {
+        return promise.then(async (result) => {
+          const closedId = typeof paramObj.sessionId === 'string' ? paramObj.sessionId : '';
+          if (closedId !== '') {
+            await daemonClient.request('session.detach', { sessionId: closedId }).catch(() => {});
+          }
+          return result;
+        }) as ReturnType<TuiClient['request']>;
+      }
+      return promise as ReturnType<TuiClient['request']>;
     },
     onNotification(handler: (message: Record<string, unknown>) => void) {
       notificationHandlers.add(handler);
+      flushBufferedFrames();
       return () => { notificationHandlers.delete(handler); };
     },
     onRequest(handler: (message: HostRequest) => unknown | Promise<unknown>) {
       requestHandlers.add(handler);
+      flushBufferedFrames();
       return () => { requestHandlers.delete(handler); };
     },
     reply(id: string, result: unknown) {
@@ -171,17 +381,7 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
   return {
     client,
     daemonClient,
-    async attachSession(sessionId: string, afterCursor?: number) {
-      const since = afterCursor ?? cursors.get(sessionId) ?? 0;
-      const attached = await daemonClient.request<{
-        latestCursor: number;
-        frames: readonly { cursor: number; kind: string; payload: Record<string, unknown> }[];
-        truncated: boolean;
-        provisionalOutput?: unknown;
-      }>('session.attach', { sessionId, afterCursor: since, projectRoot });
-      cursors.set(sessionId, Math.max(since, attached.latestCursor));
-      return attached;
-    },
+    attachSession,
     lastCursor(sessionId: string) {
       return cursors.get(sessionId) ?? 0;
     },

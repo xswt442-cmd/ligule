@@ -93,7 +93,7 @@ export function createSessionInteractions({
     let summary;
     try {
       summary = summarizeApproval({
-        requestId, sessionId: id, runId: state.progressId, callId, identityDigest, tool, args: input, command, reason,
+        requestId, sessionId: id, runId: interactionRunId, callId, identityDigest, tool, args: input, command, reason,
         policy, policySource, policyForced, ...(shell === undefined ? {} : { shell, executable }),
       });
     } catch (error) {
@@ -105,7 +105,15 @@ export function createSessionInteractions({
     let approvalActive = true;
     let settle = (): void => {};
     const cancelled = new Promise<{ decision: 'cancelled'; code: string }>((resolve) => {
-      settle = () => { approvalActive = false; resolve({ decision: 'cancelled', code: 'policy_approval_cancelled' }); };
+      settle = () => {
+        approvalActive = false;
+        try {
+          if ('notify' in connection && typeof connection.notify === 'function') {
+            connection.notify({ notify: 'interaction.cancelled', sessionId: id, requestId, kind: 'approval' });
+          }
+        } catch { /* closing */ }
+        resolve({ decision: 'cancelled', code: 'policy_approval_cancelled' });
+      };
     });
     const pendingAsk = { requestId, settle };
     trackAsk(state, pendingAsk, interactionRunId);
@@ -269,7 +277,16 @@ export function createSessionInteractions({
     const questionSteeringRevision = revisionOf(state, interactionRunId);
     const requestId = randomUUID();
     let settle = (): void => {};
-    const cancelled = new Promise<'cancelled'>((resolve) => { settle = () => resolve('cancelled'); });
+    const cancelled = new Promise<'cancelled'>((resolve) => {
+      settle = () => {
+        try {
+          if ('notify' in connection && typeof connection.notify === 'function') {
+            connection.notify({ notify: 'interaction.cancelled', sessionId: id, requestId, kind: 'question' });
+          }
+        } catch { /* closing */ }
+        resolve('cancelled');
+      };
+    });
     const pendingAsk = { requestId, settle };
     trackAsk(state, pendingAsk, interactionRunId);
     if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'question', true);
@@ -305,7 +322,13 @@ export function createSessionInteractions({
         }
       }
       const outcome = await Promise.race([
-        connection.request(QUESTION_METHOD, { requestId, sessionId: id, projectRoot, questions }).then((value) => {
+        connection.request(QUESTION_METHOD, {
+          requestId,
+          sessionId: id,
+          ...(interactionRunId === undefined ? {} : { runId: interactionRunId }),
+          projectRoot,
+          questions,
+        }).then((value) => {
           if (questionSteeringRevision !== revisionOf(state, interactionRunId)) {
             if (durable !== undefined && questionTaskId !== undefined) {
               durable.abort(questionTaskId, 'ask_user_cancelled');

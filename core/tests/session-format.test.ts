@@ -385,8 +385,13 @@ test('a usage event keeps its purpose and refuses one it cannot explain', async 
     assert.equal(events.filter((event) => event.kind === 'usage').length, 1);
     assert.equal((await createSessionLog({ directory, id: 'usage' }).modelView()).length, 1, '用量不进入模型投影');
 
-    // 用途决定记在谁的账上；解释不了的用途必须拒绝，不能默认算成主 Agent。
-    await writeFile(path, `${tool(0, 'one')}\n${JSON.stringify({ ...usage, purpose: 'subagent' })}\n`);
+    // 用途决定记在谁的账上；已知的五种用途可读取，解释不了的用途必须拒绝，不能默认算成主 Agent。
+    for (const knownPurpose of ['subagent', 'compaction', 'memory'] as const) {
+      await writeFile(path, `${tool(0, 'one')}\n${JSON.stringify({ ...usage, purpose: knownPurpose })}\n`);
+      const parsed = await createSessionLog({ directory, id: 'usage' }).read();
+      assert.equal(parsed.filter((event) => event.kind === 'usage' && event.purpose === knownPurpose).length, 1);
+    }
+    await writeFile(path, `${tool(0, 'one')}\n${JSON.stringify({ ...usage, purpose: 'unknown_purpose' })}\n`);
     await assert.rejects(() => createSessionLog({ directory, id: 'usage' }).read(), (error) => {
       assert.equal((error as { code?: string }).code, 'session_usage_event_invalid');
       return true;

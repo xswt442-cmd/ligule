@@ -8,6 +8,8 @@ import type { SessionEvent, SessionHeader } from '../session/format.js';
 import type { SessionSummary } from '../session/list.js';
 import type { SearchHit } from '../session/search.js';
 import type { UsageSummary } from '../session/usage-summary.js';
+import type { CacheHealthSummary } from '../session/cache-ledger.js';
+import type { ConsolidationResult, MemoryItemRecord } from '../memory/consolidate.js';
 import type { AskAnswer, AskQuestion } from '../tools/ask-user.js';
 import type { AgentPresetPreview, SubrunReference, SubrunStatus } from '../tools/subagent.js';
 import type { SessionControlSnapshot, SessionReadPage } from '../wire.js';
@@ -607,7 +609,23 @@ export interface HostMethodMap {
   };
   readonly 'usage.diagnostics': {
     readonly params: { readonly sessionId: string; readonly action?: 'enable' | 'disable' | 'read' };
-    readonly result: { readonly enabled: boolean; readonly entries: readonly Record<string, unknown>[] };
+    readonly result: {
+      readonly enabled: boolean;
+      readonly entries: readonly Record<string, unknown>[];
+      readonly cacheHealth?: CacheHealthSummary;
+    };
+  };
+  readonly 'memory.list': {
+    readonly params: { readonly projectRoot?: string; readonly scope?: string; readonly query?: string; readonly limit?: number };
+    readonly result: { readonly enabled: boolean; readonly items: readonly MemoryItemRecord[] };
+  };
+  readonly 'memory.forget': {
+    readonly params: { readonly scope: string; readonly slug: string };
+    readonly result: { readonly removed: boolean; readonly gitAvailable: boolean; readonly gitCommitted: boolean; readonly warning?: string };
+  };
+  readonly 'memory.consolidate': {
+    readonly params: { readonly projectRoot?: string };
+    readonly result: ConsolidationResult;
   };
   readonly 'session.configure': {
     readonly params: {
@@ -801,7 +819,7 @@ export interface HostMethodMap {
     };
   };
   readonly 'session.attach': {
-    readonly params: { readonly sessionId: string; readonly afterCursor?: number; readonly projectRoot?: string };
+    readonly params: { readonly sessionId: string; readonly afterCursor?: number; readonly afterEventSeq?: number; readonly projectRoot?: string };
     readonly result: {
       readonly sessionId: string;
       readonly latestCursor: number;
@@ -815,7 +833,7 @@ export interface HostMethodMap {
     };
   };
   readonly 'session.replay': {
-    readonly params: { readonly sessionId: string; readonly afterCursor: number; readonly limit?: number; readonly projectRoot?: string };
+    readonly params: { readonly sessionId: string; readonly afterCursor: number; readonly afterEventSeq?: number; readonly limit?: number; readonly projectRoot?: string };
     readonly result: {
       readonly sessionId: string;
       readonly latestCursor: number;

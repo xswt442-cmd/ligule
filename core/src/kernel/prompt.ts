@@ -1,14 +1,33 @@
 // 系统提示由静态段、分界标记、动态片段和尾部追加依次组成。
 // `replace` 替换分界标记前的静态段；`append` 在完整提示末尾追加文本。
 // 空段不产生额外空行。分界标记始终保留，以便不同执行复用相同静态前缀并命中模型缓存。
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '../shared/guards.js';
 import { KernelError } from './error.js';
 
 export const PROMPT_BOUNDARY = '--- ligule: dynamic context below ---';
 
+/** Split rendered system prompt at `PROMPT_BOUNDARY`, keeping dynamic tail out of the static cache prefix. */
+export function staticSystemPrefixOf(renderedSystem: string): string {
+  const index = renderedSystem.indexOf(PROMPT_BOUNDARY);
+  return index >= 0 ? renderedSystem.slice(0, index).trimEnd() : renderedSystem;
+}
+
+/** Compute deterministic SHA-256 digests for the static system prefix and tool manifest. */
+export function prefixDigestOf(
+  staticPrefix: string,
+  tools: readonly unknown[] = [],
+): { readonly prefixHash: string; readonly toolsHash: string; readonly combinedHash: string } {
+  const prefixHash = createHash('sha256').update(staticPrefix).digest('hex');
+  const toolsHash = createHash('sha256').update(canonicalJson(tools)).digest('hex');
+  const combinedHash = createHash('sha256').update(`${prefixHash}\n${toolsHash}`).digest('hex');
+  return { prefixHash, toolsHash, combinedHash };
+}
+
 export interface PromptFragment {
   readonly name: string;
   readonly anchor: number;
-  readonly text: string;
+  readonly text: string | (() => string);
   readonly maxBytes: number;
 }
 
@@ -55,7 +74,7 @@ export function createPromptAssembly(options: PromptAssemblyOptions = {}): Promp
     fragment(definition) {
       if (!Number.isFinite(definition?.anchor)) throw new KernelError('prompt_fragment_anchor_required');
       if (typeof definition.name !== 'string' || definition.name === '') throw new KernelError('prompt_fragment_name_required');
-      if (typeof definition.text !== 'string') throw new KernelError('prompt_fragment_text_required');
+      if (typeof definition.text !== 'string' && typeof definition.text !== 'function') throw new KernelError('prompt_fragment_text_required');
       if (!(definition.maxBytes >= 1)) throw new KernelError('prompt_fragment_max_bytes_required');
       fragments.push(definition);
       return () => {
@@ -67,18 +86,25 @@ export function createPromptAssembly(options: PromptAssemblyOptions = {}): Promp
       const dynamic = fragments
         .slice()
         .sort((left, right) => left.anchor - right.anchor || left.name.localeCompare(right.name))
-        .map((fragment) => cap(fragment.text, fragment.maxBytes, fragment.name))
+        .map((fragment) => {
+          const text = typeof fragment.text === 'function' ? fragment.text() : fragment.text;
+          return text === '' ? '' : cap(text, fragment.maxBytes, fragment.name);
+        })
+        .filter((part) => part !== '')
         .join('\n\n');
       // 按固定顺序组合各段，并忽略空段。
       return [this.staticPrefix, PROMPT_BOUNDARY, dynamic, options.append ?? ''].filter((part) => part !== '').join('\n\n');
     },
     measure() {
       const ordered = fragments.slice().sort((left, right) => left.anchor - right.anchor || left.name.localeCompare(right.name));
-      const rendered = ordered.map((fragment) => ({
-        name: fragment.name,
-        bytes: Buffer.byteLength(cap(fragment.text, fragment.maxBytes, fragment.name), 'utf8'),
-        truncated: Buffer.byteLength(fragment.text, 'utf8') > fragment.maxBytes,
-      }));
+      const rendered = ordered.map((fragment) => {
+        const text = typeof fragment.text === 'function' ? fragment.text() : fragment.text;
+        return {
+          name: fragment.name,
+          bytes: text === '' ? 0 : Buffer.byteLength(cap(text, fragment.maxBytes, fragment.name), 'utf8'),
+          truncated: Buffer.byteLength(text, 'utf8') > fragment.maxBytes,
+        };
+      });
       return {
         systemPrefixBytes: Buffer.byteLength(this.staticPrefix, 'utf8'),
         projectGuideBytes: rendered.filter((fragment) => fragment.name === 'instructions').reduce((sum, fragment) => sum + fragment.bytes, 0),

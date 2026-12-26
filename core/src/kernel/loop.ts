@@ -3,7 +3,7 @@
 // 提供方通过统一接口接入，服务地址来自配置，凭据通过环境变量解析。
 import { KernelError, KernelRuntimeError } from './error.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, type KernelExecutionContext } from './execution-context.js';
-import { estimateRequest, usageEvent, type ProviderUsageEvent } from '../session/usage.js';
+import { estimateRequest, usageEvent, type ProviderUsageEvent, type UsagePurpose } from '../session/usage.js';
 import { emptyRequestCompactionDiagnostics, type RequestDiagnostic } from './request-diagnostics.js';
 import { failureOf } from './result.js';
 import { rememberRunSummary, type RunSummary } from './run-summary.js';
@@ -21,13 +21,15 @@ import type {
   ExtensionRequestPreparationInput,
   ExtensionRequestPreparationResult,
 } from './extensions.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { canonicalJson } from '../shared/guards.js';
 import { emitTelemetry, telemetryEnabled, withTelemetryContext, type Telemetry } from './telemetry.js';
 
 export interface ToolCall {
   readonly id: string;
   readonly name: string;
   readonly args?: unknown;
+  readonly thoughtSignature?: string;
 }
 
 export type ModelMessage =
@@ -46,18 +48,28 @@ export interface ModelRequest {
   readonly tools: readonly ModelTool[];
   readonly messages: readonly ModelMessage[];
   readonly resolveImage?: (reference: ImageReference, signal?: AbortSignal) => Promise<Buffer>;
+  readonly cacheAffinityKey?: string;
+  /** @experimental */
+  readonly previousResponseId?: string;
+  /** @experimental */
+  readonly previousResponseScope?: { readonly baseUrl: string; readonly model: string };
+  /** @experimental Index in `messages` where new delta items begin when `previousResponseId` is set. */
+  readonly previousResponseDeltaStart?: number;
 }
 
 export type ProviderEvent =
   | { readonly type: 'text' | 'reasoning'; readonly text: string }
-  | { readonly type: 'tool-call'; readonly id: string; readonly name: string; readonly args: unknown }
+  | { readonly type: 'tool-call'; readonly id: string; readonly name: string; readonly args: unknown; readonly thoughtSignature?: string }
   | ProviderUsageEvent
-  | { readonly type: 'finish'; readonly reason: 'stop' | 'tool_calls' | 'length' | 'max_tokens' };
+  | { readonly type: 'finish'; readonly reason: 'stop' | 'tool_calls' | 'length' | 'max_tokens'; readonly responseId?: string };
 
 export interface ModelProvider {
   readonly imageInput?: boolean;
   readonly requiresCompletion?: true;
   readonly maxOutputTokens?: number;
+  readonly baseUrl?: string;
+  readonly model?: string | null;
+  close?(): void;
   stream(request: ModelRequest, options?: { readonly signal?: AbortSignal }): AsyncIterable<ProviderEvent>;
 }
 
@@ -76,9 +88,13 @@ export interface LoopLimits {
 }
 
 export interface LoopCompaction {
-  prepare(request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean): Promise<unknown[]>;
-  recover(error: unknown, request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean): Promise<unknown[] | null>;
-  observe(request: LoopCompactionRequest, events: ProviderEvent[]): Promise<void>;
+  prepare(request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean, runId?: string): Promise<unknown[]>;
+  recover(error: unknown, request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean, runId?: string): Promise<unknown[] | null>;
+  observe(
+    request: LoopCompactionRequest,
+    events: ProviderEvent[],
+    meta?: { readonly runId?: string; readonly seq?: number; readonly signal?: AbortSignal },
+  ): Promise<void>;
   diagnostics?(): RequestDiagnostic['compaction'] | undefined;
   seedDiagnostics?(diagnostics: RequestDiagnostic['compaction']): void;
   resetDiagnostics?(): void;
@@ -103,12 +119,25 @@ export interface LoopOptions {
   readonly resolveImage?: ModelRequest['resolveImage'];
   readonly telemetry?: Telemetry;
   readonly sessionId?: string;
+  readonly usagePurpose?: UsagePurpose;
   readonly parentRunId?: string;
   readonly parentExecutionId?: string;
   readonly parentCallId?: string;
   readonly telemetryModel?: () => { readonly provider?: string; readonly model?: string };
   readonly requestDiagnosticsEnabled?: () => boolean;
   readonly onRequestDiagnostic?: (diagnostic: RequestDiagnostic) => void;
+  readonly onModelUsage?: (
+    request: LoopCompactionRequest,
+    events: ProviderEvent[],
+    meta: {
+      readonly sessionId?: string;
+      readonly runId?: string;
+      readonly seq?: number;
+      readonly purpose: UsagePurpose;
+      readonly providerName?: string;
+      readonly modelName?: string;
+    },
+  ) => void | Promise<void>;
   /** Optional durable task engine binding Turn phases and tool batches to SQLite checkpoints (experimental, v0.1.5). */
   readonly durable?: {
     readonly engine: DurableEngine;
@@ -184,7 +213,8 @@ function sequenceOf(event: unknown): number | undefined {
 
 function isToolCall(value: unknown): value is ToolCall {
   return typeof value === 'object' && value !== null && 'id' in value && typeof value.id === 'string'
-    && 'name' in value && typeof value.name === 'string';
+    && 'name' in value && typeof value.name === 'string'
+    && (!('thoughtSignature' in value) || value.thoughtSignature === undefined || typeof value.thoughtSignature === 'string');
 }
 
 function isModelMessage(value: unknown): value is ModelMessage {
@@ -362,7 +392,7 @@ function restOf(groups: readonly CallGroup[], groupIndex: number, index = -1): T
 
 export function createLoop({
   kernel, provider, prompt, session, limits = DEFAULT_LOOP_LIMITS, completesRun = [], compaction = null, turnContext = null, onProgress, resolveImage,
-  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, durable,
+  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, onModelUsage, durable, usagePurpose = 'agent',
 }: LoopOptions) {
   if (typeof provider?.stream !== 'function') throw new KernelError('loop_provider_required');
   const maxParallelTools = limits.maxParallelTools ?? DEFAULT_LOOP_LIMITS.maxParallelTools;
@@ -387,6 +417,9 @@ export function createLoop({
               engine: durable.engine,
               sessionId: durable.sessionId,
               runId: runOptions.runId,
+              ...(typeof (session as unknown as { directory?: unknown } | undefined)?.directory === 'string'
+                ? { sessionDir: (session as unknown as { directory: string }).directory }
+                : {}),
             });
             task.start();
             return task;
@@ -621,6 +654,24 @@ export function createLoop({
           await session.append({ kind: 'turnContext', ignorable: true, userSeq, ...(turnContext?.() ?? {}), ...(runTurnContext ?? {}) });
           await runOptions.onContextPersisted?.(userSeq);
         }
+        let turnPreviousResponseId: string | undefined;
+        let turnPreviousResponseScope: { readonly baseUrl: string; readonly model: string } | undefined;
+        let turnPreviousMessageCount: number | undefined;
+        let turnPreviousSentHashes: string[] | undefined;
+        let turnPreviousRequestDigest: string | undefined;
+        const hashRequestEnvelope = (sys: string, reqTools: readonly ModelTool[]): string => (
+          createHash('sha256').update(canonicalJson({ system: sys, tools: reqTools })).digest('hex')
+        );
+        const hashModelMessage = (msg: ModelMessage): string => (
+          createHash('sha256').update(canonicalJson(msg)).digest('hex')
+        );
+        const resetPreviousResponse = (): void => {
+          turnPreviousResponseId = undefined;
+          turnPreviousResponseScope = undefined;
+          turnPreviousMessageCount = undefined;
+          turnPreviousSentHashes = undefined;
+          turnPreviousRequestDigest = undefined;
+        };
         runLoop: for (let iteration = 1; iteration <= limits.iterations; iteration += 1) {
           if (controller.signal.aborted) throw cancelled();
           reportPhase('preparing');
@@ -720,8 +771,9 @@ export function createLoop({
               const beforeMessages = prepared;
               try {
                 prepared = await compaction.prepare({ system, tools, messages: prepared }, controller.signal,
-                  requestDiagnosticsEnabled?.() === true);
+                  requestDiagnosticsEnabled?.() === true, runOptions.runId);
                 const changed = prepared.length !== beforeMessages.length || prepared.some((message, index) => message !== beforeMessages[index]);
+                if (changed) resetPreviousResponse();
                 messagesBeforePreparation = beforeMessages.length;
                 messagesAfterPreparation = prepared.length;
                 preparationChangedProjection = changed;
@@ -771,10 +823,31 @@ export function createLoop({
                   && sessionId !== undefined && runOptions.runId !== undefined;
                 const diagnosticRequestId = observing || diagnosticEnabled ? randomUUID() : undefined;
                 const resolvedImages = { count: 0, bytes: 0 };
+                const currentDigest = hashRequestEnvelope(system, tools);
+                const prefixMatches = turnPreviousSentHashes !== undefined
+                  && turnPreviousMessageCount !== undefined
+                  && modelMessages.length > turnPreviousMessageCount
+                  && turnPreviousSentHashes.length <= modelMessages.length
+                  && turnPreviousSentHashes.every((expectedHash, idx) => hashModelMessage(modelMessages[idx]!) === expectedHash);
+                const matchingScope = turnPreviousResponseId !== undefined
+                  && turnPreviousResponseScope !== undefined
+                  && prefixMatches
+                  && turnPreviousRequestDigest === currentDigest
+                  && provider.baseUrl === turnPreviousResponseScope.baseUrl
+                  && provider.model === turnPreviousResponseScope.model;
+                if (!matchingScope) {
+                  resetPreviousResponse();
+                }
                 const request: ModelRequest = {
                   system,
                   tools,
                   messages: modelMessages,
+                  ...(sessionId === undefined || sessionId === '' ? {} : { cacheAffinityKey: sessionId }),
+                  ...(matchingScope ? {
+                    previousResponseId: turnPreviousResponseId,
+                    previousResponseScope: turnPreviousResponseScope,
+                    previousResponseDeltaStart: turnPreviousMessageCount,
+                  } : {}),
                   ...(resolveImage === undefined ? {} : {
                     resolveImage: !diagnosticEnabled ? resolveImage : async (reference, signal) => {
                       const bytes = await resolveImage(reference, signal);
@@ -883,7 +956,7 @@ export function createLoop({
                 const finishCompaction = startCompactionTelemetry('recover', messages.length);
                 try {
                   retried = await compaction.recover(error, { system, tools, messages }, controller.signal,
-                    requestDiagnosticsEnabled?.() === true);
+                    requestDiagnosticsEnabled?.() === true, runOptions.runId);
                   finishCompaction?.(retried === null ? 'unchanged' : 'completed', retried?.length);
                 } catch (recoverError) {
                   finishCompaction?.(controller.signal.aborted ? 'cancelled' : 'failed', undefined, recoverError);
@@ -895,7 +968,12 @@ export function createLoop({
                 if (partialText !== '') text = partialText;
                 const partialReasoning = events.flatMap((event) => event.type === 'reasoning' ? [event.text] : []).join('');
                 const partialCalls = events.flatMap((event) => event.type === 'tool-call'
-                  ? [{ id: event.id, name: event.name, args: event.args ?? {} }]
+                  ? [{
+                      id: event.id,
+                      name: event.name,
+                      args: event.args ?? {},
+                      ...(event.thoughtSignature === undefined ? {} : { thoughtSignature: event.thoughtSignature }),
+                    }]
                   : []);
                 if (session && (partialText !== '' || partialReasoning !== '' || partialCalls.length > 0)) {
                   if (partialReasoning !== '') await session.append({ kind: 'reasoning', text: partialReasoning });
@@ -912,20 +990,58 @@ export function createLoop({
               const cleanup = await draft?.discard();
               if (cleanup !== undefined && session !== undefined) await session.append({ kind: 'streamDiagnostic', ignorable: true, code: cleanup.code });
               events.length = 0;
+              resetPreviousResponse();
               messages = await prepareMessages(retried);
             }
           }
+          const finish = events.findLast((event) => event.type === 'finish');
+          if (finish?.type === 'finish' && typeof finish.responseId === 'string' && finish.responseId !== ''
+            && typeof provider.baseUrl === 'string' && provider.baseUrl !== ''
+            && typeof provider.model === 'string' && provider.model !== '') {
+            turnPreviousResponseId = finish.responseId;
+            turnPreviousResponseScope = { baseUrl: provider.baseUrl, model: provider.model };
+            const sentMessages = modelMessagesOf(messages);
+            // Next step's `modelMessages` appends the assistant message produced here plus tool results;
+            // delta items start right after that assistant message, and the sent prefix must stay intact.
+            turnPreviousMessageCount = sentMessages.length + 1;
+            turnPreviousSentHashes = sentMessages.map(hashModelMessage);
+            turnPreviousRequestDigest = hashRequestEnvelope(system, tools);
+          } else {
+            resetPreviousResponse();
+          }
           // 使用服务端报告的真实用量校准本地估算，并将用量事件写入记录供界面和恢复读取。
-          if (compaction !== null) await compaction.observe({ system, tools, messages }, events);
-          else if (session !== undefined) {
-            const usage = usageEvent({ system, tools, messages }, events);
-            if (usage !== null) await session.append(usage);
+          if (compaction !== null) {
+            await compaction.observe({ system, tools, messages }, events, {
+              ...(runOptions.runId === undefined ? {} : { runId: runOptions.runId }),
+              ...(userSeq === undefined ? {} : { seq: userSeq }),
+              signal: controller.signal,
+            });
+          } else if (session !== undefined) {
+            const usage = usageEvent({ system, tools, messages }, events, usagePurpose);
+            let storedSeq = userSeq;
+            if (usage !== null) {
+              const stored = await session.append(usage) as { seq?: unknown } | undefined;
+              if (typeof stored?.seq === 'number') storedSeq = stored.seq;
+            }
+            if (onModelUsage !== undefined) {
+              await onModelUsage({ system, tools, messages }, events, {
+                ...(sessionId === undefined ? {} : { sessionId }),
+                ...(runOptions.runId === undefined ? {} : { runId: runOptions.runId }),
+                ...(storedSeq === undefined ? {} : { seq: storedSeq }),
+                purpose: usagePurpose,
+              });
+            }
           }
 
           text = events.flatMap((event) => event.type === 'text' ? [event.text] : []).join('');
           const reasoning = events.flatMap((event) => event.type === 'reasoning' ? [event.text] : []).join('');
           const toolCalls = events.flatMap((event) => event.type === 'tool-call'
-            ? [{ id: event.id, name: event.name, args: event.args ?? {} }]
+            ? [{
+                id: event.id,
+                name: event.name,
+                args: event.args ?? {},
+                ...(event.thoughtSignature === undefined ? {} : { thoughtSignature: event.thoughtSignature }),
+              }]
             : []);
           // 推理事件写入记录供界面和恢复查看，但不进入模型投影，以免后续请求重复占用上下文。
           if (session && reasoning !== '') await session.append({ kind: 'reasoning', text: reasoning });
@@ -933,7 +1049,6 @@ export function createLoop({
             ...(draft === undefined ? {} : { responseId: draft.responseId }), ...(reasoning === '' ? {} : { reasoning }) });
           const cleanup = await draft?.discard();
           if (cleanup !== undefined && session !== undefined) await session.append({ kind: 'streamDiagnostic', ignorable: true, code: cleanup.code });
-          const finish = events.findLast((event) => event.type === 'finish');
           if (provider.requiresCompletion === true && finish === undefined) {
             await answerRemaining(toolCalls, 'the provider response ended without a completion signal');
             throw new KernelError('provider_stream_incomplete');

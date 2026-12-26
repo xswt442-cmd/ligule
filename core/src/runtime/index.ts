@@ -36,10 +36,10 @@ export {
   createDefaultModelService,
   createDefaultSandboxService,
   createDefaultSessionStoreService,
-  createDisabledMemoryService,
   registerDefaultRuntimeServices,
   type DefaultRuntimeServiceOverrides,
 } from './default-providers.js';
+export { runRegexSearchInWorker } from './regex-search-worker.js';
 export {
   buildProfileFromLegacyEnvironment,
   checkProjectLayerExecutableDeclarations,

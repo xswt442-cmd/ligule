@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type RefObject } from 'react';
 import { code, type Client } from './protocol';
 import { projectRecord, type Record_, type Row } from './rows';
-import { SessionStreamBuffer } from './session-stream';
+import { SessionStreamBuffer, type StreamSettleWatermarks } from './session-stream';
 import { olderRecoveryPage, SessionWindow } from './session-window';
 
 export const RENDER_WINDOW = 400;
@@ -53,11 +53,12 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     const held = liveBySession.append(owner, kind, text);
     if (held !== null && active.current === owner) setLive(held);
   }, [active, liveBySession]);
-  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly truncated: boolean } | null | undefined, cursor?: number) => {
+  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly truncated: boolean } | null | undefined, cursor?: number, expectedWatermarks?: StreamSettleWatermarks) => {
     if (cursor !== undefined) liveBySession.rememberCursor(owner, cursor);
-    const held = liveBySession.applyProvisional(owner, provisional);
+    const held = liveBySession.applyProvisional(owner, provisional, expectedWatermarks);
     if (active.current === owner) setLive(held);
   }, [active, liveBySession]);
+  const liveGenerationOf = useCallback((owner: string) => liveBySession.settleWatermarks(owner), [liveBySession]);
   const lastCursorOf = useCallback((owner: string) => liveBySession.cursor(owner), [liveBySession]);
   const settleStream = useCallback((owner: string, kind: string) => {
     const held = liveBySession.settle(owner, kind);
@@ -100,13 +101,27 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     try {
       await client.call('session.open', root === '' ? { sessionId: id } : { sessionId: id, projectRoot: root }, 60_000);
       if (openRequest.current !== request) return null;
+      const attached = await client.call('session.attach', {
+        sessionId: id,
+        afterCursor: liveBySession.cursor(id),
+        ...(root === '' ? {} : { projectRoot: root }),
+      }, 15_000).catch(() => undefined) as { latestCursor?: number } | undefined;
+      if (typeof attached?.latestCursor === 'number') liveBySession.rememberCursor(id, attached.latestCursor);
+      if (openRequest.current !== request) return null;
       return { observing: false, page: await readPage({ id, root, observing: false }, undefined, 60_000) };
     } catch (error) {
       if (openRequest.current !== request) return null;
       if (code(error) !== 'session_locked') throw error;
+      const attached = await client.call('session.attach', {
+        sessionId: id,
+        afterCursor: liveBySession.cursor(id),
+        ...(root === '' ? {} : { projectRoot: root }),
+      }, 15_000).catch(() => undefined) as { latestCursor?: number } | undefined;
+      if (typeof attached?.latestCursor === 'number') liveBySession.rememberCursor(id, attached.latestCursor);
+      if (openRequest.current !== request) return null;
       return { observing: true, page: await readPage({ id, root, observing: true }, undefined, 60_000) };
     }
-  }, [client, readPage]);
+  }, [client, liveBySession, readPage]);
 
   const readThrough = useCallback(async (scope: ReadScope, initial: SessionPage, sequence: number | undefined, request: number) => {
     let { events, hasMore } = initial;
@@ -156,6 +171,6 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     return Number.isSafeInteger(head) ? Math.max(0, head - sessionWindow.loadedThrough) : 0;
   }, [appendRecord, readPage, sessionWindow]);
 
-  return { rows, setRows, live, setLive, openRequest, receiveDelta, applyProvisionalOutput, lastCursorOf, receiveRecord, settleStream, clearStream,
+  return { rows, setRows, live, setLive, openRequest, receiveDelta, applyProvisionalOutput, liveGenerationOf, lastCursorOf, receiveRecord, settleStream, clearStream,
     beginOpen, invalidateOpen, abandonOpen, readPage, readInitial, readThrough, finishOpen };
 }

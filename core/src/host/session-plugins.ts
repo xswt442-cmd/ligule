@@ -17,11 +17,16 @@ import type { SessionLog } from '../session/session.js';
 import { isRecord } from '../shared/guards.js';
 import { createAskUserPlugin } from '../tools/ask-user.js';
 import { createCompactPlugin } from '../tools/compact.js';
+import { createMemoryPlugin } from '../tools/memory.js';
+import type { MemoryConfig } from '../memory/config.js';
+import { workspaceIdentity } from '../kernel/workspace.js';
 import { createPresentPlugin } from '../tools/present.js';
 import { createReadDocumentPlugin } from '../tools/read-document.js';
 import { createReadImagePlugin } from '../tools/read-image.js';
 import { createScreenshotPlugin } from '../tools/screenshot.js';
 import { createTodoWritePlugin } from '../tools/todo-write.js';
+import type { CacheHealthSummary } from '../session/cache-ledger.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { HostConfigSnapshot, HostSessionBase, ProjectEnvironment } from './types.js';
 
 export interface ExtensionPromptFragment {
@@ -47,11 +52,15 @@ interface SessionPluginContext {
   supportsImages(): boolean;
   authorizeScreenCapture(): Promise<AbortSignal>;
   compaction(): NonNullable<HostSessionBase['compaction']> | null;
+  readonly sqlite?: SqliteDatabase;
+  readonly cacheHealth?: () => CacheHealthSummary;
+  readonly memoryConfig?: MemoryConfig;
+  currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, currentPermission,
 }: SessionPluginContext) {
   return loadAssembly(kernel, [
     ...base, mcp, createTodoWritePlugin({ session }),
@@ -60,7 +69,27 @@ export function assembleSessionPlugins({
     createScreenshotPlugin({ media, supportsImages, authorize: authorizeScreenCapture }),
     managedProcessPlugin(managedProcesses),
     ...(ask === undefined ? [] : [createAskUserPlugin({ ask })]),
-    createCompactPlugin({ compaction, session, directory, id }),
+    createCompactPlugin({
+      compaction,
+      session,
+      directory,
+      id,
+      ...(sqlite === undefined ? {} : { sqlite }),
+      ...(cacheHealth === undefined ? {} : { cacheHealth }),
+    }),
+    ...(memoryConfig?.enabled === true && sqlite !== undefined
+      ? [createMemoryPlugin({
+          config: memoryConfig,
+          sqlite,
+          workspaceIdentity: workspaceIdentity(projectRoot),
+          currentPermission: () => {
+            if (currentPermission === undefined) {
+              throw new KernelError('permission_context_missing', { detail: 'memory tool requires active session permission' });
+            }
+            return currentPermission();
+          },
+        })]
+      : []),
     ...(customTool === undefined ? [] : [customTool]),
     subagents,
   ]);

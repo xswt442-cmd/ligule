@@ -137,6 +137,7 @@ test('Messages sends the edit root anyOf schema unchanged', async () => {
       name: 'edit',
       description: editTool.description,
       input_schema: editTool.parameters,
+      cache_control: { type: 'ephemeral' },
     }]);
   });
 });

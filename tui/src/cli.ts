@@ -9,7 +9,7 @@ import {
   createConfigStore, createHost, createInteractivePermissionContext, createKernel, createPermissionContext, createSessionLog,
   DEFAULT_MODE, detectPermissionCapabilities, discoverSkills, extensionSources, hostProviderFromConfig, isTrusted, KernelError,
   languageOf, listWorkspaceSessions, loadAssembly, loadConfigLayers, loadProjectConfig, minimalPlugin, modeDirectories,
-  networkPlugin, providerFromConfig, readRegistry, registryPathOf, serveHost, sessionDirectories, skillDirectories,
+  networkPlugin, openHostRuntimeStorage, providerFromConfig, readRegistry, registryPathOf, serveHost, sessionDirectories, skillDirectories,
   summarizeVerdicts, textOf, type Locale, type PermissionContext,
 } from '@ligule/core/tui.js';
 import { providerDiagnosticText, runtimeFailureText } from './tui/errors.js';
@@ -422,9 +422,15 @@ async function runOneRound(
   allowFullAccess = false,
 ): Promise<Record<string, unknown>> {
   const permission = allowFullAccess ? await fullAccessPermission(config) : undefined;
-  const host = createHost({ config, provider: providerFromConfig(config), policy: config.policy, extensions, configLayers: layers,
+  const storage = openHostRuntimeStorage();
+  let approvals: ReturnType<typeof terminalApprovals> | undefined;
+  let host: ReturnType<typeof createHost> | undefined;
+  try {
+  approvals = terminalApprovals();
+  const activeHost = createHost({ config, provider: providerFromConfig(config), policy: config.policy, extensions, configLayers: layers,
+    sqlite: storage.sqlite, durable: storage.durable,
     ...(permission === undefined ? {} : { permission }), screenCaptureConsent: screenCaptureFlag, ...selection });
-  const approvals = terminalApprovals();
+  host = activeHost;
   const connection: Pick<Connection, 'notify' | 'request'> = {
     notify: machineRunOutput ? () => {} : printNotification,
     // 该终端输入通道只处理允许或拒绝审批。普通命令行没有可回答模型提问的交互界面。
@@ -440,18 +446,18 @@ async function runOneRound(
         : typeof fields.argumentBytes === 'number' && typeof fields.argumentSha256 === 'string'
           ? ` · arguments ${fields.argumentBytes} bytes · SHA-256 ${fields.argumentSha256}`
           : '';
-      let answer = await approvals.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N；d 查看完整内容] `, `Allow ${tool} ${described}${backend}${size}? [y/N; d to view full details] `));
+      let answer = await approvals!.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N；d 查看完整内容] `, `Allow ${tool} ${described}${backend}${size}? [y/N; d to view full details] `));
       while (String(answer).trim().toLowerCase() === 'd') {
         const detailsRef = typeof fields.detailsRef === 'string' ? fields.detailsRef : '';
         try {
-          const details = await host.handle({ method: 'approval.details', params: { sessionId: fields.sessionId, requestId: detailsRef } }, connection);
+          const details = await activeHost.handle({ method: 'approval.details', params: { sessionId: fields.sessionId, requestId: detailsRef } }, connection);
           if (isRecord(details) && isRecord(details.args)) process.stderr.write(`${JSON.stringify(details.args, null, 2)}\n`);
           else process.stderr.write(t('无法读取待审批内容。\n', 'Pending details are unavailable.\n'));
         } catch (error) {
           const code = error instanceof KernelError ? error.code : 'approval_details_failed';
           process.stderr.write(`${t('无法读取待审批内容：', 'Could not read pending details: ')}${code}\n`);
         }
-        answer = await approvals.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N] `, `Allow ${tool} ${described}${backend}${size}? [y/N] `));
+        answer = await approvals!.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N] `, `Allow ${tool} ${described}${backend}${size}? [y/N] `));
       }
       if (answer === undefined) {
         return { decision: 'unavailable', code: 'ask_unavailable', reason: 'terminal input closed before a decision' };
@@ -459,22 +465,21 @@ async function runOneRound(
       return { decision: /^y(es)?$/i.test(answer.trim()) ? 'allow' : 'deny' };
     },
   };
-  try {
     // 指定会话编号时只能恢复已有记录；记录不存在就返回错误，不创建空会话。
     // `--mode` 有值时传给 Host；否则由 Host 从记录恢复模式并校验其摘要。
     const opened = responseRecord(await (sessionId === undefined
-      ? await host.handle({ method: 'session.create', params: {} }, connection)
-      : await host.handle({ method: 'session.open', params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) } }, connection)));
+      ? await activeHost.handle({ method: 'session.create', params: {} }, connection)
+      : await activeHost.handle({ method: 'session.open', params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) } }, connection)));
     const openedId = responseString(opened, 'sessionId');
     const eventsBefore = machineRunOutput
-      ? responseRecord(await host.handle({ method: 'session.read', params: { sessionId: openedId } }, connection)).events
+      ? responseRecord(await activeHost.handle({ method: 'session.read', params: { sessionId: openedId } }, connection)).events
       : undefined;
     const previousRunIds = new Set(Array.isArray(eventsBefore)
       ? eventsBefore.filter(isRecord).filter(event => event.kind === 'user' && isRecord(event.run))
         .map(event => (event.run as Record<string, unknown>).runId).filter((id): id is string => typeof id === 'string')
       : []);
     const terminalEvidence = async (requestedRunId?: string): Promise<{ runId?: string; state: string }> => {
-      const snapshot = responseRecord(await host.handle({ method: 'session.read', params: { sessionId: openedId } }, connection));
+      const snapshot = responseRecord(await activeHost.handle({ method: 'session.read', params: { sessionId: openedId } }, connection));
       if (!Array.isArray(snapshot.events)) throw new KernelError('host_response_invalid');
       const events = snapshot.events.filter(isRecord);
       const user = events.filter(event => event.kind === 'user' && isRecord(event.run))
@@ -494,7 +499,7 @@ async function runOneRound(
     };
     let result: Record<string, unknown>;
     try {
-      result = responseRecord(await host.handle({ method: 'run.start', params: { sessionId: openedId, input: text } }, connection));
+      result = responseRecord(await activeHost.handle({ method: 'run.start', params: { sessionId: openedId, input: text } }, connection));
     } catch (error) {
       if (!machineRunOutput) throw error;
       const fields = errorFields(error);
@@ -533,8 +538,12 @@ async function runOneRound(
     }
     return { version: 1, status: 'completed', state, sessionId: openedId, runId, usage: { iterations, modelCalls } };
   } finally {
-    approvals.close();
-    await host.release();
+    approvals?.close();
+    try {
+      await host?.release();
+    } finally {
+      storage.close();
+    }
   }
 }
 
@@ -661,6 +670,75 @@ if (invalidLanguage) {
     } catch (error) {
       const fields = errorFields(error);
       printFailure(fields.code ?? 'cli_resume_failed', fields.detail, fields.diagnostics);
+    }
+  }
+} else if (command === 'memory') {
+  const [action, target, ...extra] = rest;
+  const validAction = action === 'list' || action === 'consolidate' || action === 'forget';
+  if (!validAction || extra.length > 0 || (action === 'forget' && (target === undefined || !target.includes('/'))) || (action !== 'forget' && target !== undefined)) {
+    printFailure(
+      'cli_memory_action_invalid',
+      t('用法：ligule memory list | consolidate | forget <scope>/<slug>', 'Usage: ligule memory list | consolidate | forget <scope>/<slug>'),
+    );
+  } else {
+    let host: ReturnType<typeof createHost> | undefined;
+    let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
+    try {
+      const root = resolve(projectFlag ?? process.cwd());
+      const { config, layers } = await configSnapshot(root);
+      storage = openHostRuntimeStorage();
+      host = createHost({ config, configLayers: layers, provider: hostProviderFromConfig(config), permissionControl: true, sqlite: storage.sqlite, durable: storage.durable });
+      const connection: Pick<Connection, 'notify' | 'request'> = {
+        notify() {},
+        request: async () => { throw new KernelError('cli_interaction_unavailable'); },
+      };
+      if (action === 'list') {
+        const result = responseRecord(await host.handle({ method: 'memory.list', params: { projectRoot: config.workspaceRoot } }, connection));
+        if (jsonFlag) console.log(JSON.stringify(result));
+        else {
+          const items = Array.isArray(result.items) ? result.items.filter(isRecord) : [];
+          if (result.enabled !== true) console.log(t('长期记忆未启用（可在用户配置 [memory] 中设置 enabled = true）', 'Long-term memory is disabled (set [memory].enabled = true in user config).'));
+          else if (items.length === 0) console.log(t('没有已巩固的记忆条目', 'No consolidated memory items.'));
+          else {
+            for (const item of items) {
+              console.log(`${String(item.scope)}/${String(item.slug)}${item.pinned === true ? ' [pinned]' : ''} (used ${String(item.usageCount ?? 0)}x)  ${String(item.title)} — ${String(item.summary)}`);
+            }
+          }
+        }
+      } else if (action === 'consolidate') {
+        const result = responseRecord(await host.handle({ method: 'memory.consolidate', params: { projectRoot: config.workspaceRoot } }, connection));
+        if (jsonFlag) console.log(JSON.stringify(result));
+        else {
+          console.log(t(
+            `巩固完成：合并 ${String(result.consolidatedCount)} 项，淘汰 ${String(result.prunedCount)} 项，Git 已提交=${String(result.gitCommitted)}`,
+            `Consolidated ${String(result.consolidatedCount)} items, pruned ${String(result.prunedCount)}, gitCommitted=${String(result.gitCommitted)}`,
+          ));
+          if (typeof result.warning === 'string' && result.warning !== '') console.error(result.warning);
+        }
+      } else {
+        const slash = target!.lastIndexOf('/');
+        const scope = slash > 0 ? target!.slice(0, slash) : '';
+        const slug = slash > 0 ? target!.slice(slash + 1) : '';
+        if (scope === '' || slug === '') {
+          throw new KernelError('cli_memory_action_invalid', { detail: 'forget requires <scope>/<slug> with non-empty scope and slug' });
+        }
+        const result = responseRecord(await host.handle({ method: 'memory.forget', params: { scope, slug } }, connection));
+        if (jsonFlag) console.log(JSON.stringify(result));
+        else {
+          console.log(result.removed === true
+            ? t(`已删除记忆 ${scope}/${slug}`, `Forgot memory ${scope}/${slug}`)
+            : t(`未找到记忆 ${scope}/${slug}`, `Memory ${scope}/${slug} not found`));
+        }
+      }
+    } catch (error) {
+      const fields = errorFields(error);
+      printFailure(fields.code ?? 'cli_memory_failed', fields.detail);
+    } finally {
+      try {
+        await host?.release();
+      } finally {
+        storage?.close();
+      }
     }
   }
 } else if (command === 'storage') {
@@ -955,7 +1033,7 @@ if (invalidLanguage) {
         if (jsonFlag) console.log(JSON.stringify({ stopped: false, running: false }));
         else console.log(t('daemon 未运行', 'daemon is not running'));
       } else {
-        const client = await connectDaemonClient(descriptor, 'cli');
+        const client = await connectDaemonClient(descriptor, 'cli', { token: descriptor.token });
         try {
           await client.request('daemon.stop');
         } finally {
@@ -1012,8 +1090,11 @@ if (invalidLanguage) {
   }
 } else if (command === 'host') {
   // Desktop 或脚本启动此进程后，双方通过 stdio 逐行交换 JSON；本地不开放网络端口。
+  let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
   try {
     const { config, extensions, layers } = await configSnapshot();
+    storage = openHostRuntimeStorage({ resume: true });
+    process.once('exit', () => storage?.close());
     // 启动端负责解析可写配置层的路径；Host 只接收层名、允许字段和读取版本。
     // 同时传入四层配置以便报告值的来源；`--config` 层只读。
     // `ligule host` 提供配置写入接口，普通 TUI 和 `ligule run` 不开放此入口。
@@ -1031,9 +1112,15 @@ if (invalidLanguage) {
       // 启动端解析路径和文件名；Host 只接收层名、允许字段和读取版本。
       configLayers: layers,
       configStoreFor: (projectRoot, ownLayers) => createConfigStore({ projectRoot, layers: ownLayers }),
+      sqlite: storage.sqlite,
+      durable: storage.durable,
+      onClose: () => {
+        storage?.close();
+      },
       ...resolveMode(config),
     });
   } catch (error) {
+    storage?.close();
     const fields = errorFields(error);
     printFailure(fields.code ?? 'cli_host_failed', fields.detail);
   }
@@ -1078,7 +1165,7 @@ if (invalidLanguage) {
     try { setLocale((await configSnapshot()).config); } catch { setLocale(undefined); }
   }
   console.log(t(`ligule ${pkg.version} - 开发版本，请勿用于正式环境。`, `ligule ${pkg.version} - development build; do not use in production.`));
-  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
+  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));

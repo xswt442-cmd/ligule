@@ -1,12 +1,21 @@
 // Host 管理会话、Agent 循环、工具和策略状态；客户端通过协议与它通信。
 // 模型提供方与策略由外部注入，会话事件通过会话记录接口持久化。
 import { createHash, randomUUID } from 'node:crypto';
+import { isRecord } from '../shared/guards.js';
 import type { Readable, Writable } from 'node:stream';
 import { mkdirSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../kernel/error.js';
 import { SETTLE_GRACE_MS, settleWithin } from '../kernel/settle.js';
+import {
+  consolidateMemories,
+  forgetMemoryItem,
+  listMemoryItems,
+  MEMORY_EXTRACT_TASK_KIND,
+  memoryConfigOf,
+  mountMemoryIndexFragment,
+} from '../memory/index.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
 import {
@@ -34,9 +43,16 @@ import { agentPresetDirectories } from '../kernel/agent-presets.js';
 import { registerWorkspace, workspaceIdentity } from '../kernel/workspace.js';
 import { isTrusted, setTrusted } from '../kernel/workspace-trust.js';
 import { credentialStatus, deleteCredential, storeCredential } from '../kernel/credentials.js';
-import { modelServices, modelSelection, resolveModel, type ModelSelection } from '../kernel/model-services.js';
+import { hasRoleRoute, modelServices, modelSelection, resolveModel, resolveRoleSelection, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
 import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyMode, type PolicyState } from '../kernel/policy.js';
-import { createPromptAssembly } from '../kernel/prompt.js';
+import {
+  historyHeadHashOf,
+  historyMessageHashesOf,
+  latestCacheLedgerEntry,
+  recordCacheLedgerEntry,
+} from '../session/cache-ledger.js';
+import { createPromptAssembly, prefixDigestOf, staticSystemPrefixOf } from '../kernel/prompt.js';
+import { usageEvent } from '../session/usage.js';
 import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
 import type { SessionLog } from '../session/session.js';
 import { publishRunResult, type RunAcceptance } from '../session/run.js';
@@ -52,7 +68,7 @@ import { handleSubrunRequest } from './handlers/subrun.js';
 import { createWorkspacePrefsHandlers } from './handlers/workspace-prefs.js';
 import { listProjectDirectory, readProjectFile } from './project-files.js';
 import { projectGitDiffVersion, readProjectGitDiff } from './project-git.js';
-import { loopLimitsOf, sessionLoopLimits, taskLimitsOf } from './runtime-limits.js';
+import { loopLimitsOf, compactionAutoMergeOf, sessionLoopLimits, taskLimitsOf } from './runtime-limits.js';
 export { compactionLimitsOf } from './runtime-limits.js';
 import { TRUSTED_AGENT_CONTROL_ORIGIN } from './agent-control-runtime.js';
 import { controllerScopeOf, mayRecordHumanRun, maySetPermission, requirePermissionControl, requireTrustedUi, runChannelOf, runOriginBasis, runScopesOf, type ControlTrust } from './capabilities.js';
@@ -139,6 +155,7 @@ import type {
   HostProgressSnapshot, HostSessionBase, HostSessionState, InitialSessionSettings, PendingRunAsk, ProjectEnvironment, RuntimeConfig,
   SessionGeneration,
 } from './types.js';
+import { HOST_CONNECTION_TRUST } from './types.js';
 export { providerFromConfig, hostProviderFromConfig } from './provider.js';
 export { shownConfigOf } from './handlers/config.js';
 export type { EnvironmentSeed, Host, HostOptions, HostProgressSnapshot, HostSessionState } from './types.js';
@@ -157,6 +174,7 @@ interface HostSessionRetirement {
   mcpClosed: boolean;
   extensionsDisposed: boolean;
   assemblyDisposed: boolean;
+  providersClosed: boolean;
   sessionClosed: boolean;
 }
 
@@ -239,10 +257,6 @@ function sessionGenerationEvent(generation: SessionGeneration): Record<string, u
 // 会话名称需要为列表中的时间和条目数留出显示空间。
 export { SESSION_NAME_MAX } from './handlers/session.js';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function errorCode(error: unknown): string | undefined {
   if (!isRecord(error)) return undefined;
   return typeof error.code === 'string' ? error.code : undefined;
@@ -306,6 +320,7 @@ function observedProvider(provider: HostProvider, onDelta: (event: ProviderEvent
   return {
     get name() { return provider.name; },
     get model() { return provider.model; },
+    get baseUrl() { return provider.baseUrl; },
     get pending() { return provider.pending; },
     get capabilities() { return provider.capabilities; },
     get requiresCompletion() { return provider.requiresCompletion; },
@@ -314,6 +329,7 @@ function observedProvider(provider: HostProvider, onDelta: (event: ProviderEvent
     get contextTokens() { return provider.contextTokens; },
     get thinkingCapability() { return provider.thinkingCapability; },
     get thinkingEffort() { return provider.thinkingEffort; },
+    close() { provider.close?.(); },
     withModel(model) { return observedProvider(provider.withModel(model), onDelta); },
     withGeneration(options) { return observedProvider(provider.withGeneration(options), onDelta); },
     async *stream(request: ModelRequest, options?: { readonly signal?: AbortSignal }) {
@@ -331,6 +347,7 @@ function currentProvider(read: () => HostProvider, authorize: () => void, task?:
   return {
     get name() { return read().name; },
     get model() { return read().model; },
+    get baseUrl() { return read().baseUrl; },
     get pending() { return read().pending; },
     get capabilities() { return read().capabilities; },
     get requiresCompletion() { return read().requiresCompletion; },
@@ -339,6 +356,7 @@ function currentProvider(read: () => HostProvider, authorize: () => void, task?:
     get contextTokens() { return read().contextTokens; },
     get thinkingCapability() { return read().thinkingCapability; },
     get thinkingEffort() { return read().thinkingEffort; },
+    close() { read().close?.(); },
     withModel(model) {
       const provider = read().withModel(model);
       return currentProvider(() => provider, authorize, task);
@@ -400,9 +418,18 @@ export function createHost({
     skipExisting: true,
     model: {
       resolveProvider: (cfg, gen) => deriveProvider(cfg, gen) as RuntimeModelProvider,
+      resolveRoleProvider: (cfg, role, gen) => {
+        const model = isRecord(cfg.model) ? cfg.model : undefined;
+        const selected = model === undefined ? undefined : resolveRoleSelection(model, role);
+        const nextCfg = selected === undefined || model === undefined ? cfg : { ...cfg, model: { ...model, selection: selected } };
+        return deriveProvider(nextCfg, gen) as RuntimeModelProvider;
+      },
       discoverModels,
     },
     ...(sqlite === undefined ? {} : { sqlite }),
+    ...(durable === undefined ? {} : { durable }),
+    config,
+    memoryConfig: memoryConfigOf(config),
   });
   const modelService = runtime.resolve(MODEL_SERVICE);
   const fsService = runtime.resolve(FS_SERVICE);
@@ -410,10 +437,14 @@ export function createHost({
   const sandboxService = runtime.resolve(SANDBOX_SERVICE);
   const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
-  // Reserved for cross-session memory pipeline (v0.1.6+).
-  void runtime.resolve(MEMORY_SERVICE);
+  const memoryService = runtime.resolve(MEMORY_SERVICE);
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
+  const resolveHostRoleProvider = (
+    cfg: Parameters<typeof providerFromConfig>[0],
+    role: ModelRole,
+    gen?: HostGenerationOptions,
+  ): HostProvider => modelService.resolveRoleProvider(cfg, role, gen as RuntimeGenerationOptions) as HostProvider;
   const buildProfileInspection = (env: ProjectEnvironment) => {
     const mapped = buildProfileFromLegacyEnvironment({
       config: env.config,
@@ -427,6 +458,7 @@ export function createHost({
   type ReloadCommittedValue = {
     readonly inspection: ReturnType<typeof buildProfileInspection>;
     readonly environment: ProjectEnvironment;
+    readonly stagedSessionProviders?: ReadonlyMap<HostSessionState, HostProvider>;
   };
   const profileReloaders = new Map<string, ReturnType<typeof createRuntimeReloader<ReloadCommittedValue>>>();
   function reloaderFor(env: ProjectEnvironment): ReturnType<typeof createRuntimeReloader<ReloadCommittedValue>> {
@@ -669,8 +701,16 @@ export function createHost({
     }
   }
 
-  async function initialSessionSettings(env: ProjectEnvironment, params: HostMethodParams, grant?: DelegationGrant): Promise<InitialSessionSettings> {
-    if (params.confirmInitialWorkspaceTrust === true) requireTrustedUi('workspace-trust', controlTrust);
+  async function initialSessionSettings(
+    env: ProjectEnvironment,
+    params: HostMethodParams,
+    grant?: DelegationGrant,
+    trust: ControlTrust = controlTrust,
+  ): Promise<InitialSessionSettings> {
+    if (params.confirmInitialWorkspaceTrust === true) {
+      if (grant !== undefined) throw new KernelError('workspace_trust_control_unavailable');
+      requireTrustedUi('workspace-trust', trust);
+    }
     const hasProvider = params.initialProvider !== undefined;
     const hasModel = params.initialModel !== undefined;
     if (hasProvider !== hasModel) throw new KernelError('session_model_selection_invalid', { detail: 'initialProvider and initialModel must be supplied together' });
@@ -695,7 +735,7 @@ export function createHost({
     const hasInitialPermission = params.initialPermissionProfile !== undefined || params.initialPermissionNetwork !== undefined;
     let initialPermission: InitialSessionSettings['permission'];
     if (hasInitialPermission) {
-      requirePermissionControl(controlTrust);
+      requirePermissionControl(trust);
       const profile = params.initialPermissionProfile ?? permission.profile;
       const network = params.initialPermissionNetwork ?? permission.network;
       if (profile !== 'read-only' && profile !== 'workspace-write' && profile !== 'full-access') {
@@ -741,12 +781,14 @@ export function createHost({
     const ceiling = grant?.maxOutputTokens;
     const generationOptions = withOutputCeiling(options, ceiling);
     const persistGeneration = selection !== undefined || Object.keys(options).length > 0;
-    // 未显式选择模型时沿用 Host 默认生成设置；Grant 有预算上限时仍需重新派生 Provider。
-    const provider = persistGeneration
+    // 未显式选择模型时沿用 primary 角色路由或 Host 默认生成设置；Grant 有预算上限时仍需重新派生 Provider。
+    const provider = selection !== undefined
       ? resolveHostProvider({ ...env.config, model }, generationOptions)
-      : ceiling === undefined
-        ? env.generation?.provider ?? env.provider
-        : resolveHostProvider({ ...env.config, model }, withOutputCeiling(env.generation?.options ?? {}, ceiling));
+      : persistGeneration
+        ? resolveHostRoleProvider({ ...env.config, model }, 'primary', generationOptions)
+        : ceiling === undefined && !('routing' in model && model.routing !== undefined)
+          ? env.generation?.provider ?? env.provider
+          : resolveHostRoleProvider({ ...env.config, model }, 'primary', withOutputCeiling(env.generation?.options ?? {}, ceiling));
     const mode = params.initialMode === undefined
       ? undefined
       : params.initialMode === 'default' ? env.modeName ?? DEFAULT_MODE : requiredString(params.initialMode, 'initialMode');
@@ -782,6 +824,29 @@ export function createHost({
   }
 
   const sessions = new Map<string, HostSessionState>();
+  const cacheHealthBySession = new WeakMap<object, () => import('../session/cache-ledger.js').CacheHealthSummary>();
+  const subagentHistoryBySession = new Map<string, { hashes: string[]; headHash: string }>();
+  const stableSubagentHistoryHash = (childId: string, messages: readonly unknown[]): { readonly headHash: string; readonly prefixHashes: string[] } => {
+    const currentHashes = historyMessageHashesOf(messages);
+    let previous = subagentHistoryBySession.get(childId);
+    if (previous === undefined && sqlite !== undefined) {
+      try {
+        const persisted = latestCacheLedgerEntry(sqlite, childId, 'subagent');
+        if (persisted?.historyPrefixHashes !== undefined) {
+          previous = { hashes: [...persisted.historyPrefixHashes], headHash: persisted.historyHeadHash };
+        }
+      } catch (error) {
+        logger?.error?.('subagent cache baseline read failed', { sessionId: childId, detail: errorMessage(error) });
+      }
+    }
+    const isPrefix = previous !== undefined
+      && previous.hashes.length <= currentHashes.length
+      && previous.hashes.every((hash, index) => currentHashes[index] === hash);
+    const headHash = isPrefix && previous !== undefined ? previous.headHash : historyHeadHashOf(messages);
+    subagentHistoryBySession.set(childId, { hashes: currentHashes, headHash });
+    return { headHash, prefixHashes: currentHashes };
+  };
+  const roleClosersBySession = new WeakMap<object, Set<() => void>>();
   const finiteCheckContexts = new Map<string, {
     readonly session: SessionLog;
     readonly config: CapabilityConfig;
@@ -796,6 +861,155 @@ export function createHost({
   const pendingApprovalDetails: PendingApprovalDetails = new Map();
   const building = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
+  let memoryDrainPromise: Promise<void> | undefined;
+  let memoryDrainPending = false;
+  const memoryAbortController = new AbortController();
+  const referencedProviders = (
+    extra?: readonly (HostProvider | undefined)[],
+    exclude?: {
+      readonly excludeSession?: HostSessionState;
+      readonly excludeEnvironment?: ProjectEnvironment;
+      readonly excludeDefaultEnvironment?: boolean;
+    },
+  ): Set<HostProvider> => {
+    const refs = new Set<HostProvider>();
+    refs.add(provider);
+    if (exclude?.excludeDefaultEnvironment !== true && exclude?.excludeEnvironment !== defaultEnvironment) {
+      if (defaultEnvironment.provider !== undefined) refs.add(defaultEnvironment.provider);
+      if (defaultEnvironment.generation?.provider !== undefined) refs.add(defaultEnvironment.generation.provider);
+    }
+    for (const env of environments.values()) {
+      if (env === exclude?.excludeEnvironment) continue;
+      refs.add(env.provider);
+      if (env.generation?.provider !== undefined) refs.add(env.generation.provider);
+    }
+    for (const sessionState of sessions.values()) {
+      if (sessionState === exclude?.excludeSession) continue;
+      refs.add(sessionState.generation.provider);
+      if (sessionState.pendingGeneration?.provider !== undefined) refs.add(sessionState.pendingGeneration.provider);
+    }
+    for (const item of extra ?? []) {
+      if (item !== undefined) refs.add(item);
+    }
+    return refs;
+  };
+  const closeOwnedProvider = (
+    candidate: HostProvider | undefined,
+    shared?: readonly (HostProvider | undefined)[],
+    exclude?: {
+      readonly excludeSession?: HostSessionState;
+      readonly excludeEnvironment?: ProjectEnvironment;
+      readonly excludeDefaultEnvironment?: boolean;
+    },
+  ): void => {
+    if (candidate === undefined) return;
+    if (referencedProviders(shared, exclude).has(candidate)) return;
+    candidate.close?.();
+  };
+  const authorizeMemoryProvider = (env: ProjectEnvironment): { readonly effectiveModel: Record<string, unknown> } => {
+    const effectiveModel = env.generation?.model ?? modelConfigOf(env.config);
+    const bindings = Object.keys(env.layers).length === 0
+      ? undefined
+      : modelConfigOf(createConfig({ user: env.layers.user ?? {}, flag: env.layers.flag ?? {} }));
+    if (bindings !== undefined && Object.keys(effectiveModel).length > 0) {
+      const roleSelected = resolveRoleSelection(effectiveModel, 'memory');
+      const selected = roleSelected ?? (effectiveModel.selection !== undefined ? modelSelection(effectiveModel.selection) : undefined);
+      const model = resolveModel(effectiveModel, selected);
+      if (!hasModelCredentialBinding(bindings, model.api, model.baseURL, model.apiKeyEnv ?? 'LIGULE_API_KEY')) {
+        throw new KernelError('provider_credential_unbound', { detail: 'the memory model endpoint and credential reference must be bound in user configuration or command-line flags' });
+      }
+    }
+    return { effectiveModel };
+  };
+  async function readSessionEventsForMemory(sessionId: string): Promise<readonly SessionEvent[]> {
+    const active = sessions.get(sessionId);
+    if (active !== undefined) return await active.session.read();
+    if (sqlite === undefined) return [];
+    const row = sqlite.prepare('SELECT project_root FROM sessions WHERE id = ?;').get(sessionId) as { project_root?: string } | undefined;
+    const root = typeof row?.project_root === 'string' && row.project_root !== '' ? row.project_root : defaultEnvironment.projectRoot;
+    const env = await environmentFor(root);
+    const log = sessionStoreService.openLog({ directory: env.directory, id: sessionId });
+    try {
+      return await log.read();
+    } finally {
+      await log.close();
+    }
+  }
+  function drainDueMemoryExtractions(): Promise<void> {
+    if (closing !== undefined || durable === undefined || sqlite === undefined || typeof memoryService.runDueExtractions !== 'function') {
+      return Promise.resolve();
+    }
+    if (memoryDrainPromise !== undefined) {
+      memoryDrainPending = true;
+      return memoryDrainPromise;
+    }
+    let currentRun: Promise<void> | undefined;
+    currentRun = Promise.resolve().then(async () => {
+      try {
+        do {
+          memoryDrainPending = false;
+          if (closing !== undefined || memoryAbortController.signal.aborted) break;
+          const envs = new Map<string, ProjectEnvironment>();
+          envs.set(workspaceIdentity(defaultEnvironment.projectRoot), defaultEnvironment);
+          for (const env of environments.values()) envs.set(workspaceIdentity(env.projectRoot), env);
+          for (const state of sessions.values()) envs.set(workspaceIdentity(state.environment.projectRoot), state.environment);
+          for (const [wsId, env] of envs) {
+            if (closing !== undefined || memoryAbortController.signal.aborted) break;
+            const envMemory = memoryConfigOf(env.config);
+            if (!envMemory.enabled) continue;
+            await memoryService.runDueExtractions!({
+              skipResume: true,
+              workspaceIdentity: wsId,
+              memoryConfig: envMemory,
+              signal: memoryAbortController.signal,
+              onMorePending: () => {
+                if (closing === undefined && !memoryAbortController.signal.aborted) {
+                  setTimeout(() => { void drainDueMemoryExtractions(); }, 0).unref();
+                }
+              },
+              resolveProvider: () => {
+                const { effectiveModel } = authorizeMemoryProvider(env);
+                return resolveHostRoleProvider({ ...env.config, model: effectiveModel }, 'memory');
+              },
+              readEvents: readSessionEventsForMemory,
+              isSessionActive: (sid) => sessions.get(sid)?.running !== undefined,
+              onUsage: async (sid, event) => {
+                const active = sessions.get(sid);
+                if (active !== undefined) await active.session.append(event);
+                else logger?.log?.('memory extraction usage', { sessionId: sid, purpose: event.purpose, input: event.input, output: event.output });
+              },
+              onUsageError: (sid, error) => {
+                logger?.error?.('memory extraction usage logging failed', { sessionId: sid, code: errorCode(error) ?? 'memory_usage_log_failed', detail: errorMessage(error) });
+              },
+            });
+          }
+        } while (memoryDrainPending && closing === undefined && !memoryAbortController.signal.aborted);
+      } catch (error) {
+        logger?.error?.('memory extraction failed', { code: errorCode(error) ?? 'memory_extraction_failed', detail: errorMessage(error) });
+      } finally {
+        if (memoryDrainPromise === currentRun) memoryDrainPromise = undefined;
+      }
+    });
+    memoryDrainPromise = currentRun;
+    return currentRun;
+  }
+  const unregisterMemoryWake = durable?.registerWakeHandler((tasks) => {
+    if (tasks.some((task) => task.kind === MEMORY_EXTRACT_TASK_KIND)) {
+      void drainDueMemoryExtractions();
+    }
+  });
+  if (durable !== undefined && sqlite !== undefined && typeof memoryService.runDueExtractions === 'function') {
+    queueMicrotask(() => {
+      if (closing !== undefined) return;
+      try {
+        const hasDue = durable.store.listByStatus(['pending']).some((task) =>
+          task.kind === MEMORY_EXTRACT_TASK_KIND && (task.wakeAt === null || task.wakeAt <= durable.clock.now()));
+        if (hasDue) void drainDueMemoryExtractions();
+      } catch (error) {
+        logger?.error?.('memory extraction startup probe failed', { code: errorCode(error) ?? 'memory_extraction_probe_failed', detail: errorMessage(error) });
+      }
+    });
+  }
   async function recordOperationFinished(state: HostSessionState, terminal: {
     readonly state: OperationTerminalState;
     readonly exitCode?: number;
@@ -931,7 +1145,7 @@ export function createHost({
     const model: Record<string, unknown> = { ...base.model, [key]: effective };
     let provider: HostProvider;
     try {
-      provider = resolveHostProvider({ ...env.config, model }, {});
+      provider = resolveHostRoleProvider({ ...env.config, model }, 'primary', {});
     } catch (error) {
       env.pendingModel = model;
       return { applies: [], failure: { code: errorCode(error) ?? 'provider_rebuild_failed', detail: errorMessage(error) } };
@@ -940,9 +1154,11 @@ export function createHost({
     // 有效提供方未变化时报告未应用，返回结果应反映实际运行状态。
     const changed = new Set<string>([...Object.keys(base.model ?? {}), ...Object.keys(model)]);
     if ([...changed].every((field) => base.model?.[field] === model[field])) return { applies: [] };
+    const previousEnvProvider = env.generation?.provider ?? env.provider;
     env.generation = { provider, model, options: {} };
     // 更新环境中的提供方，让新会话使用最新的有效配置。
     env.provider = provider;
+    const sharedProviders = [previousEnvProvider, provider];
     const applies: { sessionId: string; when: 'now' | 'round' }[] = [];
     let sessionFailure;
     for (const [id, state] of sessions) {
@@ -963,26 +1179,43 @@ export function createHost({
         if (['api', 'baseURL', 'apiKeyEnv', 'model', 'outputTokens', 'serviceOutputLimit', 'serviceContextTokens', 'serviceImageInput'].every((field) => previous[field] === next[field])) continue;
         const generation: SessionGeneration = { provider: ownProvider, model: ownModel, explicit: true, options: ownGeneration.options };
         if (state.running === undefined) {
+          const previousProvider = state.generation.provider;
+          const previousPending = state.pendingGeneration?.provider;
           state.generation = generation;
           state.pendingGeneration = undefined;
+          closeOwnedProvider(previousProvider, sharedProviders);
+          closeOwnedProvider(previousPending, sharedProviders);
           state.compaction = state.rebuildCompaction(generation.model);
           applies.push({ sessionId: id, when: 'now' });
+        } else {
+          const previousPending = state.pendingGeneration?.provider;
+          state.pendingGeneration = generation;
+          closeOwnedProvider(previousPending, sharedProviders);
+          applies.push({ sessionId: id, when: 'round' });
         }
-        else { state.pendingGeneration = generation; applies.push({ sessionId: id, when: 'round' }); }
         continue;
       }
       if (state.running === undefined) {
-        const ownProvider = resolveHostProvider({ ...env.config, model }, state.generation.options);
+        const ownProvider = resolveHostRoleProvider({ ...env.config, model }, 'primary', state.generation.options);
+        const previousProvider = state.generation.provider;
+        const previousPending = state.pendingGeneration?.provider;
         state.generation = { provider: ownProvider, model, options: state.generation.options };
         state.pendingGeneration = undefined;
+        closeOwnedProvider(previousProvider, sharedProviders);
+        closeOwnedProvider(previousPending, sharedProviders);
         state.compaction = state.rebuildCompaction(model);
         applies.push({ sessionId: id, when: 'now' });
       } else {
-        const ownProvider = resolveHostProvider({ ...env.config, model }, state.generation.options);
+        const ownProvider = resolveHostRoleProvider({ ...env.config, model }, 'primary', state.generation.options);
+        const previousPending = state.pendingGeneration?.provider;
         state.pendingGeneration = { provider: ownProvider, model, options: state.generation.options };
+        closeOwnedProvider(previousPending, sharedProviders);
         applies.push({ sessionId: id, when: 'round' });
       }
     }
+    const stillReferenced = [...sessions.values()].some((state) =>
+      state.generation.provider === previousEnvProvider || state.pendingGeneration?.provider === previousEnvProvider);
+    if (!stillReferenced) closeOwnedProvider(previousEnvProvider, [provider]);
     return { applies, ...(sessionFailure === undefined ? {} : { failure: sessionFailure }) };
   }
 
@@ -1133,6 +1366,7 @@ export function createHost({
         mcpClosed: false,
         extensionsDisposed: false,
         assemblyDisposed: false,
+        providersClosed: false,
         sessionClosed: false,
       };
       retirementProgress.set(state.id, progress);
@@ -1152,6 +1386,19 @@ export function createHost({
         ['mcpClosed', async () => { await state.mcp.close(); await state.browser.closeSession(state.id); }],
         ['extensionsDisposed', () => state.extensions.dispose()],
         ['assemblyDisposed', async () => { try { await state.subagents.close(); } finally { await state.assembly.dispose(); } }],
+        ['providersClosed', () => {
+          subagentHistoryBySession.delete(state.id);
+          for (const closeRole of [...(roleClosersBySession.get(state) ?? [])]) closeRole();
+          const shared = [state.environment.generation?.provider, state.environment.provider, ...[...sessions.values()]
+            .filter((other) => other !== state)
+            .flatMap((other) => [other.generation.provider, other.pendingGeneration?.provider])];
+          const ownedToClose = new Set<HostProvider>();
+          ownedToClose.add(state.generation.provider);
+          if (state.pendingGeneration?.provider !== undefined) ownedToClose.add(state.pendingGeneration.provider);
+          for (const owned of ownedToClose) {
+            closeOwnedProvider(owned, shared, { excludeSession: state });
+          }
+        }],
       ] as const;
       for (const [field, release] of resources) {
         if (progress![field]) continue;
@@ -1311,8 +1558,11 @@ export function createHost({
               // 当前轮次结束、接受下一条输入前应用生成设置。
               // 这样一轮中的循环、压缩和派生执行会使用相同的提供方配置。
               if (state.pendingGeneration !== undefined) {
+                const previousProvider = state.generation.provider;
                 state.generation = state.pendingGeneration;
                 state.pendingGeneration = undefined;
+                const shared = [state.environment.generation?.provider, state.environment.provider, state.generation.provider];
+                closeOwnedProvider(previousProvider, shared);
                 state.compaction = state.rebuildCompaction(state.generation.model);
               }
               if (state.pendingLoopIterations !== undefined) {
@@ -1434,7 +1684,7 @@ export function createHost({
     initial?: InitialSessionSettings,
   ): Promise<HostSessionState> {
     // 从会话所属的项目环境解析项目级资源。
-    const { config, provider, policy, modePaths, directory, mcpConfigs, extensions, skillRegistry, templateRegistry } = env;
+    const { config, policy, modePaths, directory, mcpConfigs, extensions, skillRegistry, templateRegistry } = env;
     const trustedReviewConfig = trustedReviewerConfig(env);
     // 将已持久化的会话事件同时发送给客户端和已加载扩展。
     const listeners: ((event: SessionEvent) => void)[] = [];
@@ -1531,20 +1781,133 @@ export function createHost({
       loopIterations: initial?.loopIterations ?? configuredLoopLimits.iterations,
       loopModelCalls: configuredLoopLimits.modelCalls,
       loopMaxParallelTools: configuredLoopLimits.maxParallelTools,
-      generation: initial?.generation ?? env.generation ?? { provider, model: modelConfigOf(config), options: {} },
+      generation: initial?.generation ?? env.generation ?? (() => {
+        const baseModel = modelConfigOf(env.config);
+        const resolvedPrimary = hasRoleRoute(baseModel, 'primary')
+          ? resolveHostRoleProvider({ ...env.config, model: baseModel }, 'primary', {})
+          : env.provider;
+        return { provider: resolvedPrimary, model: baseModel, options: {} };
+      })(),
       adopt: async () => {},
     };
-    // 调用时解析生成设置，让循环、压缩和派生执行都能读取会话的最新配置。
-    const live = currentProvider(() => state.generation.provider, () => {
+    const authorizeRoleModel = (configuredModel: Record<string, unknown>, role: ModelRole, explicit = state.generation.explicit === true): void => {
       const bindings = state.modelCredentialBindings;
       if (bindings === undefined) return;
-      const configuredModel = state.generation.model ?? {};
       // 没有模型配置时，提供方由进程内调用者注入，不使用配置中的 HTTP 凭据。
       if (Object.keys(configuredModel).length === 0) return;
-      const model = resolveModel(configuredModel);
+      const roleSelected = resolveRoleSelection(configuredModel, role);
+      const selected = role === 'primary'
+        ? (explicit && configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : (roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined)))
+        : (roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined));
+      const model = resolveModel(configuredModel, selected);
       if (!hasModelCredentialBinding(bindings, model.api, model.baseURL, model.apiKeyEnv ?? 'LIGULE_API_KEY')) {
         throw new KernelError('provider_credential_unbound', { detail: 'the selected model endpoint and credential reference must be bound in user configuration or command-line flags' });
       }
+    };
+    const roleProviderClosers = new Set<() => void>();
+    const roleProviderCache = new Map<string, { key: string; instance: HostProvider; inFlight: number; retired: boolean }>();
+    roleClosersBySession.set(state, roleProviderClosers);
+    const guardedRoleProvider = (role: ModelRole, gen?: HostGenerationOptions, modelOverride?: Record<string, unknown>): HostProvider => {
+      if (role === 'subagent') {
+        let leasedInstance: HostProvider | undefined;
+        let leasedKey: string | undefined;
+        const resolveLeased = (): HostProvider => {
+          const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+          const nextKey = JSON.stringify({ role, model: configuredModel, gen: gen ?? null });
+          if (leasedInstance === undefined || leasedKey !== nextKey) {
+            const previous = leasedInstance;
+            leasedInstance = resolveHostRoleProvider({ ...state.environment.config, model: configuredModel }, role, gen);
+            leasedKey = nextKey;
+            previous?.close?.();
+          }
+          return leasedInstance;
+        };
+        const closeLeased = (): void => {
+          roleProviderClosers.delete(closeLeased);
+          const current = leasedInstance;
+          leasedInstance = undefined;
+          leasedKey = undefined;
+          current?.close?.();
+        };
+        roleProviderClosers.add(closeLeased);
+        const wrapped = currentProvider(
+          resolveLeased,
+          () => authorizeRoleModel(modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config), role),
+          () => state.taskBudget,
+        );
+        return { ...wrapped, close: closeLeased };
+      }
+      const cacheSlot = `${role}:${JSON.stringify(gen ?? null)}`;
+      const resolveCachedEntry = (): { key: string; instance: HostProvider; inFlight: number; retired: boolean } => {
+        const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+        const nextKey = JSON.stringify({ role, model: configuredModel, gen: gen ?? null });
+        const existing = roleProviderCache.get(cacheSlot);
+        if (existing === undefined || existing.key !== nextKey) {
+          const next = resolveHostRoleProvider({ ...state.environment.config, model: configuredModel }, role, gen);
+          const entry = { key: nextKey, instance: next, inFlight: 0, retired: false };
+          roleProviderCache.set(cacheSlot, entry);
+          if (existing !== undefined) {
+            existing.retired = true;
+            if (existing.inFlight === 0) existing.instance.close?.();
+          }
+          return entry;
+        }
+        return existing;
+      };
+      const resolveCached = (): HostProvider => resolveCachedEntry().instance;
+      const closeCached = (): void => {
+        roleProviderClosers.delete(closeCached);
+        const existing = roleProviderCache.get(cacheSlot);
+        if (existing !== undefined) {
+          existing.retired = true;
+          roleProviderCache.delete(cacheSlot);
+          if (existing.inFlight === 0) existing.instance.close?.();
+        }
+      };
+      roleProviderClosers.add(closeCached);
+      const wrapped = currentProvider(
+        resolveCached,
+        () => authorizeRoleModel(modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config), role),
+        () => state.taskBudget,
+      );
+      if (role === 'reviewer') {
+        return {
+          ...wrapped,
+          withGeneration: (extraGen) => guardedRoleProvider(role, { ...(gen ?? {}), ...extraGen }, modelOverride),
+          async *stream(request, options) {
+            const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+            authorizeRoleModel(configuredModel, role);
+            const entry = resolveCachedEntry();
+            if (entry.inFlight === 0) {
+              entry.inFlight += 1;
+              try {
+                yield* entry.instance.stream(request, options);
+              } finally {
+                entry.inFlight -= 1;
+                if (entry.retired && entry.inFlight === 0) entry.instance.close?.();
+              }
+              return;
+            }
+            const overflow = resolveHostRoleProvider({ ...state.environment.config, model: configuredModel }, role, gen);
+            const closeOverflow = (): void => {
+              roleProviderClosers.delete(closeOverflow);
+              overflow.close?.();
+            };
+            roleProviderClosers.add(closeOverflow);
+            try {
+              yield* overflow.stream(request, options);
+            } finally {
+              closeOverflow();
+            }
+          },
+          close: closeCached,
+        };
+      }
+      return { ...wrapped, close: closeCached };
+    };
+    // 调用时解析生成设置，让循环、压缩和派生执行都能读取会话的最新配置。
+    const live = currentProvider(() => state.generation.provider, () => {
+      authorizeRoleModel(state.generation.model ?? {}, 'primary', state.generation.explicit === true);
     }, () => state.taskBudget);
     let recoveredPolicyState: PolicyState | undefined;
     await session.acquire();
@@ -1608,24 +1971,27 @@ export function createHost({
       }
       const saved = events.filter((event) => event.kind === 'sessionGeneration' || event.kind === 'modelSelection').at(-1);
       if (saved !== undefined) {
-        const baseModel = { ...(env.generation?.model ?? modelConfigOf(config)) };
+        const baseModel = { ...(env.generation?.model ?? modelConfigOf(env.config)) };
         const selection = generationSelectionOf(saved);
         const model = selection === undefined ? baseModel : { ...baseModel, selection };
         // 续开记录只持久化显式输出预算；上限由当前 Grant 重新派生，避免旧记录绕过新上限。
         const options = withOutputCeiling(generationOptionsOf(saved), grant?.maxOutputTokens);
-        state.generation = { provider: resolveHostProvider({ ...config, model }, options), model, explicit: selection !== undefined, options };
+        const resolved = selection === undefined
+          ? resolveHostRoleProvider({ ...env.config, model }, 'primary', options)
+          : resolveHostProvider({ ...env.config, model }, options);
+        state.generation = { provider: resolved, model, explicit: selection !== undefined, options };
       } else {
         const previous = events.filter((event) => event.kind === 'modelSelection').at(-1);
         if (previous !== undefined) {
           const selection = modelSelection({ provider: previous.provider, model: previous.model });
-          const model = { ...(env.generation?.model ?? modelConfigOf(config)), selection };
+          const model = { ...(env.generation?.model ?? modelConfigOf(env.config)), selection };
           const options = withOutputCeiling({}, grant?.maxOutputTokens);
-          state.generation = { provider: resolveHostProvider({ ...config, model }, options), model, explicit: true, options };
+          state.generation = { provider: resolveHostProvider({ ...env.config, model }, options), model, explicit: true, options };
         } else if (grant?.maxOutputTokens !== undefined && env.generation !== undefined) {
           // 续开记录没有显式选择时沿用 Host 的默认生成设置，但仍需套上当前 Grant 的预算上限。
           const model = env.generation.model;
           const options = withOutputCeiling(env.generation.options, grant.maxOutputTokens);
-          state.generation = { provider: resolveHostProvider({ ...config, model }, options), model, options };
+          state.generation = { provider: resolveHostRoleProvider({ ...env.config, model }, 'primary', options), model, options };
         }
       }
     } else {
@@ -1663,6 +2029,7 @@ export function createHost({
     const review = createSessionReview({
       id, projectRoot: env.projectRoot, config, trustedConfig: trustedReviewConfig, configuredRules: policy?.rules,
       session, state, workspaceTrusted, logger, initialGrant: captureGrant,
+      resolveRoleProvider: (role, gen, model) => guardedRoleProvider(role, gen, model),
       refreshGrant: agentControl === undefined ? undefined : activeDelegation,
     });
     if (review !== undefined) state.reviewer = review.reviewer;
@@ -1841,6 +2208,38 @@ export function createHost({
       config,
       fileWriteQueue,
       provider: live,
+      modelConfig: () => state.generation.model ?? modelConfigOf(config),
+      resolveRoleProvider: (role, gen) => guardedRoleProvider(role, gen),
+      ...(sqlite === undefined ? {} : {
+        onModelUsage: (request, events, meta) => {
+          const usage = usageEvent({ system: request.system, tools: Array.isArray(request.tools) ? request.tools : [], messages: [...request.messages] }, [...events], meta.purpose, { unknownWhenUnreported: true });
+          if (usage === null) return;
+          const targetSessionId = meta.sessionId ?? id;
+          const { prefixHash, toolsHash } = prefixDigestOf(staticSystemPrefixOf(request.system), Array.isArray(request.tools) ? request.tools : []);
+          const { headHash: historyHeadHash, prefixHashes: historyPrefixHashes } = stableSubagentHistoryHash(targetSessionId, request.messages);
+          try {
+            recordCacheLedgerEntry(sqlite, {
+              sessionId: targetSessionId,
+              ...(meta.runId === undefined ? {} : { runId: meta.runId }),
+              ...(meta.seq === undefined ? {} : { seq: meta.seq }),
+              purpose: usage.purpose,
+              provider: meta.providerName ?? state.generation.provider.name ?? 'unknown',
+              model: meta.modelName ?? state.generation.provider.model ?? 'unknown',
+              prefixHash,
+              toolsHash,
+              historyHeadHash,
+              historyPrefixHashes,
+              inputTokens: usage.input,
+              hitInputTokens: usage.cache?.hitInputTokens ?? null,
+              missInputTokens: usage.cache?.missInputTokens ?? null,
+              creationInputTokens: usage.cache?.creationInputTokens ?? null,
+              outputTokens: usage.output,
+            });
+          } catch (error) {
+            logger?.error?.('subagent cache ledger write failed', { sessionId: targetSessionId, detail: errorMessage(error) });
+          }
+        },
+      }),
       chain,
       prompt,
       directory,
@@ -1963,9 +2362,23 @@ export function createHost({
       ask: interactive === false ? undefined : interactions.askQuestion,
       supportsImages: () => live.imageInput === true,
       compaction: () => state.compaction ?? null,
+      ...(sqlite === undefined ? {} : { sqlite }),
+      memoryConfig: memoryConfigOf(env.config),
+      currentPermission: () => state.permission,
+      cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
+        totalRequests: 0,
+        totalInputTokens: 0,
+        totalHitInputTokens: 0,
+        averageHitRate: null,
+        latestAttribution: null,
+        attributions: { initial: 0, healthy: 0, model_changed: 0, prefix_changed: 0, tools_changed: 0, history_rewritten: 0, upstream_miss: 0, unreported: 0 },
+      },
     });
     cleanup.push(() => assembly.dispose());
     await installSessionPrompt(prompt, env.projectRoot, config.instructions, skills);
+    if (sqlite !== undefined) {
+      cleanup.push(mountMemoryIndexFragment(prompt, sqlite, workspaceIdentity(env.projectRoot), memoryConfigOf(env.config)));
+    }
     const installedExtensions = await installSessionExtensions(kernel, extensions, state.permission, fragments, state.listeners, logger);
     extensionHookRegistry = installedExtensions.hooks;
     cleanup.push(() => installedExtensions.dispose());
@@ -2013,14 +2426,20 @@ export function createHost({
     if (initial?.persistLoopIterations === true && initial.loopIterations !== undefined) {
       await session.append({ kind: 'sessionLoopIterations', ignorable: true, iterations: initial.loopIterations });
     }
-    const { rebuild: rebuildCompaction, loop: loopCompaction } = createSessionCompaction({
-      config, provider: live, state, session, directory, id, logger,
+    const { rebuild: rebuildCompaction, loop: loopCompaction, cacheHealth } = createSessionCompaction({
+      config: env.config, provider: live, state, session, directory, id, logger,
       createCompactionImpl: compactionService.createCompaction,
+      resolveRoleProvider: (role, gen, model) => guardedRoleProvider(role, gen, model),
+      autoMergeOldBlocks: compactionAutoMergeOf(env.config),
+      ...(sqlite === undefined ? {} : { sqlite }),
+      telemetryModel: () => ({ provider: state.generation.provider.name,
+        ...(state.generation.provider.model === null ? {} : { model: state.generation.provider.model }) }),
       requestPrefix: () => ({ system: prompt.render(), tools: kernel.manifest() }),
       reportProgress(event) {
         if (state.progressId !== undefined) observeLoopProgress(state as HostSessionState, connection, state.progressId, event);
       },
     });
+    cacheHealthBySession.set(state, cacheHealth);
     const compaction = rebuildCompaction(state.generation.model ?? {});
     const loop = createLoop({
       kernel,
@@ -2222,7 +2641,31 @@ export function createHost({
                     status: 'invalid', schemaDigest: contract.digest,
                     errors: ['The run ended before a valid structured result was submitted.'],
                   }, summary, evidenceOptions);
-              return await publishRunResult(session.directory, workspaceIdentity(state.environment.projectRoot), state.id, runId, result);
+              const receipt = await publishRunResult(session.directory, workspaceIdentity(state.environment.projectRoot), state.id, runId, result);
+              const envMemory = memoryConfigOf(state.environment.config);
+              if (status === 'completed' && envMemory.enabled && typeof memoryService.scheduleExtraction === 'function') {
+                try {
+                  const events = await session.read();
+                  memoryService.scheduleExtraction({
+                    sessionId: state.id,
+                    workspaceIdentity: workspaceIdentity(state.environment.projectRoot),
+                    events,
+                    ephemeral: state.operationOnly === true,
+                    isOperationSession: state.operationOnly === true,
+                    memoryConfig: envMemory,
+                  });
+                } catch (scheduleError) {
+                  const code = errorCode(scheduleError) ?? 'memory_extraction_schedule_failed';
+                  const detail = errorMessage(scheduleError);
+                  logger?.error?.('memory extraction scheduling failed', { sessionId: state.id, runId, code, detail });
+                  try {
+                    await session.append({ kind: 'streamDiagnostic', ignorable: true, code });
+                  } catch (diagError) {
+                    logger?.error?.('memory extraction diagnostic append failed', { sessionId: state.id, runId, code: errorCode(diagError) ?? 'diagnostic_append_failed' });
+                  }
+                }
+              }
+              return receipt;
             },
           }),
           onProgress: options.onProgress,
@@ -2508,18 +2951,32 @@ export function createHost({
     }
     const ceiling = (await activeDelegation())?.maxOutputTokens;
     const generationOptions = withOutputCeiling(options, ceiling);
-    const provider = resolveHostProvider({ ...state.environment.config, model }, generationOptions);
+    const provider = explicit
+      ? resolveHostProvider({ ...state.environment.config, model }, generationOptions)
+      : resolveHostRoleProvider({ ...state.environment.config, model }, 'primary', generationOptions);
     const generation: SessionGeneration = { provider, model, ...(explicit ? { explicit: true } : {}), options: generationOptions };
     const before = JSON.stringify({ model: previous.model, explicit: previous.explicit === true, options: previous.options });
     const after = JSON.stringify({ model, explicit, options: generationOptions });
-    if (before === after) return { ...(await sessionConfiguration(state, bridge)), applies: 'unchanged' };
-    const compaction = state.running === undefined ? state.rebuildCompaction(model, generationOptions) : undefined;
+    if (before === after) {
+      closeOwnedProvider(provider, [state.environment.generation?.provider, state.environment.provider, previous.provider]);
+      return { ...(await sessionConfiguration(state, bridge)), applies: 'unchanged' };
+    }
+    const compaction = state.running === undefined ? state.rebuildCompaction(model, generationOptions, explicit) : undefined;
     await state.session.append(sessionGenerationEvent(generation));
     if (state.running === undefined) {
+      const previousProvider = state.generation.provider;
+      const previousPending = state.pendingGeneration?.provider;
       state.generation = generation;
       state.pendingGeneration = undefined;
+      const shared = [state.environment.generation?.provider, state.environment.provider, provider];
+      closeOwnedProvider(previousProvider, shared);
+      closeOwnedProvider(previousPending, shared);
       state.compaction = compaction ?? null;
-    } else state.pendingGeneration = generation;
+    } else {
+      const previousPending = state.pendingGeneration?.provider;
+      state.pendingGeneration = generation;
+      closeOwnedProvider(previousPending, [state.environment.generation?.provider, state.environment.provider, provider]);
+    }
     return { ...(await sessionConfiguration(state, bridge)), applies: state.running === undefined ? 'now' : 'next_round' };
   }
 
@@ -2532,11 +2989,12 @@ export function createHost({
     confirmPartialWorkspaceWrite: unknown,
     confirmWorkspaceTrust: unknown,
     bridge: boolean,
+    trust: ControlTrust = controlTrust,
   ): Promise<Record<string, unknown>> {
     const grant = await activeDelegation();
     // 权限变更是可信 UI、经过认证的桥连接或 Grant operator 的能力；普通 MCP 客户端不接受。
-    if (!maySetPermission(controlTrust, bridge)) {
-      if (controlTrust.agentControl === undefined) throw new KernelError('permission_control_unavailable');
+    if (!maySetPermission(trust, bridge)) {
+      if (trust.agentControl === undefined) throw new KernelError('permission_control_unavailable');
       throw new KernelError('agent_control_operator_required');
     }
     if (state.permissionChanging) throw new KernelError('permission_change_in_progress', { detail: state.id });
@@ -2574,7 +3032,7 @@ export function createHost({
       && !confirmedPartialWorkspaceWrite) {
       throw new KernelError('permission_partial_sandbox_confirmation_required');
     }
-    if (confirmWorkspaceTrust === true) requireTrustedUi('workspace-trust', controlTrust);
+    if (confirmWorkspaceTrust === true) requireTrustedUi('workspace-trust', trust);
     if (confirmWorkspaceTrust === true && !state.permission.workspaceTrusted) {
       await setTrusted(state.environment.projectRoot, true);
     }
@@ -2765,10 +3223,14 @@ export function createHost({
       // 身份与作用域只由 Host 所在的可信通道决定；连接上的桥标记由认证后端设置。
       // 进程内直接调用 Host（插件清理测试、Host 自身）没有通道对象，视作“非桥”。
       const bridge = connection !== undefined && connection[TRUSTED_AGENT_CONTROL_ORIGIN] === true;
+      const connectionTrust = connection?.[HOST_CONNECTION_TRUST];
+      const effectiveTrust: ControlTrust = connectionTrust === undefined
+        ? controlTrust
+        : { ...controlTrust, permissionControl: controlTrust.permissionControl && connectionTrust.permissionControl };
       const controllerScope = controllerScopeOf(grant?.id);
-      const runScopes = runScopesOf(controlTrust, bridge, controllerScope);
+      const runScopes = runScopesOf(effectiveTrust, bridge, controllerScope);
       const requireProjectFileAccess = async (state: HostSessionState, writing = false): Promise<void> => {
-        if (controlTrust.permissionControl) return;
+        if (effectiveTrust.permissionControl) return;
         const activeGrant = await activeDelegation();
         if (!bridge || activeGrant === undefined || state.managedGrantId !== activeGrant.id) {
           throw new KernelError('project_files_control_unavailable');
@@ -2802,7 +3264,7 @@ export function createHost({
           if (operation === undefined || state.operationOnly !== true || state.operationId !== runId) {
             throw new KernelError('run_not_found');
           }
-          requireTrustedUi('operation-run', controlTrust);
+          requireTrustedUi('operation-run', effectiveTrust);
         }
         assertVisibleRunScope(scope);
         if (grant !== undefined) assertGrantSessionScope(grant, state);
@@ -2811,7 +3273,7 @@ export function createHost({
       // 方法级准入只在分派前判定一次：Operation Session 能做什么（capabilities.ts）与
       // 哪些方法整方法要求可信本地 UI（entry.ts）各自只有一份声明，业务分支不再重复。
       const targeted = sessionId === '' ? undefined : sessions.get(sessionId);
-      admitEntry({ method: message.method, trust: controlTrust, operationSession: targeted?.operationOnly === true });
+      admitEntry({ method: message.method, trust: effectiveTrust, operationSession: targeted?.operationOnly === true });
 
       switch (message.method) {
         case 'workspace.trust': {
@@ -2833,7 +3295,7 @@ export function createHost({
         case 'session.create':
         case 'session.open':
         case 'session.close':
-          return await sessionLifecycle(message.method, sessionId, message.params, connection, grant);
+          return await sessionLifecycle(message.method, sessionId, message.params, connection, grant, effectiveTrust);
         case 'session.side.create': {
           const source = open(sessionId);
           if (source.operationOnly === true) throw new KernelError('side_session_source_invalid');
@@ -3021,9 +3483,9 @@ export function createHost({
         case 'run.submit':
           return await submitRun(message.method, sessionId, message.params, {
             controllerScope,
-            canRecordHuman: mayRecordHumanRun(controlTrust, bridge),
+            canRecordHuman: mayRecordHumanRun(effectiveTrust, bridge),
             authorize(state) { if (grant !== undefined) assertGrantSessionScope(grant, state); },
-            provenance: (origin, scope) => runProvenanceOf(controlTrust, bridge, origin, scope),
+            provenance: (origin, scope) => runProvenanceOf(effectiveTrust, bridge, origin, scope),
             execute: (state, input, origin, delegation, run, onAccepted) =>
               executeRun(state, input, origin, delegation, run, connection, onAccepted),
             waitForPersisted: (runId, origin) => host.handle({ method: 'run.wait', params: { sessionId, runId, origin } }, connection),
@@ -3059,7 +3521,7 @@ export function createHost({
           }
           const artifactKey = requiredString(message.params.artifactKey, 'artifactKey');
           if (message.method === 'artifact.preview') return await previewArtifact(scope, {}, artifactKey);
-          if (message.method === 'artifact.resolve') return await resolveArtifact(scope, {}, artifactKey, controlTrust);
+          if (message.method === 'artifact.resolve') return await resolveArtifact(scope, {}, artifactKey, effectiveTrust);
           return await inspectArtifact(scope, {}, artifactKey);
         }
         case 'run.wait':
@@ -3079,7 +3541,7 @@ export function createHost({
               advanceRunInputRevision(state, runId);
               return settleRunAsks(state, runId);
             },
-            source: runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge)),
+            source: runOriginOf(undefined, 'human', mayRecordHumanRun(effectiveTrust, bridge)),
             scopes: runScopes,
           });
         case 'operation.start': {
@@ -3182,7 +3644,7 @@ export function createHost({
             requireParent: (parentRunId) => requireRunReference(state, parentRunId),
             assertPresetScope() { if (grant !== undefined) assertGrantSessionScope(grant, state); },
             settleAsks: (runId) => settleRunAsks(state, runId),
-            source: runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge)),
+            source: runOriginOf(undefined, 'human', mayRecordHumanRun(effectiveTrust, bridge)),
             logger,
           });
         }
@@ -3205,6 +3667,7 @@ export function createHost({
             message.params.confirmPartialWorkspaceWrite,
             message.params.confirmWorkspaceTrust,
             bridge,
+            effectiveTrust,
           ));
         }
         case 'mode.set': {
@@ -3248,8 +3711,67 @@ export function createHost({
             state.compaction?.resetDiagnostics();
             return configureRequestDiagnostics(state.requestDiagnostics, false);
           }
-          if (action === 'read') return requestDiagnosticSnapshot(state.requestDiagnostics);
+          if (action === 'read') {
+            const readHealth = cacheHealthBySession.get(state);
+            const snapshot = requestDiagnosticSnapshot(state.requestDiagnostics);
+            return readHealth === undefined ? snapshot : { ...snapshot, cacheHealth: readHealth() };
+          }
           throw new KernelError('protocol_args_invalid');
+        }
+        case 'memory.list': {
+          const env = await environmentFor(message.params.projectRoot);
+          const cfg = memoryConfigOf(env.config);
+          if (!cfg.enabled || sqlite === undefined) return { enabled: cfg.enabled, items: [] };
+          const scope = typeof message.params.scope === 'string' && message.params.scope.trim() !== ''
+            ? message.params.scope.trim()
+            : workspaceIdentity(env.projectRoot);
+          const query = typeof message.params.query === 'string' ? message.params.query : undefined;
+          const limit = typeof message.params.limit === 'number' && Number.isSafeInteger(message.params.limit)
+            ? message.params.limit
+            : undefined;
+          return {
+            enabled: true,
+            items: listMemoryItems(sqlite, {
+              scope,
+              ...(query === undefined ? {} : { query }),
+              ...(limit === undefined ? {} : { limit }),
+            }),
+          };
+        }
+        case 'memory.forget': {
+          const env = await environmentFor(message.params.projectRoot);
+          const cfg = memoryConfigOf(env.config);
+          if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
+          const scope = requiredString(message.params.scope, 'scope');
+          const slug = requiredString(message.params.slug, 'slug');
+          return await forgetMemoryItem({ db: sqlite, scope, slug });
+        }
+        case 'memory.consolidate': {
+          const env = await environmentFor(message.params.projectRoot);
+          const cfg = memoryConfigOf(env.config);
+          if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
+          const { effectiveModel } = authorizeMemoryProvider(env);
+          const providerForConsolidate = resolveHostRoleProvider({ ...env.config, model: effectiveModel }, 'memory');
+          if (providerForConsolidate.pending) {
+            providerForConsolidate.close?.();
+            throw new KernelError('host_model_config_missing', { detail: 'memory consolidation model provider is pending' });
+          }
+          try {
+            return await consolidateMemories({
+              db: sqlite,
+              config: cfg,
+              provider: providerForConsolidate,
+              onUsage: async (usage) => {
+                logger?.log?.('memory consolidation usage', {
+                  purpose: usage.purpose,
+                  input: usage.input,
+                  output: usage.output,
+                });
+              },
+            });
+          } finally {
+            providerForConsolidate.close?.();
+          }
         }
         case 'status.get': {
           const state = open(sessionId);
@@ -3480,13 +4002,25 @@ export function createHost({
               throw error;
             }
           }
-          const frames = events
+          const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
+          const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : undefined;
+          const allFrames = events
             .map((event, idx) => ({
               cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
               kind: 'event',
               payload: event as unknown as Record<string, unknown>,
             }))
-            .filter((frame) => frame.cursor > afterCursor);
+            .filter((frame) => {
+              if (afterEventSeq !== undefined) {
+                const evSeq = typeof frame.payload.seq === 'number' ? frame.payload.seq : frame.cursor - 1;
+                return evSeq > afterEventSeq;
+              }
+              return frame.cursor > afterCursor;
+            });
+          const frames = limit === undefined ? allFrames : allFrames.slice(0, limit);
+          const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
+            ? (frames[frames.length - 1]!.payload.seq as number)
+            : (afterEventSeq ?? null);
           const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           const pendingInteractions = durable === undefined
             ? []
@@ -3510,7 +4044,8 @@ export function createHost({
             sessionId: sid,
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
-            truncated: false,
+            truncated: allFrames.length > frames.length,
+            nextEventSeq: lastSeq,
             activeRunId: sessionState?.activeRunId ?? null,
             pendingInteractions,
             provisionalOutput,
@@ -3521,6 +4056,7 @@ export function createHost({
         case 'session.replay': {
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
+          const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
           const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : 100;
           const sessionState = sessions.get(sid);
           const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
@@ -3540,8 +4076,17 @@ export function createHost({
               kind: 'event',
               payload: event as unknown as Record<string, unknown>,
             }))
-            .filter((frame) => frame.cursor > afterCursor);
+            .filter((frame) => {
+              if (afterEventSeq !== undefined) {
+                const evSeq = typeof frame.payload.seq === 'number' ? frame.payload.seq : frame.cursor - 1;
+                return evSeq > afterEventSeq;
+              }
+              return frame.cursor > afterCursor;
+            });
           const frames = allAfter.slice(0, limit);
+          const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
+            ? (frames[frames.length - 1]!.payload.seq as number)
+            : (afterEventSeq ?? null);
           const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           let persistedCursor: number | undefined;
           if (sqlite !== undefined) {
@@ -3553,6 +4098,7 @@ export function createHost({
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
             truncated: allAfter.length > frames.length,
+            nextEventSeq: lastSeq,
             ...(persistedCursor === undefined ? {} : { persistedCursor }),
           };
         }
@@ -3570,51 +4116,86 @@ export function createHost({
           const reloader = reloaderFor(env);
           const result = await reloader.reload(async () => {
             const stagedScope = runtime.createChild('workspace');
+            const stagedSessionProviders = new Map<HostSessionState, HostProvider>();
             try {
-              const nextEnv = loadEnvironment !== undefined
+              const rawNextEnv = loadEnvironment !== undefined
                 ? prepareEnvironment(await loadEnvironment(env.projectRoot))
-                : {
-                    ...env,
-                    provider: resolveHostProvider(env.config, env.generation?.options),
-                  };
+                : { ...env };
+              const nextModel = isRecord(rawNextEnv.config.model) ? rawNextEnv.config.model : {};
+              const routedPrimary = hasRoleRoute(nextModel, 'primary')
+                ? resolveHostRoleProvider({ ...rawNextEnv.config, model: nextModel }, 'primary', rawNextEnv.generation?.options)
+                : rawNextEnv.provider;
+              const nextEnv: ProjectEnvironment = {
+                ...rawNextEnv,
+                provider: routedPrimary,
+                generation: { provider: routedPrimary, model: nextModel, options: {} },
+              };
+              // Pre-validate every non-explicit session's provider against the candidate environment before commit.
+              for (const state of sessions.values()) {
+                if (state.environment !== env) continue;
+                const own = state.pendingGeneration ?? state.generation;
+                if (own.explicit === true) continue;
+                const stagedProvider = nextEnv.provider.pending
+                  ? nextEnv.provider
+                  : nextEnv.provider.withGeneration(state.generation.options);
+                stagedSessionProviders.set(state, stagedProvider);
+              }
               const inspection = buildProfileInspection(nextEnv);
               stagedScope.register(MODEL_SERVICE, {
                 resolveProvider: (cfg, gen) => resolveHostProvider(cfg, gen as HostGenerationOptions) as RuntimeModelProvider,
+                resolveRoleProvider: (cfg, role, gen) => resolveHostRoleProvider(cfg, role, gen as HostGenerationOptions) as RuntimeModelProvider,
                 discoverModels,
               });
               return {
-                value: { inspection, environment: nextEnv },
+                value: { inspection, environment: nextEnv, stagedSessionProviders },
                 digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
                 dispose() {
+                  for (const sp of stagedSessionProviders.values()) {
+                    closeOwnedProvider(sp, [env.provider, nextEnv.provider]);
+                  }
+                  closeOwnedProvider(nextEnv.provider, [env.provider]);
                   stagedScope.dispose();
                 },
               };
             } catch (error) {
+              for (const sp of stagedSessionProviders.values()) {
+                closeOwnedProvider(sp, [env.provider]);
+              }
               stagedScope.dispose();
               throw error;
             }
           }, timeoutMs === undefined ? undefined : { timeoutMs });
           if (result.ok) {
             const committed = result.value;
+            const previousEnvProvider = env.generation?.provider ?? env.provider;
             const nextEnv = committed.environment;
             const nextModel = isRecord(nextEnv.config.model) ? nextEnv.config.model : {};
-            nextEnv.generation = { provider: nextEnv.provider, model: nextModel, options: {} };
             environments.set(env.projectRoot, nextEnv);
             if (defaultEnvironment === env) defaultEnvironment = nextEnv;
             for (const state of sessions.values()) {
               if (state.environment !== env) continue;
+              // Always migrate the session's workspace environment pointer, including explicit-model sessions.
+              state.environment = nextEnv;
               const own = state.pendingGeneration ?? state.generation;
               if (own.explicit === true) continue;
-              const sessionProvider = nextEnv.provider.withGeneration(state.generation.options);
+              const sessionProvider = committed.stagedSessionProviders?.get(state)
+                ?? (nextEnv.provider.pending ? nextEnv.provider : nextEnv.provider.withGeneration(state.generation.options));
               const nextGen: SessionGeneration = { provider: sessionProvider, model: nextModel, options: state.generation.options };
               if (state.running === undefined) {
+                const previousProvider = state.generation.provider;
+                const previousPending = state.pendingGeneration?.provider;
                 state.generation = nextGen;
                 state.pendingGeneration = undefined;
+                closeOwnedProvider(previousProvider);
+                closeOwnedProvider(previousPending);
                 state.compaction = state.rebuildCompaction(nextModel);
               } else {
+                const previousPending = state.pendingGeneration?.provider;
                 state.pendingGeneration = nextGen;
+                closeOwnedProvider(previousPending);
               }
             }
+            closeOwnedProvider(previousEnvProvider);
             connection.notify({
               notify: 'runtime.reloaded',
               version: result.version,
@@ -3677,6 +4258,11 @@ export function createHost({
       }
       closing = (async () => {
         const failures = [];
+        unregisterMemoryWake?.();
+        memoryAbortController.abort();
+        if (memoryDrainPromise !== undefined) {
+          await settleWithin(memoryDrainPromise, SETTLE_GRACE_MS);
+        }
         await Promise.allSettled([...building]);
         const opened = [...sessions.values()];
         for (const state of opened) state.running?.abort();
@@ -3693,6 +4279,18 @@ export function createHost({
         finiteCheckContexts.clear();
         sessions.clear();
         pendingApprovalDetails.clear();
+        subagentHistoryBySession.clear();
+        const envProvidersToClose = new Set<HostProvider>();
+        for (const env of environments.values()) {
+          if (env.generation?.provider !== undefined) envProvidersToClose.add(env.generation.provider);
+          envProvidersToClose.add(env.provider);
+        }
+        if (defaultEnvironment.generation?.provider !== undefined) envProvidersToClose.add(defaultEnvironment.generation.provider);
+        envProvidersToClose.add(defaultEnvironment.provider);
+        environments.clear();
+        for (const candidate of envProvidersToClose) {
+          closeOwnedProvider(candidate, [provider], { excludeDefaultEnvironment: true });
+        }
         await telemetry.shutdown().catch(() => {});
         for (const reloader of profileReloaders.values()) {
           await reloader.dispose().catch((error) => { failures.push(error); });
@@ -3709,7 +4307,7 @@ export function createHost({
 }
 
 // Electron Main 和脚本使用的标准输入输出传输层；双方每行交换一个 JSON 帧。
-export function serveHost({ input = process.stdin, output = process.stdout, config, ...rest }: HostOptions & { input?: Readable; output?: Writable }): Host {
+export function serveHost({ input = process.stdin, output = process.stdout, onClose, config, ...rest }: HostOptions & { input?: Readable; output?: Writable; onClose?: () => void | Promise<void> }): Host {
   const host = createHost({ config, ...rest });
   const connection = createConnection({
     input,
@@ -3717,7 +4315,11 @@ export function serveHost({ input = process.stdin, output = process.stdout, conf
     // 格式错误的帧属于连接错误，不是某个请求失败；将错误交给客户端决定是否重连。
     onFault: (error) => connection.notify({ notify: 'fault', code: errorCode(error), detail: errorDetail(error) }),
     onClose: () => {
-      void host.release().catch((error: unknown) => rest.logger?.error?.('host release failed', { code: errorCode(error), detail: errorMessage(error) }));
+      void host.release()
+        .catch((error: unknown) => rest.logger?.error?.('host release failed', { code: errorCode(error), detail: errorMessage(error) }))
+        .finally(() => {
+          void Promise.resolve(onClose?.()).catch((error: unknown) => rest.logger?.error?.('host close callback failed', { code: errorCode(error), detail: errorMessage(error) }));
+        });
     },
   });
   connection.onRequest((message) => host.handle(message, connection));

@@ -6,6 +6,7 @@ import { loadMode } from '../../kernel/modes.js';
 import { adoptForSessionDirectory } from '../../session/adopt.js';
 import { sessionDirectories } from '../../session/list.js';
 import type { DelegationGrant } from '../agent-control.js';
+import type { ControlTrust } from '../capabilities.js';
 import { requiredString, type HostMethodParams } from '../protocol.js';
 import type { HostClientConnection, HostSessionState, InitialSessionSettings, ProjectEnvironment } from '../types.js';
 
@@ -20,7 +21,7 @@ interface LifecycleContext<Environment extends LifecycleEnvironment, State exten
   opened(id: string): State | undefined;
   open(id: string): State;
   recordPathOf(id: string, environment: Environment): string;
-  initialSettings(env: Environment, params: HostMethodParams, grant: DelegationGrant | undefined): Promise<InitialSessionSettings>;
+  initialSettings(env: Environment, params: HostMethodParams, grant: DelegationGrant | undefined, trust: ControlTrust): Promise<InitialSessionSettings>;
   build(id: string, connection: HostClientConnection, recover: boolean, mode: string | undefined,
     env: Environment, origin?: 'explicit' | 'default', initial?: InitialSessionSettings): Promise<{ sessionId: string }>;
   noteWorkspace(env: Environment): Promise<void>;
@@ -62,7 +63,7 @@ async function requireExistingRecord(path: string, sessionId: string, env: Lifec
 export function createSessionLifecycle<Environment extends LifecycleEnvironment, State extends LifecycleSession<Environment>>(
   context: LifecycleContext<Environment, State>,
 ) {
-  return async (method: LifecycleMethod, sessionId: string, params: HostMethodParams, connection: HostClientConnection, grant?: DelegationGrant) => {
+  return async (method: LifecycleMethod, sessionId: string, params: HostMethodParams, connection: HostClientConnection, grant?: DelegationGrant, trust?: ControlTrust) => {
     if (method === 'session.close') {
       const state = context.opened(sessionId);
       if (state === undefined) throw new KernelError('session_not_open', { detail: sessionId });
@@ -81,7 +82,7 @@ export function createSessionLifecycle<Environment extends LifecycleEnvironment,
         throw new KernelError('workspace_origin_unknown', { detail: `${origin}; the call takes 'explicit' or 'default', or nothing at all` });
       }
       const env = await context.environmentFor(projectRoot);
-      const initial = await context.initialSettings(env, params, grant);
+      const initial = await context.initialSettings(env, params, grant, trust ?? { permissionControl: false });
       const created = await context.build(id, connection, false, undefined, env,
         origin ?? (projectRoot === undefined ? 'default' : 'explicit'), initial);
       if (grant !== undefined) await context.recordGrantUsed(grant);

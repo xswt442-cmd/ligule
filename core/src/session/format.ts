@@ -93,7 +93,7 @@ const WRITTEN_KINDS = [
   'session', 'user', 'reasoning', 'assistant', 'tool', 'mode', 'usage', 'turn', 'label', 'turnContext', 'modelSelection',
   'sessionGeneration', 'sessionLoopIterations', 'sessionPermission', 'sessionPolicy', 'sessionMcpTrust', 'sessionPolicyRule',
   'compaction', 'todoWrite', 'image', 'screenCapture', 'policyReview', 'runInput', 'execution', 'workspaceFileChange',
-  'toolActivity', 'check', 'subrunStarted', 'operationStarted', 'operationFinished', 'sideSessionStarted', 'sideSessionOrigin',
+  'toolActivity', 'check', 'subrunStarted', 'subrunRecovered', 'operationStarted', 'operationFinished', 'sideSessionStarted', 'sideSessionOrigin',
   'viewRequest', 'viewRequestDelivered', 'viewRequestUnavailable', 'viewRequestOpened', 'viewRequestDismissed',
 ];
 
@@ -299,6 +299,13 @@ export function parseSessionEvents(objects: SessionEvent[]): SessionRecord {
         })) {
         throw new KernelRuntimeError('session_workspace_file_change_invalid');
       }
+    }
+    if (kind === 'subrunRecovered') {
+      if (event.ignorable !== true || typeof event.taskId !== 'string' || event.taskId === '') {
+        throw new KernelRuntimeError('session_subrun_recovered_invalid');
+      }
+      events.push(event);
+      continue;
     }
     if (kind === 'subrunStarted') {
       // Host-started child Runs need a durable navigation link; this fact is display-only and remains outside model projection.
@@ -605,7 +612,8 @@ export function parseSessionEvents(objects: SessionEvent[]): SessionRecord {
       }
     }
     if (kind === 'usage' && event.purpose !== undefined
-      && event.purpose !== 'agent' && event.purpose !== 'reviewer') {
+      && event.purpose !== 'agent' && event.purpose !== 'reviewer'
+      && event.purpose !== 'compaction' && event.purpose !== 'memory' && event.purpose !== 'subagent') {
       // 用途决定这条用量记在主 Agent 还是复审账上；无法解释的用途必须拒绝，不能猜。
       throw new KernelRuntimeError('session_usage_event_invalid');
     }

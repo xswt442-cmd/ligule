@@ -31,29 +31,31 @@ test('durable turn task tracks phases, external tools never replay, and abort ca
   });
   engine.start(subrun.taskId);
 
-  // Crash recovery marks dispatched external tool as unknown without replaying it.
-  const summary = engine.resume();
+  // Crash recovery on a reopened engine marks dispatched external tool as unknown without replaying it.
+  engine.close();
+  const engine2 = createDurableEngine({ db });
+  const summary = engine2.resume();
   assert.equal(summary.unknownOutcomeTaskIds.length, 1);
-  const toolTask = engine.get(summary.unknownOutcomeTaskIds[0]);
+  const toolTask = engine2.get(summary.unknownOutcomeTaskIds[0]);
   assert.equal(toolTask?.status, 'failed');
   assert.equal(toolTask?.outcome?.unknown, true);
   assert.equal(toolTask?.outcome?.code, 'tool_outcome_unknown');
 
   // Test cascading abort with a live turn + child subrun.
-  const liveTurn = createDurableTurnTask({ engine, sessionId: 's-1', runId: 'r-live' });
+  const liveTurn = createDurableTurnTask({ engine: engine2, sessionId: 's-1', runId: 'r-live' });
   liveTurn.start();
-  const liveSubrun = engine.submit({
+  const liveSubrun = engine2.submit({
     requestId: 'subrun:s-1:r-live:sub-live',
     sessionId: 's-1',
     parentTaskId: liveTurn.taskId,
     kind: 'subrun',
   });
-  engine.start(liveSubrun.taskId);
+  engine2.start(liveSubrun.taskId);
   liveTurn.abort('user_cancel');
-  assert.equal(engine.get(liveTurn.taskId)?.status, 'aborted');
-  assert.equal(engine.get(liveSubrun.taskId)?.status, 'aborted');
+  assert.equal(engine2.get(liveTurn.taskId)?.status, 'aborted');
+  assert.equal(engine2.get(liveSubrun.taskId)?.status, 'aborted');
 
-  engine.close();
+  engine2.close();
   db.close();
 });
 

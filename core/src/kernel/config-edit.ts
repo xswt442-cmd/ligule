@@ -8,7 +8,7 @@ import { getStaticTOMLValue, parseTOML, traverseNodes, VisitorKeys, type AST } f
 import { isDeepStrictEqual } from 'node:util';
 import { KernelError, KernelRuntimeError } from './error.js';
 import { isPolicyRule, POLICY_MODES, POLICY_SEMANTICS, type PolicyRule } from './policy.js';
-import { modelSelection, modelServices, selectionLiteral, servicesLiteral } from './model-services.js';
+import { MODEL_ROLES, MODEL_SERVICE_APIS, modelSelection, modelServices, routingLiteral, selectionLiteral, servicesLiteral, type ModelRouting } from './model-services.js';
 import { errorCode, isPortableAbsolutePath } from '../shared/guards.js';
 import { withLockedAtomicFile } from '../storage/locked-file.js';
 
@@ -28,18 +28,19 @@ export type WriteRequest = {
 /** 可写配置字段及其文件路径和允许的值类型。 */
 export type EditableField = {
   readonly path: readonly [string, string];
-  readonly kind: 'string' | 'enum' | 'url' | 'envName' | 'rules' | 'services' | 'selection' | 'positiveInteger' | 'boolean' | 'mcpServer';
+  readonly kind: 'string' | 'enum' | 'url' | 'envName' | 'rules' | 'services' | 'selection' | 'routing' | 'positiveInteger' | 'boolean' | 'mcpServer';
   readonly oneOf?: readonly string[];
 };
 
 // Host 维护可写字段白名单；客户端不能指定其他键或文件路径。
 export const EDITABLE: Readonly<Record<string, EditableField>> = {
-  'model.api': { path: ['model', 'api'], kind: 'enum', oneOf: ['messages', 'chat-completions'] },
+  'model.api': { path: ['model', 'api'], kind: 'enum', oneOf: MODEL_SERVICE_APIS },
   'model.model': { path: ['model', 'model'], kind: 'string' },
   'model.baseURL': { path: ['model', 'baseURL'], kind: 'url' },
   'model.apiKeyEnv': { path: ['model', 'apiKeyEnv'], kind: 'envName' },
   'model.services': { path: ['model', 'services'], kind: 'services' },
   'model.selection': { path: ['model', 'selection'], kind: 'selection' },
+  'model.routing': { path: ['model', 'routing'], kind: 'routing' },
   'model.outputTokens': { path: ['model', 'outputTokens'], kind: 'positiveInteger' },
   'policy.mode': { path: ['policy', 'mode'], kind: 'enum', oneOf: POLICY_MODES },
   'policy.rules': { path: ['policy', 'rules'], kind: 'rules' },
@@ -82,6 +83,19 @@ export function encodeValue(field: EditableField, value: unknown): { literal: st
   if (field.kind === 'selection') {
     const selection = modelSelection(value);
     return { literal: selectionLiteral(selection), value: selection };
+  }
+  if (field.kind === 'routing') {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new KernelError('config_field_value', { detail: 'takes a table mapping roles to { provider, model }' });
+    }
+    const allowed = new Set<string>(MODEL_ROLES);
+    const routing: ModelRouting = {};
+    for (const [role, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (!allowed.has(role)) throw new KernelError('config_field_value', { detail: `unsupported routing role: ${role}` });
+      if (entry === undefined) continue;
+      routing[role as keyof ModelRouting] = modelSelection(entry);
+    }
+    return { literal: routingLiteral(routing), value: routing };
   }
   if (field.kind === 'enum') {
     if (typeof value !== 'string' || !field.oneOf!.includes(value)) {
@@ -262,6 +276,97 @@ export function editTomlValue(text: string, path: readonly [string, string], lit
     return { text: applyTextEdits(text, [changeTomlValue(existing, literal)]), created: false };
   }
 
+  // Handle structured updates against an existing `[model.routing]` (or `[model.routing.*]`) table
+  // without emitting a duplicate `routing = { ... }` key under `[model]`.
+  if (structured && path[0] === 'model' && path[1] === 'routing') {
+    const routingTable = standardTable(parsed.tables, path);
+    const subTables = parsed.tables.filter((candidate) => (
+      startsWithTomlPath(candidate.resolvedKey, path) && candidate.resolvedKey.length === path.length + 1
+    ));
+    const descendantPairs = parsed.pairs.filter((pair) => (
+      startsWithTomlPath(pair.path, path) && pair.path.length > path.length
+    ));
+    if (routingTable !== undefined || subTables.length > 0 || descendantPairs.length > 0) {
+      const desired = (parse(`value = ${literal}`) as { value: Record<string, Record<string, unknown>> }).value;
+      const roleEntryLiteral = (entry: Record<string, unknown>): string => {
+        const parts: string[] = [];
+        if (typeof entry.provider === 'string') parts.push(`provider = ${JSON.stringify(entry.provider)}`);
+        if (typeof entry.model === 'string') parts.push(`model = ${JSON.stringify(entry.model)}`);
+        return `{ ${parts.join(', ')} }`;
+      };
+      const edits: { start: number; end: number; text: string }[] = [];
+      const handledRoles = new Set<string>();
+
+      for (const pair of descendantPairs) {
+        if (pair.path.length !== path.length + 1) continue;
+        const role = String(pair.path[path.length]!);
+        if (pair.node.parent !== routingTable && routingTable !== undefined) continue;
+        if (Object.hasOwn(desired, role)) {
+          if (parsed.root.comments.some((comment) => comment.range[0] > pair.node.value.range[0] && comment.range[1] < pair.node.value.range[1])) {
+            throw new KernelError('config_edit_shape_unsupported', { detail: 'the managed value contains comments; edit this value in the config file' });
+          }
+          edits.push({ start: pair.node.value.range[0], end: pair.node.value.range[1], text: roleEntryLiteral(desired[role]!) });
+          handledRoles.add(role);
+        } else {
+          const lineStart = text.lastIndexOf('\n', pair.node.range[0] - 1) + 1;
+          const after = lineEnd(text, pair.node.range[1]);
+          edits.push({ start: lineStart, end: after, text: '' });
+        }
+      }
+
+      for (const sub of subTables) {
+        const role = String(sub.resolvedKey[path.length]!);
+        if (Object.hasOwn(desired, role)) {
+          const entry = desired[role]!;
+          const subPairs = parsed.pairs.filter((pair) => pair.node.parent === sub && pair.path.length === path.length + 2);
+          for (const key of ['provider', 'model'] as const) {
+            const subPair = subPairs.find((p) => p.path[path.length + 1] === key);
+            if (typeof entry[key] === 'string' && subPair !== undefined) {
+              edits.push(changeTomlValue(subPair, JSON.stringify(entry[key])));
+            } else if (typeof entry[key] === 'string' && subPair === undefined) {
+              const anchor = subPairs.at(-1)?.node.range[1] ?? sub.key.range[0];
+              const at = lineEnd(text, anchor);
+              const eol = lineEndingAt(text, anchor);
+              edits.push({ start: at, end: at, text: `${key} = ${JSON.stringify(entry[key])}${eol}` });
+            } else if (entry[key] === undefined && subPair !== undefined) {
+              const lineStart = text.lastIndexOf('\n', subPair.node.range[0] - 1) + 1;
+              edits.push({ start: lineStart, end: lineEnd(text, subPair.node.range[1]), text: '' });
+            }
+          }
+          handledRoles.add(role);
+        } else {
+          const start = leadingCommentStart(text, parsed.root, sub);
+          const next = parsed.tables.find((t) => t.range[0] >= sub.range[1]);
+          const end = next !== undefined
+            ? leadingCommentStart(text, parsed.root, next)
+            : trailingCommentStart(text, parsed.root) ?? text.length;
+          edits.push({ start, end, text: '' });
+        }
+      }
+
+      const missingRoles = Object.keys(desired).filter((role) => !handledRoles.has(role));
+      if (missingRoles.length > 0) {
+        if (routingTable !== undefined) {
+          const directPairs = parsed.pairs.filter((pair) => pair.node.parent === routingTable && pair.path.length === path.length + 1);
+          const anchor = directPairs.at(-1)?.node.range[1] ?? routingTable.key.range[0];
+          const at = lineEnd(text, anchor);
+          const eol = lineEndingAt(text, anchor);
+          const prefix = at === text.length && !text.endsWith('\n') ? eol : '';
+          const lines = missingRoles.map((role) => `${role} = ${roleEntryLiteral(desired[role]!)}${eol}`).join('');
+          edits.push({ start: at, end: at, text: `${prefix}${lines}` });
+        } else {
+          const anchor = subTables.at(-1) ?? parsed.tables.at(-1);
+          const eol = anchor === undefined ? '\n' : lineEndingAt(text, anchor.range[0]);
+          const prefix = text === '' || text.endsWith(`${eol}${eol}`) ? '' : text.endsWith(eol) ? eol : `${eol}${eol}`;
+          const lines = missingRoles.map((role) => `${role} = ${roleEntryLiteral(desired[role]!)}${eol}`).join('');
+          edits.push({ start: text.length, end: text.length, text: `${prefix}[model.routing]${eol}${lines}` });
+        }
+      }
+
+      return { text: applyTextEdits(text, edits), created: false };
+    }
+  }
+
   const [tableName, key] = path;
   const table = standardTable(parsed.tables, [tableName]);
   if (table !== undefined) {
@@ -388,7 +493,7 @@ export async function writeConfigField(
         ? definition.kind === 'mcpServer'
           ? editMcpServerTable(current, op as McpOp, server as McpServerWrite)
           : editRuleTable(current, op as RuleOp, index, rule)
-        : editTomlValue(current, definition.path, scalar.literal, definition.kind === 'services' || definition.kind === 'selection');
+        : editTomlValue(current, definition.path, scalar.literal, definition.kind === 'services' || definition.kind === 'selection' || definition.kind === 'routing');
       // 审批档位写入时同时标记语义版本，读取方据此区分新四档与历史的 none/never 字面值。
       if (definition.path[0] === 'policy' && definition.path[1] === 'mode') {
         edited = editTomlValue(edited.text, ['policy', 'semantics'], String(POLICY_SEMANTICS), false);

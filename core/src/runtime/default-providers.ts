@@ -5,8 +5,9 @@
  */
 import { access, realpath } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
+import { isRecord } from '../shared/guards.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
-import { resolveModel } from '../kernel/model-services.js';
+import { MODEL_SERVICE_APIS, modelSelection, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { createPermissionContext } from '../kernel/permission.js';
 import { runManagedExec } from '../capability/exec.js';
 import { createFiniteCommandRegistry } from '../capability/finite-command.js';
@@ -18,14 +19,20 @@ import {
 } from '../capability/permission-capabilities.js';
 import { createChatCompletionsProvider } from '../model/chat-completions.js';
 import { discoverModels } from '../model/discovery.js';
+import { createGeminiProvider } from '../model/gemini.js';
 import { DEFAULT_RETRY, type RetryPolicy } from '../model/http.js';
 import { createMessagesProvider } from '../model/messages.js';
+import { createResponsesProvider } from '../model/responses.js';
 import { checkedThinkingEffort, thinkingCapabilityOf } from '../model/thinking.js';
 import { createCompaction } from '../session/compaction.js';
+import { runRegexSearchInWorker } from './regex-search-worker.js';
 import { listSessions, listWorkspaceSessions, sessionDirectory } from '../session/list.js';
 import { readSessionRecord } from '../session/record.js';
 import { createSessionLog } from '../session/session.js';
 import { createSqliteSessionBridge } from '../session/sqlite-bridge.js';
+import { createMemoryService } from '../memory/service.js';
+import type { DurableEngine } from '../durable/engine.js';
+import type { MemoryConfig } from '../memory/config.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { RuntimeContainer } from './container.js';
 import {
@@ -46,10 +53,6 @@ import {
   type SandboxService,
   type SessionStoreService,
 } from './seams.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function retryOf(model: Record<string, unknown>): RetryPolicy {
   if (model.retry !== undefined && !isRecord(model.retry)) {
@@ -80,10 +83,11 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
     throw new KernelError('host_model_config_missing', { detail: 'config.model.baseURL and config.model.model' });
   }
   const configuredModel = config.model;
-  const model = resolveModel(configuredModel);
+  const explicitSelection = configuredModel.selection === undefined ? undefined : modelSelection(configuredModel.selection);
+  const model = resolveModel(configuredModel, explicitSelection);
   const api = model.api;
-  if (api !== 'messages' && api !== 'chat-completions') {
-    throw new KernelError('provider_api_form_required', { detail: 'model.api must be "messages" or "chat-completions"' });
+  if (typeof api !== 'string' || !(MODEL_SERVICE_APIS as readonly string[]).includes(api)) {
+    throw new KernelError('provider_api_form_required', { detail: `model.api must be one of ${MODEL_SERVICE_APIS.join(', ')}` });
   }
   const apiKeyEnv = model.apiKeyEnv;
   if (apiKeyEnv !== undefined && typeof apiKeyEnv !== 'string') {
@@ -119,18 +123,38 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
   const contextTokens = typeof model.serviceContextTokens === 'number'
     ? model.serviceContextTokens
     : isRecord(config.limits) && typeof config.limits.contextTokens === 'number' ? config.limits.contextTokens : undefined;
-  const provider = api === 'messages' ? createMessagesProvider(options) : createChatCompletionsProvider(options);
+  const responsesWebSocket = api === 'responses' ? model.responsesWebSocket === true : false;
+  if (model.responsesWebSocket !== undefined && typeof model.responsesWebSocket !== 'boolean') {
+    throw new KernelError('model_service_invalid', { detail: 'responsesWebSocket must be a boolean' });
+  }
+  if (model.responsesWebSocket === true && api !== 'responses') {
+    throw new KernelError('model_service_invalid', { detail: 'responsesWebSocket is only supported when api is responses' });
+  }
+  const responsesProvider = api === 'responses' ? createResponsesProvider({ ...options, responsesWebSocket }) : undefined;
+  const provider = responsesProvider
+    ?? (api === 'messages'
+      ? createMessagesProvider(options)
+      : api === 'chat-completions'
+        ? createChatCompletionsProvider(options)
+        : createGeminiProvider(options));
   const serviceId = model.serviceId === undefined || model.serviceId === 'legacy' ? 'legacy' : model.serviceId;
   const selectedConfig = {
     ...configuredModel,
     ...(serviceId === 'legacy' ? { model: model.model } : {}),
     selection: { provider: serviceId, model: model.model },
   };
-  return Object.freeze({
+  const runtimeProvider: RuntimeModelProvider = {
     ...provider,
     ...(contextTokens === undefined ? {} : { contextTokens }),
     ...(thinkingCapability === undefined ? {} : { thinkingCapability }),
     ...(generation.thinkingEffort === undefined ? {} : { thinkingEffort: generation.thinkingEffort }),
+    ...(responsesProvider === undefined ? {} : {
+      baseUrl: responsesProvider.baseUrl,
+      responsesWebSocket,
+      close() {
+        responsesProvider.close();
+      },
+    }),
     withModel(next: string) {
       return defaultResolveProvider({ ...config, model: { ...selectedConfig, selection: { provider: serviceId, model: next } } }, generation);
     },
@@ -145,32 +169,33 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
         ...(nextCeiling !== undefined ? { outputTokensCeiling: nextCeiling } : unusable === undefined ? {} : { outputTokensCeiling: unusable }),
       });
     },
-  });
+  };
+  if (responsesProvider !== undefined) {
+    Object.defineProperty(runtimeProvider, 'lastResponseId', {
+      enumerable: true,
+      get: () => responsesProvider.lastResponseId,
+    });
+  }
+  return Object.freeze(runtimeProvider);
 }
 
-/**
- * Default disabled memory service used until v0.1.6 wires persistent memory pipelines.
- *
- * @experimental
- */
-export function createDisabledMemoryService(): MemoryService {
-  return Object.freeze({
-    enabled: false,
-    async read() {
-      return Object.freeze([]);
-    },
-    async write() {
-      throw new KernelError('runtime_memory_disabled');
-    },
-    async remove() {
-      throw new KernelError('runtime_memory_disabled');
-    },
-  });
+function defaultResolveRoleProvider(
+  config: ConfigSnapshot,
+  role: ModelRole,
+  generation: RuntimeGenerationOptions = {},
+): RuntimeModelProvider {
+  if (!isRecord(config.model)) {
+    throw new KernelError('host_model_config_missing', { detail: 'config.model.baseURL and config.model.model' });
+  }
+  const selection = resolveRoleSelection(config.model, role);
+  if (selection === undefined) return defaultResolveProvider(config, generation);
+  return defaultResolveProvider({ ...config, model: { ...config.model, selection } }, generation);
 }
 
 export function createDefaultModelService(): ModelService {
   return Object.freeze({
     resolveProvider: defaultResolveProvider,
+    resolveRoleProvider: defaultResolveRoleProvider,
     discoverModels,
   });
 }
@@ -222,7 +247,10 @@ export function createDefaultSessionStoreService(sqlite?: SqliteDatabase): Sessi
 
 export function createDefaultCompactionService(): CompactionService {
   return Object.freeze({
-    createCompaction,
+    createCompaction: (options: Parameters<typeof createCompaction>[0]) => createCompaction({
+      regexSearch: runRegexSearchInWorker,
+      ...options,
+    }),
   });
 }
 
@@ -241,6 +269,9 @@ export interface DefaultRuntimeServiceOverrides {
   readonly memory?: MemoryService;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
+  readonly durable?: DurableEngine;
+  readonly memoryConfig?: MemoryConfig;
+  readonly config?: ConfigSnapshot;
   /** Skip tokens already registered on the container or an ancestor scope. */
   readonly skipExisting?: boolean;
 }
@@ -269,7 +300,18 @@ export function registerDefaultRuntimeServices(
     register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService());
     register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite));
     register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService());
-    register(MEMORY_SERVICE, overrides.memory ?? createDisabledMemoryService());
+    const resolvedModelService = overrides.model ?? createDefaultModelService();
+    register(
+      MEMORY_SERVICE,
+      overrides.memory ?? createMemoryService({
+        ...(overrides.memoryConfig === undefined ? {} : { config: overrides.memoryConfig }),
+        ...(overrides.sqlite === undefined ? {} : { sqlite: overrides.sqlite }),
+        ...(overrides.durable === undefined ? {} : { durable: overrides.durable }),
+        ...(overrides.config === undefined ? {} : {
+          resolveProvider: () => resolvedModelService.resolveRoleProvider(overrides.config!, 'memory'),
+        }),
+      }),
+    );
   } catch (error) {
     const cleanupErrors: unknown[] = [];
     while (disposers.length > 0) {

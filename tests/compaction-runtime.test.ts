@@ -75,7 +75,7 @@ test('two real Host protocol turns auto-compact and continue through a file read
       'each completed turn records a distinct run in the same session');
     assert.ok(compaction, 'B causes automatic compaction in the real Host path');
     assert.ok(Number(compaction.tokensBefore) > Number(compaction.tokensAfter), 'the persisted summary shrinks the measured projection');
-    assert.ok(summaryUsage && summaryUsage.purpose === 'agent', 'the summary Provider request is recorded in the Agent Usage ledger');
+    assert.ok(summaryUsage && summaryUsage.purpose === 'compaction', 'the summary Provider request is recorded in the compaction Usage ledger');
     const summaryRequest = providerRequests.find((request) => request.messages.some((message) =>
       typeof message.content === 'string' && message.content.includes('Write a summary')));
     assert.ok(summaryRequest?.messages.some((message) =>

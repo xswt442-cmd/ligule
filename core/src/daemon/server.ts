@@ -15,6 +15,8 @@ import { KernelError } from '../errors.js';
 import { createDurableEngine, type DurableEngine } from '../durable/engine.js';
 import { parkInteraction, settleInteraction } from '../durable/interaction-signal.js';
 import { reconcileUnknownOutcomesToSessionLogs } from '../durable/recovery-bridge.js';
+import type { DurableTaskRecord } from '../durable/types.js';
+import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
 import { sessionDirectory } from '../session/list.js';
@@ -25,6 +27,7 @@ import { workspaceIdentity } from '../workspace-identity.js';
 import { ENTRY_TRUSTED_UI } from '../host/entry.js';
 import { loadHostEnvironment } from '../host/environment.js';
 import { createHost } from '../host/host.js';
+import { HOST_CONNECTION_TRUST } from '../host/types.js';
 import type { Host } from '../host/types.js';
 import { claimDaemonDescriptor, releaseDaemonDescriptor } from './lifecycle.js';
 import { createSessionReplayBuffer, type SessionReplayBuffer } from './replay.js';
@@ -67,8 +70,10 @@ interface ConnectedClient {
   readonly id: string;
   readonly kind: DaemonClientKind;
   readonly role: 'human' | 'controller';
+  readonly tokenKind: 'ui' | 'control';
   readonly socket: Socket;
   readonly attachedSessions: Set<string>;
+  readonly diskReplayCursors: Map<string, { readonly cursor: number; readonly eventSeq: number }>;
   lastActivityAt: number;
 }
 
@@ -78,6 +83,7 @@ interface ManagedWorkspace {
   readonly container: RuntimeContainer;
   host?: Host;
   activeRuns: number;
+  readonly activeRunSessions: Set<string>;
 }
 
 interface PendingHostInteraction {
@@ -142,7 +148,49 @@ export interface DaemonServer {
 }
 
 const SHIPPED_MODES_DIR = fileURLToPath(new URL('../../modes/', import.meta.url));
-const RUN_TRACKING_METHODS = new Set(['run.start', 'run.resume', 'session.compact']);
+const RUN_TRACKING_METHODS = new Set(['run.start', 'session.compact']);
+const REPLAY_RESPONSE_BYTE_BUDGET = 96 * 1024;
+
+function truncateOversizedStrings(value: unknown, maxBytes: number): unknown {
+  if (typeof value === 'string') {
+    if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+    const slice = Buffer.from(value, 'utf8').subarray(0, Math.max(0, maxBytes - 32)).toString('utf8');
+    return `${slice}...[truncated]`;
+  }
+  if (Array.isArray(value)) return value.map((item) => truncateOversizedStrings(item, Math.max(1024, Math.floor(maxBytes / Math.max(1, value.length)))));
+  if (typeof value === 'object' && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = truncateOversizedStrings(v, maxBytes);
+    return out;
+  }
+  return value;
+}
+
+function fitReplayFramesToByteBudget<T extends { cursor: number; kind: string; payload: Record<string, unknown> }>(
+  frames: readonly T[],
+  byteBudget = REPLAY_RESPONSE_BYTE_BUDGET,
+): { readonly frames: T[]; readonly truncated: boolean } {
+  const kept: T[] = [];
+  let used = 0;
+  let truncated = false;
+  for (const frame of frames) {
+    const serialized = JSON.stringify(frame);
+    const bytes = Buffer.byteLength(serialized, 'utf8') + 1;
+    if (kept.length > 0 && used + bytes > byteBudget) {
+      truncated = true;
+      break;
+    }
+    if (bytes > byteBudget) {
+      const compactPayload = truncateOversizedStrings(frame.payload, Math.floor(byteBudget / 4)) as Record<string, unknown>;
+      kept.push({ ...frame, payload: { ...compactPayload, truncated: true } });
+      truncated = true;
+      break;
+    }
+    kept.push(frame);
+    used += bytes;
+  }
+  return { frames: kept, truncated };
+}
 
 function sendFrame(socket: Socket, frame: Record<string, unknown>, closeAfterFlush = false): void {
   if (socket.destroyed || !socket.writable) return;
@@ -221,15 +269,35 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
 
   const clients = new Map<string, ConnectedClient>();
   const managedWorkspaces = new Map<string, ManagedWorkspace>();
+  const inFlightWorkspaces = new Map<string, Promise<ManagedWorkspace>>();
   const pendingHostInteractions = new Map<string, PendingHostInteraction>();
   let server: Server | undefined;
   let stopping: Promise<void> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let memoryWakeRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let reconcileRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const lastEventSeqOf = (frames: readonly { readonly payload: Record<string, unknown> }[]): number | null => {
+    const last = frames[frames.length - 1];
+    return last !== undefined && typeof last.payload.seq === 'number' ? last.payload.seq : null;
+  };
+  const resolveDiskAfterEventSeq = (
+    client: ConnectedClient,
+    sessionId: string,
+    afterCursor: number,
+    explicitAfterEventSeq: number | undefined,
+  ): number => {
+    if (explicitAfterEventSeq !== undefined) return explicitAfterEventSeq;
+    if (afterCursor <= 0) return -1;
+    const saved = client.diskReplayCursors.get(sessionId);
+    if (saved !== undefined && saved.cursor === afterCursor) return saved.eventSeq;
+    return -1;
+  };
 
   const totalActiveRuns = (): number => {
     let total = 0;
-    for (const ws of managedWorkspaces.values()) total += ws.activeRuns;
+    for (const ws of managedWorkspaces.values()) total += ws.activeRuns + ws.activeRunSessions.size;
     return total;
   };
 
@@ -259,37 +327,48 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   };
 
   const ensureWorkspace = async (rootOrId: string): Promise<ManagedWorkspace> => {
+    if (stopping !== undefined) throw new KernelError('daemon_stopping');
     const id = workspaceIdentity(rootOrId);
+    const inFlight = inFlightWorkspaces.get(id);
+    if (inFlight !== undefined) return await inFlight;
     const existing = managedWorkspaces.get(id);
-    if (existing !== undefined) {
-      if (existing.host === undefined && (options.hostFactory !== undefined || isExistingDirectory(rootOrId))) {
+    if (existing !== undefined && existing.host !== undefined) return existing;
+    if (existing !== undefined && options.hostFactory === undefined && !isExistingDirectory(rootOrId)) return existing;
+
+    const init = (async (): Promise<ManagedWorkspace> => {
+      if (existing !== undefined) {
         existing.host = options.hostFactory !== undefined
           ? await options.hostFactory(rootOrId, existing.container, { sqlite, durable })
           : await createDefaultWorkspaceHost(rootOrId, existing.container, { sqlite, durable });
+        return existing;
       }
-      return existing;
-    }
-    const container = runtime.createChild('workspace');
-    let host: Host | undefined;
-    try {
-      if (options.hostFactory !== undefined) {
-        host = await options.hostFactory(rootOrId, container, { sqlite, durable });
-      } else if (isExistingDirectory(rootOrId)) {
-        host = await createDefaultWorkspaceHost(rootOrId, container, { sqlite, durable });
+      const container = runtime.createChild('workspace');
+      let host: Host | undefined;
+      try {
+        if (options.hostFactory !== undefined) {
+          host = await options.hostFactory(rootOrId, container, { sqlite, durable });
+        } else if (isExistingDirectory(rootOrId)) {
+          host = await createDefaultWorkspaceHost(rootOrId, container, { sqlite, durable });
+        }
+      } catch (error) {
+        container.dispose();
+        throw error;
       }
-    } catch (error) {
-      container.dispose();
-      throw error;
-    }
-    const entry: ManagedWorkspace = {
-      identity: id,
-      root: rootOrId,
-      container,
-      host,
-      activeRuns: 0,
-    };
-    managedWorkspaces.set(id, entry);
-    return entry;
+      const entry: ManagedWorkspace = {
+        identity: id,
+        root: rootOrId,
+        container,
+        host,
+        activeRuns: 0,
+        activeRunSessions: new Set(),
+      };
+      managedWorkspaces.set(id, entry);
+      return entry;
+    })().finally(() => {
+      if (inFlightWorkspaces.get(id) === init) inFlightWorkspaces.delete(id);
+    });
+    inFlightWorkspaces.set(id, init);
+    return await init;
   };
 
   const findHostForSession = (sessionId: string, projectRoot?: string): ManagedWorkspace | undefined => {
@@ -317,10 +396,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   };
 
   const publishSessionFrame: DaemonServer['publishSessionFrame'] = (sessionId, kind, payload) => {
-    const entry = replayBuffer.append(sessionId, kind, payload);
-    if (!sqlite.readOnly) {
-      sessionBridge.advanceCursor(sessionId, typeof payload.seq === 'number' ? payload.seq : -1);
-    }
+    const allocatedCursor = !sqlite.readOnly
+      ? sessionBridge.advanceCursor(sessionId, typeof payload.seq === 'number' ? payload.seq : -1)
+      : undefined;
+    const entry = allocatedCursor !== undefined
+      ? replayBuffer.appendWithCursor(sessionId, allocatedCursor, kind, payload)
+      : replayBuffer.append(sessionId, kind, payload);
     broadcastToSession(sessionId, {
       notify: kind,
       sessionId,
@@ -374,6 +455,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     requestedPermissionProfile,
   }) => {
     const pendingHost = pendingHostInteractions.get(requestId);
+    if (pendingHost !== undefined && (pendingHost.sessionId !== sessionId || pendingHost.kind !== kind)) {
+      return { settled: false, duplicate: false, deniedCode: 'daemon_interaction_mismatch', mayRemember: false };
+    }
     const waitingTasks = durable.store.listByStatus(['waiting_signal']).filter((task) => {
       if (task.ownerSessionId !== sessionId) return false;
       const cp = task.checkpoint as { requestId?: unknown; kind?: unknown } | null;
@@ -470,16 +554,16 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           replyOk(status());
           return;
         case 'daemon.stop':
-          if (client.kind === 'control') {
-            replyErr('daemon_permission_denied', 'control clients cannot stop the daemon');
+          if (client.tokenKind !== 'ui') {
+            replyErr('daemon_permission_denied', 'stopping the daemon requires the privileged UI credential');
             return;
           }
           replyOk({ stopping: true });
           setImmediate(() => { void stop(); });
           return;
         case 'workspace.register': {
-          if (client.kind === 'control') {
-            replyErr('daemon_permission_denied', 'control clients cannot register workspaces');
+          if (client.tokenKind !== 'ui') {
+            replyErr('daemon_permission_denied', 'registering workspaces requires the privileged UI credential');
             return;
           }
           const ws = typeof params.workspace === 'string' ? params.workspace.trim() : '';
@@ -498,15 +582,32 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             return;
           }
           const afterCursor = typeof params.afterCursor === 'number' ? params.afterCursor : 0;
+          const explicitAfterEventSeq = typeof params.afterEventSeq === 'number' ? params.afterEventSeq : undefined;
           const projectRoot = typeof params.projectRoot === 'string' ? params.projectRoot : undefined;
           client.attachedSessions.add(sessionId);
 
+          const persistedCursor = sessionBridge.currentCursor(sessionId);
+          replayBuffer.seedCursor(sessionId, persistedCursor);
           const memoryReplay = replayBuffer.replay(sessionId, afterCursor);
           const targetWs = findHostForSession(sessionId, projectRoot);
+          const needsDiskFallback = explicitAfterEventSeq !== undefined
+            || memoryReplay.truncated
+            || (memoryReplay.frames.length === 0 && (afterCursor === 0 || afterCursor < persistedCursor));
+          const diskAfterEventSeq = needsDiskFallback
+            ? resolveDiskAfterEventSeq(client, sessionId, afterCursor, explicitAfterEventSeq)
+            : undefined;
           let hostAttach: Record<string, unknown> | undefined;
           if (targetWs?.host !== undefined) {
             hostAttach = await targetWs.host.handle(
-              { method: 'session.attach', params: { sessionId, afterCursor, ...(projectRoot === undefined ? {} : { projectRoot }) } },
+              {
+                method: 'session.attach',
+                params: {
+                  sessionId,
+                  afterCursor,
+                  ...(diskAfterEventSeq === undefined ? {} : { afterEventSeq: diskAfterEventSeq }),
+                  ...(projectRoot === undefined ? {} : { projectRoot }),
+                },
+              },
               { notify() {}, request: async () => ({ decision: 'unavailable', code: 'daemon_attach_readonly' }) },
             ) as Record<string, unknown>;
           }
@@ -518,9 +619,17 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const hostFrames = Array.isArray(hostAttach?.frames)
             ? (hostAttach!.frames as { cursor: number; kind: string; payload: Record<string, unknown> }[])
             : [];
-          const useHostFallback = (memoryReplay.truncated || memoryReplay.frames.length === 0) && hostFrames.length > 0;
-          const frames = useHostFallback ? hostFrames : memoryReplay.frames;
-          const persistedCursor = sessionBridge.currentCursor(sessionId);
+          const useHostFallback = needsDiskFallback && hostFrames.length > 0;
+          const packed = fitReplayFramesToByteBudget(useHostFallback ? hostFrames : memoryReplay.frames);
+          const truncated = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.truncated);
+          const nextEventSeq = useHostFallback
+            ? (lastEventSeqOf(packed.frames) ?? (diskAfterEventSeq ?? null))
+            : null;
+          if (useHostFallback && truncated && packed.frames.length > 0 && typeof nextEventSeq === 'number') {
+            client.diskReplayCursors.set(sessionId, { cursor: packed.frames[packed.frames.length - 1]!.cursor, eventSeq: nextEventSeq });
+          } else if (!truncated) {
+            client.diskReplayCursors.delete(sessionId);
+          }
           const latestCursor = Math.max(
             memoryReplay.latestCursor,
             typeof hostAttach?.latestCursor === 'number' ? hostAttach.latestCursor : 0,
@@ -530,9 +639,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           replyOk({
             sessionId,
             latestCursor,
-            frames,
-            truncated: useHostFallback ? false : memoryReplay.truncated,
+            frames: packed.frames,
+            truncated,
             recoveredFromDisk: useHostFallback,
+            ...(nextEventSeq === null ? {} : { nextEventSeq }),
             activeRunId: hostAttach?.activeRunId ?? null,
             provisionalOutput: hostAttach?.provisionalOutput ?? null,
             pendingInteractions,
@@ -547,24 +657,48 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             return;
           }
           const afterCursor = typeof params.afterCursor === 'number' ? params.afterCursor : 0;
+          const explicitAfterEventSeq = typeof params.afterEventSeq === 'number' ? params.afterEventSeq : undefined;
           const limit = typeof params.limit === 'number' ? params.limit : 100;
           const projectRoot = typeof params.projectRoot === 'string' ? params.projectRoot : undefined;
-          const memoryReplay = replayBuffer.replay(sessionId, afterCursor, limit);
           const persistedCursor = sessionBridge.currentCursor(sessionId);
+          replayBuffer.seedCursor(sessionId, persistedCursor);
+          const memoryReplay = replayBuffer.replay(sessionId, afterCursor, limit);
+          const needsDiskFallback = explicitAfterEventSeq !== undefined
+            || memoryReplay.truncated
+            || (memoryReplay.frames.length === 0 && (afterCursor === 0 || afterCursor < persistedCursor));
 
-          if (memoryReplay.truncated || memoryReplay.frames.length === 0) {
+          if (needsDiskFallback) {
+            const diskAfterEventSeq = resolveDiskAfterEventSeq(client, sessionId, afterCursor, explicitAfterEventSeq);
             const targetWs = findHostForSession(sessionId, projectRoot);
             if (targetWs?.host !== undefined) {
               const hostReplay = await targetWs.host.handle(
-                { method: 'session.replay', params: { sessionId, afterCursor, limit, ...(projectRoot === undefined ? {} : { projectRoot }) } },
+                {
+                  method: 'session.replay',
+                  params: {
+                    sessionId,
+                    afterCursor,
+                    afterEventSeq: diskAfterEventSeq,
+                    limit,
+                    ...(projectRoot === undefined ? {} : { projectRoot }),
+                  },
+                },
                 { notify() {}, request: async () => ({ decision: 'unavailable', code: 'daemon_replay_readonly' }) },
-              ) as { latestCursor: number; frames: unknown[]; truncated: boolean };
-              if (hostReplay.frames.length > 0) {
+              ) as { latestCursor: number; frames: { cursor: number; kind: string; payload: Record<string, unknown> }[]; truncated: boolean };
+              if (hostReplay.frames.length > 0 || explicitAfterEventSeq !== undefined) {
+                const packedHost = fitReplayFramesToByteBudget(hostReplay.frames);
+                const truncated = packedHost.truncated || hostReplay.truncated;
+                const nextEventSeq = lastEventSeqOf(packedHost.frames) ?? diskAfterEventSeq;
+                if (truncated && packedHost.frames.length > 0 && typeof nextEventSeq === 'number') {
+                  client.diskReplayCursors.set(sessionId, { cursor: packedHost.frames[packedHost.frames.length - 1]!.cursor, eventSeq: nextEventSeq });
+                } else if (!truncated) {
+                  client.diskReplayCursors.delete(sessionId);
+                }
                 replyOk({
                   latestCursor: Math.max(memoryReplay.latestCursor, hostReplay.latestCursor, persistedCursor),
-                  frames: hostReplay.frames,
-                  truncated: hostReplay.truncated,
+                  frames: packedHost.frames,
+                  truncated,
                   recoveredFromDisk: true,
+                  nextEventSeq,
                   persistedCursor,
                 });
                 return;
@@ -572,8 +706,11 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             }
           }
 
+          const packedMem = fitReplayFramesToByteBudget(memoryReplay.frames);
           replyOk({
             ...memoryReplay,
+            frames: packedMem.frames,
+            truncated: packedMem.truncated || memoryReplay.truncated,
             recoveredFromDisk: false,
             persistedCursor,
           });
@@ -629,8 +766,22 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
               const response = await targetWs.host.handle(
                 { method, params },
                 {
+                  [HOST_CONNECTION_TRUST]: { permissionControl: client.role === 'human' },
                   notify: (payload) => {
                     const sid = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+                    if (payload.notify === 'interaction.cancelled' && typeof payload.requestId === 'string') {
+                      const cancelled = pendingHostInteractions.get(payload.requestId);
+                      if (cancelled !== undefined && (sid === '' || cancelled.sessionId === sid)) {
+                        pendingHostInteractions.delete(payload.requestId);
+                        cancelled.resolve({ decision: 'cancelled', code: 'interaction_cancelled' });
+                        refreshIdleTimer();
+                      }
+                    }
+                    if (payload.notify === 'progress' && sid !== '') {
+                      if (payload.progress === null) targetWs.activeRunSessions.delete(sid);
+                      else targetWs.activeRunSessions.add(sid);
+                      refreshIdleTimer();
+                    }
                     if (sid !== '') {
                       const frameKind = payload.notify === 'delta' ? 'delta' : 'event';
                       publishSessionFrame(sid, frameKind, payload);
@@ -739,8 +890,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           id: randomUUID(),
           kind,
           role: ack.role ?? 'controller',
+          tokenKind: ack.tokenKind ?? 'control',
           socket,
           attachedSessions: new Set(),
+          diskReplayCursors: new Map(),
           lastActivityAt: Date.now(),
         };
         clients.set(authenticated.id, authenticated);
@@ -805,22 +958,44 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     heartbeatTimer.unref();
   };
 
-  const start = async (): Promise<DaemonDescriptor> => {
-    if (server !== undefined) return descriptor;
-    const resumeReport = durable.resume();
-    if (resumeReport.unknownOutcomeTaskIds.length > 0) {
-      await reconcileUnknownOutcomesToSessionLogs({
-        engine: durable,
-        resumeReport,
-        resolveSessionDirectory: (sid) => {
-          const indexed = sessionBridge.getIndexedSession(sid);
-          if (indexed !== undefined && indexed.projectRoot !== '') {
-            return sessionDirectory({ workspaceRoot: indexed.projectRoot, boundary: indexed.projectRoot });
-          }
-          return undefined;
-        },
+  const wakeMemoryWorkspaces = (tasks: readonly DurableTaskRecord[]): void => {
+    if (stopping !== undefined) return;
+    const dueMemory = tasks.filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND);
+    if (dueMemory.length === 0) return;
+    const roots = new Set<string>();
+    for (const task of dueMemory) {
+      const indexed = sessionBridge.getIndexedSession(task.ownerSessionId);
+      if (indexed !== undefined && indexed.projectRoot !== '') {
+        roots.add(indexed.projectRoot);
+        continue;
+      }
+      const row = sqlite.prepare('SELECT project_root FROM sessions WHERE id = ?;').get(task.ownerSessionId) as { project_root?: string } | undefined;
+      if (typeof row?.project_root === 'string' && row.project_root !== '') roots.add(row.project_root);
+    }
+    for (const root of roots) {
+      if (stopping !== undefined) return;
+      const wsId = workspaceIdentity(root);
+      const existing = managedWorkspaces.get(wsId);
+      if (existing?.host !== undefined) continue;
+      void ensureWorkspace(root).catch((error) => {
+        process.stderr.write(`daemon memory workspace wake failed (${wsId}): ${error instanceof Error ? error.message : String(error)}\n`);
+        if (stopping === undefined && memoryWakeRetryTimer === undefined) {
+          memoryWakeRetryTimer = setTimeout(() => {
+            memoryWakeRetryTimer = undefined;
+            if (stopping !== undefined) return;
+            const pending = durable.store.listByStatus(['pending'])
+              .filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND && (task.wakeAt === null || task.wakeAt <= durable.clock.now()));
+            if (pending.length > 0) wakeMemoryWorkspaces(pending);
+          }, 5_000);
+          memoryWakeRetryTimer.unref();
+        }
       });
     }
+  };
+  const unregisterDaemonMemoryWake = durable.registerWakeHandler(wakeMemoryWorkspaces);
+
+  const start = async (): Promise<DaemonDescriptor> => {
+    if (server !== undefined) return descriptor;
     await claimDaemonDescriptor(descriptor, descriptorPath);
     prepareSocketEndpoint(endpoint);
     server = createServer(handleSocket);
@@ -847,8 +1022,75 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       }
       throw new KernelError('daemon_listen_failed', { cause: error, detail: endpoint });
     }
-    startHeartbeatLoop();
-    refreshIdleTimer();
+    const resolveReconcileDir = (sid: string): string | undefined => {
+      const indexed = sessionBridge.getIndexedSession(sid);
+      if (indexed !== undefined && indexed.projectRoot !== '') {
+        return sessionDirectory({ workspaceRoot: indexed.projectRoot, boundary: indexed.projectRoot });
+      }
+      return undefined;
+    };
+    const scheduleReconcileRetry = (): void => {
+      if (stopping !== undefined || reconcileRetryTimer !== undefined) return;
+      reconcileRetryTimer = setTimeout(() => {
+        reconcileRetryTimer = undefined;
+        if (stopping !== undefined) return;
+        void reconcileUnknownOutcomesToSessionLogs({
+          engine: durable,
+          resumeReport: {
+            requeuedTaskIds: [],
+            unknownOutcomeTaskIds: [],
+            failedMaxAttemptTaskIds: [],
+            timedOutSignalTaskIds: [],
+            wokenTaskIds: [],
+          },
+          resolveSessionDirectory: resolveReconcileDir,
+        }).then((outcomes) => {
+          if (outcomes.some((item) => item.deferred === true)) scheduleReconcileRetry();
+        }).catch(() => {
+          scheduleReconcileRetry();
+        });
+      }, 5_000);
+      reconcileRetryTimer.unref();
+    };
+    try {
+      const resumeReport = durable.resume();
+      const reconciled = await reconcileUnknownOutcomesToSessionLogs({
+        engine: durable,
+        resumeReport,
+        resolveSessionDirectory: resolveReconcileDir,
+      });
+      if (reconciled.some((item) => item.deferred === true)) {
+        scheduleReconcileRetry();
+      }
+      const dueMemoryTasks = durable.store.listByStatus(['pending'])
+        .filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND && (task.wakeAt === null || task.wakeAt <= durable.clock.now()));
+      if (dueMemoryTasks.length > 0) {
+        wakeMemoryWorkspaces(dueMemoryTasks);
+      }
+      startHeartbeatLoop();
+      refreshIdleTimer();
+    } catch (error) {
+      if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; }
+      if (heartbeatTimer !== undefined) { clearInterval(heartbeatTimer); heartbeatTimer = undefined; }
+      if (memoryWakeRetryTimer !== undefined) { clearTimeout(memoryWakeRetryTimer); memoryWakeRetryTimer = undefined; }
+      if (reconcileRetryTimer !== undefined) { clearTimeout(reconcileRetryTimer); reconcileRetryTimer = undefined; }
+      const activeServer = server;
+      server = undefined;
+      if (activeServer !== undefined) {
+        await new Promise<void>((resolve) => activeServer.close(() => resolve()));
+      }
+      cleanupSocketEndpoint(endpoint);
+      const cleanupErrors: unknown[] = [];
+      try {
+        await releaseDaemonDescriptor(instanceId, descriptorPath);
+      } catch (releaseError) {
+        cleanupErrors.push(releaseError);
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], `daemon recovery failed and cleanup failed: ${endpoint}`);
+      }
+      throw error;
+    }
     return descriptor;
   };
 
@@ -862,6 +1104,18 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (heartbeatTimer !== undefined) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = undefined;
+      }
+      if (memoryWakeRetryTimer !== undefined) {
+        clearTimeout(memoryWakeRetryTimer);
+        memoryWakeRetryTimer = undefined;
+      }
+      if (reconcileRetryTimer !== undefined) {
+        clearTimeout(reconcileRetryTimer);
+        reconcileRetryTimer = undefined;
+      }
+      unregisterDaemonMemoryWake();
+      if (inFlightWorkspaces.size > 0) {
+        await Promise.allSettled([...inFlightWorkspaces.values()]);
       }
       for (const pending of pendingHostInteractions.values()) {
         pending.resolve({ decision: 'cancelled', code: 'daemon_stopping' });
@@ -925,6 +1179,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           root: identity,
           container: runtime.createChild('workspace'),
           activeRuns: 0,
+          activeRunSessions: new Set(),
         });
       }
     },

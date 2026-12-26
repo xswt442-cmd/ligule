@@ -6,8 +6,16 @@ export interface ModelRequest {
   readonly messages: unknown[];
 }
 
+/** @experimental Supported provider cache usage source identifiers. */
+export const PROVIDER_CACHE_SOURCES = Object.freeze([
+  'chat-completions',
+  'anthropic-messages',
+  'openai-responses',
+  'gemini',
+] as const);
+
 export interface ProviderCacheUsage {
-  readonly source: 'chat-completions' | 'anthropic-messages';
+  readonly source: (typeof PROVIDER_CACHE_SOURCES)[number];
   // Exact response field paths and values prevent an OpenAI-compatible endpoint from being mislabeled as DeepSeek.
   readonly sourceFields: readonly { readonly field: string; readonly tokens: number | null }[];
   readonly hitInputTokens: number | null;
@@ -48,7 +56,7 @@ export function tokenCount(value: unknown): number | null {
 function cacheUsage(value: unknown): ProviderCacheUsage | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const item = value as Record<string, unknown>;
-  if (item.source !== 'chat-completions' && item.source !== 'anthropic-messages') return undefined;
+  if (item.source !== 'chat-completions' && item.source !== 'anthropic-messages' && item.source !== 'openai-responses' && item.source !== 'gemini') return undefined;
   if (!Array.isArray(item.sourceFields) || item.sourceFields.length > 8 || !item.sourceFields.every((field) =>
     typeof field === 'object' && field !== null && !Array.isArray(field)
     && typeof (field as Record<string, unknown>).field === 'string'
@@ -69,8 +77,9 @@ function cacheUsage(value: unknown): ProviderCacheUsage | undefined {
     providerInputIncludesCache: item.providerInputIncludesCache, consistent: item.consistent as boolean | null };
 }
 
-// 用量事件按用途分开记账：主 Agent 的模型调用与可选复审（Reviewer）不能混在一起统计。
-export type UsagePurpose = 'agent' | 'reviewer';
+// 用量事件按用途分开记账：主 Agent、复审、压缩、记忆与子任务各自分账统计。
+export const USAGE_PURPOSES = ['agent', 'reviewer', 'compaction', 'memory', 'subagent'] as const;
+export type UsagePurpose = typeof USAGE_PURPOSES[number];
 
 // 同一本主 Agent 账里还要区分「正常对话轮次」与「压缩时单独发出的摘要请求」：
 // 两者都算请求与费用，但只有对话轮的读数能用来校准上下文窗口。

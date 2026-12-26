@@ -424,6 +424,27 @@ The browser exposes only `browser_navigate`, `browser_snapshot`, `browser_click`
 
 In the TUI, `/browser` shows configuration, availability, Permission, paused state, and MCP connection state. `/browser stop` pauses the browser and terminates its processes for the current Session and derived tasks. `/browser resume` only clears the pause; it does not launch an instance. Stop is available while a turn is running. An externally controlled read-only Session cannot use either action locally; take over or close that external Session first. Desktop's Browser Stop has the same Session scope. A human stop, turn cancellation, Session close, or revocation of effective MCP trust terminates the corresponding browser process. After resume, the next browser tool call connects it when needed.
 
+## Model routing, compaction, and long-term memory
+
+Configure multiple services under `model.services` using `api` values `messages`, `chat-completions`, `responses` (optionally with `responsesWebSocket = true`), or `gemini`. Assign roles under `[model.routing]` (`primary`, `compaction`, `memory`, `subagent`, `reviewer`); unconfigured roles inherit `primary`. Invalid service or model references fail immediately.
+
+The `compact` tool supports `status` (including generational counts and `cache_ledger` hit rate), `blocks`, `read`, `spill`, `compress` (with `fromRef`/`toRef` such as `m0000` and optional `topic`), `decompress` (with optional `oneLevel`), and `search` across summaries and folded raw events.
+
+Cross-session long-term memory is disabled by default. Enable it in user configuration:
+
+```toml
+[memory]
+enabled = true
+idleDelayMs = 60000
+maxUnusedDays = 30
+maxIndexBytes = 4096
+extractBatchLimit = 4
+```
+
+Untrusted project configuration cannot turn on `memory.enabled` or override `idleDelayMs`, `maxUnusedDays`, `maxIndexBytes`, or `extractBatchLimit`. The `memory` tool restricts `read`/`pin`/`forget` to the current workspace identity or `global`, and requires write permission for `pin` and `forget`. Consolidated Markdown files and their isolated Git baseline live strictly under `dataRoot()/memories/`. Manage memories from the CLI with `ligule memory list`, `ligule memory consolidate`, and `ligule memory forget <scope>/<slug>`.
+
+Automatic merging of adjacent old compaction blocks is enabled by default and can be disabled with `[compaction].autoMergeOldBlocks = false`.
+
 ## Common errors
 
 - `tui_terminal_required`: Run `ligule` in an interactive terminal; use `ligule run` in a script.

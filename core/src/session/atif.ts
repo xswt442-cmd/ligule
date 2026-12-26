@@ -94,14 +94,15 @@ function metricsFor(event: SessionEvent): AtifStep['metrics'] | undefined {
   if (Number.isSafeInteger(input) && Number(input) >= 0) metrics.prompt_tokens = Number(input);
   if (Number.isSafeInteger(output) && Number(output) >= 0) metrics.completion_tokens = Number(output);
   const cache = isObject(event.cache) ? event.cache : undefined;
-  if (cache !== undefined && (cache.source === 'chat-completions' || cache.source === 'anthropic-messages')) {
+  if (cache !== undefined && (cache.source === 'chat-completions' || cache.source === 'anthropic-messages' || cache.source === 'openai-responses' || cache.source === 'gemini')) {
     const knownCount = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : null;
     const hit = knownCount(cache.hitInputTokens);
     const miss = knownCount(cache.missInputTokens);
     const creation = knownCount(cache.creationInputTokens);
     const sourceFields = Array.isArray(cache.sourceFields) ? cache.sourceFields.flatMap((field) => {
       if (!isObject(field) || typeof field.field !== 'string' || !['prompt_tokens', 'prompt_cache_hit_tokens',
-        'prompt_cache_miss_tokens', 'prompt_tokens_details.cached_tokens', 'input_tokens',
+        'prompt_cache_miss_tokens', 'prompt_tokens_details.cached_tokens', 'input_tokens', 'output_tokens',
+        'input_tokens_details.cached_tokens', 'promptTokenCount', 'candidatesTokenCount', 'cachedContentTokenCount',
         'cache_read_input_tokens', 'cache_creation_input_tokens'].includes(field.field)) return [];
       return [{ field: field.field, tokens: knownCount(field.tokens) }];
     }).slice(0, 8) : [];

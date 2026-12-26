@@ -29,6 +29,7 @@ export class HostController {
   private daemonSocket: Socket | undefined;
   private pendingWrites = 0;
   private readonly nativeRequests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly pendingDaemonInteractions = new Map<string, { sessionId: string; kind: 'approval' | 'question' }>();
   private stopped = true;
   private cleanup: Promise<void> | undefined;
   private lifecycleOperation: 'start' | 'stop' | 'restart' | undefined;
@@ -104,6 +105,22 @@ export class HostController {
     if (this.lifecycleOperation !== undefined) return Promise.reject(new Error('Host lifecycle operation is in progress'));
     const daemonSocket = this.daemonSocket;
     if (daemonSocket !== undefined) {
+      const parsedFrame = parseFrameObject(frame);
+      if (parsedFrame !== undefined && typeof parsedFrame.id === 'string' && parsedFrame.method === undefined && 'result' in parsedFrame) {
+        const interaction = this.pendingDaemonInteractions.get(parsedFrame.id);
+        if (interaction !== undefined) {
+          this.pendingDaemonInteractions.delete(parsedFrame.id);
+          const responseObj = typeof parsedFrame.result === 'object' && parsedFrame.result !== null && !Array.isArray(parsedFrame.result)
+            ? parsedFrame.result
+            : { value: parsedFrame.result };
+          const translated = JSON.stringify({
+            id: `desktop-main:interaction:${randomUUID()}`,
+            method: interaction.kind === 'question' ? 'question.respond' : 'approval.respond',
+            params: { sessionId: interaction.sessionId, requestId: parsedFrame.id, response: responseObj },
+          });
+          return this.writeFrame(translated);
+        }
+      }
       if (this.stopped || daemonSocket.destroyed || daemonSocket.writableEnded) {
         return Promise.reject(new Error('Host transport is closed'));
       }
@@ -199,6 +216,7 @@ export class HostController {
     const daemonSocket = this.daemonSocket;
     this.stopped = true;
     this.dropNativeRequests('host_stopped');
+    this.pendingDaemonInteractions.clear();
     this.generation += 1;
     if (daemonSocket !== undefined) {
       this.daemonSocket = undefined;
@@ -249,30 +267,53 @@ export class HostController {
       throw new Error('Could not connect to local Ligule daemon');
     });
 
-    const handshakeLine = await new Promise<string>((resolve, reject) => {
-      let buf = '';
-      const onData = (chunk: Buffer) => {
-        buf += chunk.toString('utf8');
-        const idx = buf.indexOf('\n');
-        if (idx >= 0) {
-          socket.off('data', onData);
-          socket.off('error', onError);
-          resolve(buf.slice(0, idx));
-        }
-      };
-      const onError = (err: Error) => {
+    const { handshakeLine, trailing } = await new Promise<{ handshakeLine: string; trailing: Buffer }>((resolve, reject) => {
+      let buf = Buffer.alloc(0);
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
         socket.off('data', onData);
+        socket.off('error', onError);
+        socket.off('end', onEnd);
+        socket.off('close', onClose);
+      };
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(err);
       };
+      const timer = setTimeout(() => fail(new Error('Daemon handshake timed out')), 5_000);
+      const onData = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (buf.length > MAX_FRAME_BYTES) {
+          fail(new Error('Daemon handshake frame too large'));
+          return;
+        }
+        const idx = buf.indexOf(0x0a);
+        if (idx >= 0) {
+          settled = true;
+          cleanup();
+          const lineBuf = idx > 0 && buf[idx - 1] === 0x0d ? buf.subarray(0, idx - 1) : buf.subarray(0, idx);
+          resolve({ handshakeLine: lineBuf.toString('utf8'), trailing: buf.subarray(idx + 1) });
+        }
+      };
+      const onError = (err: Error) => fail(err);
+      const onEnd = () => fail(new Error('Daemon closed connection before handshake'));
+      const onClose = () => fail(new Error('Daemon socket closed before handshake'));
       socket.on('data', onData);
       socket.once('error', onError);
+      socket.once('end', onEnd);
+      socket.once('close', onClose);
       socket.write(`${JSON.stringify({
         kind: 'handshake',
         protocolVersion: descriptor.protocolVersion,
         instanceId: descriptor.instanceId,
         token: descriptor.token,
         client: 'desktop',
-      })}\n`);
+      })}\n`, (err) => {
+        if (err) fail(err);
+      });
     }).catch(() => {
       socket.destroy();
       this.stopped = true;
@@ -288,12 +329,11 @@ export class HostController {
       throw new Error('Daemon handshake rejected');
     }
 
-    this.daemonSocket = socket;
     this.pendingWrites = 0;
     const decoder = new TextDecoder('utf-8', { fatal: true });
     let pending = '';
     let pendingBytes = 0;
-    socket.on('data', (chunk: Buffer) => {
+    const handleChunk = (chunk: Buffer) => {
       if (generation !== this.generation) return;
       let decoded: string;
       try {
@@ -321,30 +361,76 @@ export class HostController {
         }
         pending = '';
         pendingBytes = 0;
-        const normalized = message.ok === true && 'id' in message
-          ? JSON.stringify({ id: message.id, result: message.result })
-          : message.ok === false && 'id' in message
-            ? JSON.stringify({ id: message.id, error: message.error })
-            : rawFrame;
-        const normalizedObj = parseFrameObject(normalized) ?? message;
-        if (typeof normalizedObj.id === 'string' && normalizedObj.id.startsWith('desktop-main:')) {
-          const waiting = this.nativeRequests.get(normalizedObj.id);
+        if (typeof message.id === 'string' && message.id.startsWith('desktop-main:')) {
+          const waiting = this.nativeRequests.get(message.id);
           if (waiting !== undefined) {
-            this.nativeRequests.delete(normalizedObj.id);
+            this.nativeRequests.delete(message.id);
             clearTimeout(waiting.timer);
-            if (normalizedObj.error !== undefined) {
-              const error = normalizedObj.error as { code?: unknown } | null;
+            if (message.ok === false || message.error !== undefined) {
+              const error = message.error as { code?: unknown } | null;
               waiting.reject(new Error(typeof error?.code === 'string' ? error.code : 'native_host_error'));
-            } else waiting.resolve(normalizedObj.result);
+            } else waiting.resolve(message.result);
+          }
+          start = end + 1;
+          continue;
+        }
+        if (message.ok === true && 'id' in message) {
+          this.options.onFrame(JSON.stringify({ id: message.id, result: message.result }));
+        } else if (message.ok === false && 'id' in message) {
+          this.options.onFrame(JSON.stringify({ id: message.id, error: message.error }));
+        } else if (typeof message.notify === 'string' && typeof message.payload === 'object' && message.payload !== null && !Array.isArray(message.payload)) {
+          const payload = message.payload as Record<string, unknown>;
+          const innerNotify = typeof payload.notify === 'string' ? payload.notify : message.notify;
+          const sid = typeof message.sessionId === 'string' ? message.sessionId : '';
+          if (innerNotify === 'approval.settled' || innerNotify === 'question.settled') {
+            if (typeof payload.requestId === 'string') this.pendingDaemonInteractions.delete(payload.requestId);
+          }
+          if (innerNotify === 'approval.request' || innerNotify === 'question.request') {
+            const reqId = typeof payload.requestId === 'string' ? payload.requestId : `daemon-req-${String(message.cursor ?? randomUUID())}`;
+            this.pendingDaemonInteractions.set(reqId, { sessionId: sid, kind: innerNotify === 'question.request' ? 'question' : 'approval' });
+            this.options.onFrame(JSON.stringify({ id: reqId, method: innerNotify, params: payload }));
+          } else {
+            this.options.onFrame(JSON.stringify({
+              ...payload,
+              notify: innerNotify,
+              ...(sid === '' ? {} : { sessionId: sid }),
+              ...(message.cursor === undefined ? {} : { cursor: message.cursor }),
+            }));
           }
         } else {
-          this.options.onFrame(normalized);
+          this.options.onFrame(rawFrame);
         }
         start = end + 1;
       }
-    });
+    };
+    socket.on('data', handleChunk);
     socket.on('error', () => this.fault(generation, 'process-error'));
     socket.on('close', () => this.fault(generation, 'process-exit'));
+    if (trailing.length > 0) handleChunk(trailing);
+
+    // Register default workspace before marking daemon connection ready so requests without projectRoot work.
+    const regId = `desktop-main:register:${randomUUID()}`;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.nativeRequests.delete(regId);
+        reject(new Error('Daemon default workspace registration timed out'));
+      }, 5_000);
+      this.nativeRequests.set(regId, { resolve: () => resolve(), reject, timer });
+      socket.write(`${JSON.stringify({ id: regId, method: 'workspace.register', params: { workspace: this.options.cwd } })}\n`, (err) => {
+        if (err) {
+          this.nativeRequests.delete(regId);
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    }).catch((error) => {
+      socket.destroy();
+      this.stopped = true;
+      this.options.onFault('spawn-failed');
+      throw error;
+    });
+
+    this.daemonSocket = socket;
   }
 
   private withLifecycle(operation: 'start' | 'stop' | 'restart', action: () => Promise<void>): Promise<void> {

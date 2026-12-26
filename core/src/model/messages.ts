@@ -7,6 +7,7 @@ import {
   type ProviderCapabilities, type RetryPolicy,
 } from './http.js';
 import type { ModelMessage, ModelRequest, ProviderEvent } from '../kernel/loop.js';
+import { PROMPT_BOUNDARY } from '../kernel/prompt.js';
 import { imageInputOf, resolveRequestImages } from './images.js';
 import { asRecord, booleanCapability, numberCapability, parseArgs, tokenCount, type JsonRecord, type ModelProvider } from './common.js';
 import type { ImageReference } from '../media.js';
@@ -15,6 +16,7 @@ interface MessagesCapabilities extends ProviderCapabilities {
   readonly streaming: boolean;
   readonly parallelToolCalls: boolean;
   readonly maxOutputTokens: number;
+  readonly cacheControl: boolean;
 }
 
 interface MessagesProviderOptions {
@@ -94,6 +96,7 @@ export const MESSAGES_CAPABILITIES: MessagesCapabilities = Object.freeze({
   streaming: true,
   parallelToolCalls: false,
   maxOutputTokens: 8192,
+  cacheControl: true,
 });
 
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -104,7 +107,23 @@ export function capabilitiesOf(requested: Readonly<Record<string, unknown>> = {}
     streaming: booleanCapability(resolved.streaming, 'streaming'),
     parallelToolCalls: booleanCapability(resolved.parallelToolCalls, 'parallelToolCalls'),
     maxOutputTokens: numberCapability(resolved.maxOutputTokens, 'maxOutputTokens'),
+    cacheControl: booleanCapability(resolved.cacheControl, 'cacheControl'),
   });
+}
+
+function buildSystemPayload(system: string | undefined, cacheControl: boolean) {
+  if (system === undefined || system === '') return system;
+  if (!cacheControl) return system;
+  const boundaryIndex = system.indexOf(PROMPT_BOUNDARY);
+  if (boundaryIndex < 0) {
+    return [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }];
+  }
+  const staticPart = system.slice(0, boundaryIndex).trimEnd();
+  const dynamicPart = system.slice(boundaryIndex);
+  const blocks: { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }[] = [];
+  if (staticPart !== '') blocks.push({ type: 'text', text: staticPart, cache_control: { type: 'ephemeral' } });
+  if (dynamicPart !== '') blocks.push({ type: 'text', text: dynamicPart });
+  return blocks;
 }
 
 // Messages 端点位于 `/v1` 下；baseURL 已包含该路径时不重复追加。
@@ -191,12 +210,13 @@ export function createMessagesProvider({
         model,
         max_tokens: budget,
         stream: effective.streaming,
-        system: request.system,
+        system: buildSystemPayload(request.system, effective.cacheControl),
         messages: toWireMessages(request.messages ?? [], images),
-        tools: (request.tools ?? []).map((tool) => ({
+        tools: (request.tools ?? []).map((tool, index, list) => ({
           name: tool.name,
           description: tool.description,
           input_schema: tool.parameters,
+          ...(effective.cacheControl && index === list.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
         })),
       }),
     }, retry);

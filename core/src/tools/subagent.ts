@@ -42,6 +42,7 @@ import {
   type ModeDirectories, type ModeFile, type ModePromptFragment,
 } from '../kernel/modes.js';
 import { createConfig } from '../kernel/config.js';
+import { hasRoleRoute, type ModelRole } from '../kernel/model-services.js';
 import { createDecisionChain } from '../kernel/policy.js';
 import { createLogger } from '../kernel/log.js';
 import { loadAssembly, type Plugin } from '../kernel/assembly.js';
@@ -81,6 +82,11 @@ export interface SubagentDeps {
   readonly authorizeScreenCapture?: () => Promise<AbortSignal>;
   config: ReturnType<typeof createConfig>;
   provider: SubagentProvider;
+  readonly modelConfig?: () => Record<string, unknown>;
+  readonly resolveRoleProvider?: (
+    role: ModelRole,
+    generation?: { readonly outputTokensCeiling?: number; readonly thinkingEffort?: SubagentProvider['thinkingEffort'] },
+  ) => SubagentProvider;
   chain: ReturnType<typeof createDecisionChain>;
   prompt: { staticPrefix: string };
   directory: string;
@@ -103,6 +109,7 @@ export interface SubagentDeps {
   extensionHooks?: () => ExtensionHookRegistry | undefined;
   /** Optional durable task engine binding subrun lifecycles as child tasks of the parent turn. */
   readonly durable?: DurableEngine;
+  readonly onModelUsage?: import('../kernel/loop.js').LoopOptions['onModelUsage'];
 }
 
 export interface SubagentRuntime {
@@ -326,16 +333,23 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         const parentTaskId = record.parentRunId === undefined
           ? null
           : deps.durable.store.getSubmissionTaskId(`turn:${deps.sessionId}:${record.parentRunId}`) ?? null;
-        const submitted = deps.durable.submit({
-          requestId: `subrun:${deps.sessionId}:${subrunId}`,
-          sessionId: deps.sessionId,
-          parentTaskId,
-          kind: 'subrun',
-          phase: 'starting',
-          sideEffectClass: 'external_side_effect',
-          checkpoint: { subrunId, parentRunId: record.parentRunId ?? null },
-        });
-        record.durableTaskId = submitted.taskId;
+        try {
+          const submitted = deps.durable.submit({
+            requestId: `subrun:${deps.sessionId}:${subrunId}`,
+            sessionId: deps.sessionId,
+            parentTaskId,
+            kind: 'subrun',
+            phase: 'starting',
+            sideEffectClass: 'external_side_effect',
+            checkpoint: { subrunId, parentRunId: record.parentRunId ?? null },
+            sessionDir: deps.directory,
+          });
+          record.durableTaskId = submitted.taskId;
+        } catch (error) {
+          registry.delete(subrunId);
+          parentSignal?.removeEventListener('abort', abortParent);
+          throw error;
+        }
       }
       let started = false;
       let referenceReady = false;
@@ -682,7 +696,38 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           }
           const outputContract = prepared.outputContract;
           const limits = prepared.limits;
-          const provider = prepared.provider;
+          const modelConfig = deps.modelConfig !== undefined
+            ? deps.modelConfig()
+            : typeof deps.config.model === 'object' && deps.config.model !== null && !Array.isArray(deps.config.model)
+              ? deps.config.model as Record<string, unknown>
+              : undefined;
+          const useRoutedRole = deps.resolveRoleProvider !== undefined && modelConfig !== undefined && hasRoleRoute(modelConfig, 'subagent');
+          const explicitThinking = typeof (args as { thinkingEffort?: unknown }).thinkingEffort === 'string';
+          const roleGenerationBase = {
+            ...(prepared.provider.outputTokens === undefined ? {} : { outputTokensCeiling: prepared.provider.outputTokens }),
+            ...(prepared.provider.thinkingEffort === undefined ? {} : { thinkingEffort: prepared.provider.thinkingEffort }),
+          };
+          let provider: typeof prepared.provider;
+          let ownsRoleProvider = false;
+          if (useRoutedRole) {
+            try {
+              provider = deps.resolveRoleProvider!('subagent', Object.keys(roleGenerationBase).length === 0 ? undefined : roleGenerationBase);
+              ownsRoleProvider = true;
+            } catch (error) {
+              if (!explicitThinking && roleGenerationBase.thinkingEffort !== undefined
+                && typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'provider_thinking_unsupported') {
+                const withoutThinking = {
+                  ...(roleGenerationBase.outputTokensCeiling === undefined ? {} : { outputTokensCeiling: roleGenerationBase.outputTokensCeiling }),
+                };
+                provider = deps.resolveRoleProvider!('subagent', Object.keys(withoutThinking).length === 0 ? undefined : withoutThinking);
+                ownsRoleProvider = true;
+              } else {
+                throw error;
+              }
+            }
+          } else {
+            provider = prepared.provider;
+          }
           const childPermission = prepared.permission;
           const parentTools = new Set(kernel.manifest().map(({ name }) => name));
           if (lifecycle === undefined) releaseLocal();
@@ -848,6 +893,15 @@ const { session, acceptance, steering } = beginChildRun({
                 requestDiagnosticsEnabled: deps.requestDiagnosticsEnabled,
                 onRequestDiagnostic: deps.onRequestDiagnostic,
                 sessionId: id,
+                usagePurpose: 'subagent',
+                ...(deps.onModelUsage === undefined ? {} : {
+                  onModelUsage: (req, evts, meta) => deps.onModelUsage!(req, evts, {
+                    ...meta,
+                    purpose: 'subagent',
+                    ...(typeof (provider as unknown as { name?: unknown }).name === 'string' ? { providerName: (provider as unknown as { name: string }).name } : {}),
+                    ...(typeof provider.model === 'string' ? { modelName: provider.model } : {}),
+                  }),
+                }),
                 onProgress: lifecycle?.onProgress,
                 ...(runId === undefined ? {} : { parentRunId: runId }),
                 ...(executionId === undefined ? {} : { parentExecutionId: executionId }),
@@ -1061,7 +1115,13 @@ const { session, acceptance, steering } = beginChildRun({
                           try { await closeManagedProcesses?.(); }
                           finally {
                             try { await deps.finiteCommands?.finishRun(id, acceptance.runId); }
-                            finally { try { await closeMcp?.(); } finally { await session.close(); } }
+                            finally {
+                              try { await closeMcp?.(); }
+                              finally {
+                                try { await session.close(); }
+                                finally { if (ownsRoleProvider) provider.close?.(); }
+                              }
+                            }
                           }
                         }
                       }

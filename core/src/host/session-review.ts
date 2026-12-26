@@ -1,10 +1,12 @@
 import { createConfig, type ConfigSnapshot } from '../kernel/config.js';
 import { KernelError } from '../kernel/error.js';
+import { hasRoleRoute, type ModelRole } from '../kernel/model-services.js';
 import type { LoggerBackend } from '../kernel/log.js';
 import type { PolicyReviewRecord, PolicyReviewRequest, PolicyRule } from '../kernel/policy.js';
 import type { ReviewFacts } from '../kernel/reviewer.js';
 import type { SessionLog } from '../session/session.js';
 import type { DelegationGrant } from './agent-control.js';
+import type { HostGenerationOptions, HostProvider } from './provider.js';
 import { inactiveGrantOutcome, isGrantActive, selectReviewEvidence, staleReviewOutcome } from './review-evidence.js';
 import { createSessionReviewer, narrowReviewerSettings, reviewerRouteFields, reviewerSettings } from './reviewer.js';
 import type { HostSessionBase, ProjectEnvironment } from './types.js';
@@ -33,6 +35,7 @@ interface SessionReviewContext {
   readonly workspaceTrusted: boolean;
   readonly logger?: Pick<LoggerBackend, 'log'>;
   readonly initialGrant?: DelegationGrant;
+  readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
   refreshGrant?(): Promise<DelegationGrant | undefined>;
 }
 
@@ -49,7 +52,7 @@ function reviewRuleOf(rule: PolicyRule, source: 'session' | 'config'): NonNullab
 }
 
 export function createSessionReview({
-  id, projectRoot, config, trustedConfig, configuredRules, session, state, workspaceTrusted, logger, initialGrant, refreshGrant,
+  id, projectRoot, config, trustedConfig, configuredRules, session, state, workspaceTrusted, logger, initialGrant, resolveRoleProvider, refreshGrant,
 }: SessionReviewContext) {
   const merged = reviewerSettings(config);
   const trusted = trustedConfig === undefined ? merged : reviewerSettings(trustedConfig);
@@ -77,7 +80,16 @@ export function createSessionReview({
   }
   const reviewer = createSessionReviewer({
     settings,
-    provider: () => state.generation.provider.withGeneration({ outputTokensCeiling: settings.maxOutputTokens }),
+    provider: () => {
+      const ceiling = liveGrant?.maxOutputTokens === undefined
+        ? settings.maxOutputTokens
+        : Math.min(settings.maxOutputTokens, liveGrant.maxOutputTokens);
+      const generationModel = state.generation.model;
+      if (resolveRoleProvider !== undefined && generationModel !== undefined && hasRoleRoute(generationModel, 'reviewer')) {
+        return resolveRoleProvider('reviewer', { outputTokensCeiling: ceiling }, generationModel);
+      }
+      return state.generation.provider.withGeneration({ outputTokensCeiling: ceiling });
+    },
     factsOf: (request): ReviewFacts => ({
       tool: request.tool,
       args: request.input,

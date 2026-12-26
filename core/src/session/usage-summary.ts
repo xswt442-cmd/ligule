@@ -26,6 +26,9 @@ export interface UsageBucket {
 export interface UsageSummary {
   readonly agent: UsageBucket;
   readonly reviewer: UsageBucket;
+  readonly compaction: UsageBucket;
+  readonly memory: UsageBucket;
+  readonly subagent: UsageBucket;
 }
 
 interface Counter {
@@ -60,7 +63,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function purposeOf(value: unknown): UsagePurpose {
-  return value === 'reviewer' ? 'reviewer' : 'agent';
+  if (value === 'reviewer' || value === 'compaction' || value === 'memory' || value === 'subagent') return value;
+  return 'agent';
 }
 
 function add(counter: Counter, event: Record<string, unknown>): void {
@@ -102,11 +106,22 @@ function bucketOf(counter: Counter): UsageBucket {
 }
 
 export function summarizeUsage(events: readonly unknown[]): UsageSummary {
-  const agent = emptyCounter();
-  const reviewer = emptyCounter();
+  const counters: Record<UsagePurpose, Counter> = {
+    agent: emptyCounter(),
+    reviewer: emptyCounter(),
+    compaction: emptyCounter(),
+    memory: emptyCounter(),
+    subagent: emptyCounter(),
+  };
   for (const event of events) {
     if (!isRecord(event) || event.kind !== 'usage') continue;
-    add(purposeOf(event.purpose) === 'reviewer' ? reviewer : agent, event);
+    add(counters[purposeOf(event.purpose)], event);
   }
-  return { agent: bucketOf(agent), reviewer: bucketOf(reviewer) };
+  return {
+    agent: bucketOf(counters.agent),
+    reviewer: bucketOf(counters.reviewer),
+    compaction: bucketOf(counters.compaction),
+    memory: bucketOf(counters.memory),
+    subagent: bucketOf(counters.subagent),
+  };
 }

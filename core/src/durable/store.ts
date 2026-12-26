@@ -38,6 +38,11 @@ function rowToTask(row: Record<string, unknown>): DurableTaskRecord {
     outcome: row.outcome_json === null || row.outcome_json === undefined
       ? null
       : (parseJson(row.outcome_json, null) as DurableTaskOutcome | null),
+    ownerId: row.owner_id === null || row.owner_id === undefined ? null : String(row.owner_id),
+    ownerPid: row.owner_pid === null || row.owner_pid === undefined ? null : Number(row.owner_pid),
+    leaseExpiresAt: row.lease_expires_at === null || row.lease_expires_at === undefined ? null : Number(row.lease_expires_at),
+    reconciledAt: row.reconciled_at === null || row.reconciled_at === undefined ? null : Number(row.reconciled_at),
+    sessionDir: row.session_dir === null || row.session_dir === undefined ? null : String(row.session_dir),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -61,6 +66,9 @@ export interface DurableTaskStore {
   listByStatus(statuses: readonly DurableTaskStatus[], tx?: SqliteDatabase): DurableTaskRecord[];
   listBySignalKey(signalKey: string, tx?: SqliteDatabase): DurableTaskRecord[];
   listChildren(parentTaskId: string, tx?: SqliteDatabase): DurableTaskRecord[];
+  listUnreconciledUnknownOutcomes(tx?: SqliteDatabase): DurableTaskRecord[];
+  markReconciled(taskId: string, reconciledAt: number, tx?: SqliteDatabase): void;
+  renewLeases(ownerId: string, leaseExpiresAt: number, now: number, tx?: SqliteDatabase): void;
   nextWakeAt(tx?: SqliteDatabase): number | null;
 }
 
@@ -89,8 +97,10 @@ export function createDurableTaskStore(db: SqliteDatabase, options?: { readonly 
         INSERT INTO durable_tasks (
           id, kind, owner_session_id, parent_task_id, status, phase, checkpoint_json,
           side_effect_class, dispatched, wake_at, signal_key, signal_payload_json,
-          signal_timeout_at, attempt, max_attempts, outcome_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+          signal_timeout_at, attempt, max_attempts, outcome_json,
+          owner_id, owner_pid, lease_expires_at, reconciled_at, session_dir,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
       `).run(
         record.id,
         record.kind,
@@ -108,6 +118,11 @@ export function createDurableTaskStore(db: SqliteDatabase, options?: { readonly 
         record.attempt,
         record.maxAttempts,
         record.outcome === null ? null : JSON.stringify(record.outcome),
+        record.ownerId ?? null,
+        record.ownerPid ?? null,
+        record.leaseExpiresAt ?? null,
+        record.reconciledAt ?? null,
+        record.sessionDir ?? null,
         record.createdAt,
         record.updatedAt,
       );
@@ -128,6 +143,11 @@ export function createDurableTaskStore(db: SqliteDatabase, options?: { readonly 
           attempt = ?,
           max_attempts = ?,
           outcome_json = ?,
+          owner_id = ?,
+          owner_pid = ?,
+          lease_expires_at = ?,
+          reconciled_at = ?,
+          session_dir = ?,
           updated_at = ?
         WHERE id = ?;
       `).run(
@@ -143,6 +163,11 @@ export function createDurableTaskStore(db: SqliteDatabase, options?: { readonly 
         record.attempt,
         record.maxAttempts,
         record.outcome === null ? null : JSON.stringify(record.outcome),
+        record.ownerId ?? null,
+        record.ownerPid ?? null,
+        record.leaseExpiresAt ?? null,
+        record.reconciledAt ?? null,
+        record.sessionDir ?? null,
         record.updatedAt,
         record.id,
       );
@@ -189,6 +214,25 @@ export function createDurableTaskStore(db: SqliteDatabase, options?: { readonly 
         'SELECT * FROM durable_tasks WHERE parent_task_id = ? ORDER BY created_at ASC;',
       ).all(parentTaskId) as Record<string, unknown>[];
       return rows.map(rowToTask);
+    },
+
+    listUnreconciledUnknownOutcomes(tx) {
+      const rows = pick(tx).prepare(
+        "SELECT * FROM durable_tasks WHERE status = 'failed' AND reconciled_at IS NULL AND outcome_json LIKE '%\"tool_outcome_unknown\"%' ORDER BY created_at ASC, id ASC;",
+      ).all() as Record<string, unknown>[];
+      return rows.map(rowToTask);
+    },
+
+    markReconciled(taskId, reconciledAt, tx) {
+      pick(tx).prepare(
+        'UPDATE durable_tasks SET reconciled_at = ?, updated_at = ? WHERE id = ?;',
+      ).run(reconciledAt, reconciledAt, taskId);
+    },
+
+    renewLeases(ownerId, leaseExpiresAt, now, tx) {
+      pick(tx).prepare(
+        "UPDATE durable_tasks SET lease_expires_at = ?, updated_at = ? WHERE status = 'running' AND owner_id = ?;",
+      ).run(leaseExpiresAt, now, ownerId);
     },
 
     nextWakeAt(tx) {

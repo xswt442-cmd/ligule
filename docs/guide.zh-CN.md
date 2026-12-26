@@ -428,6 +428,27 @@ executablePath = "/absolute/path/to/chromium"
 
 TUI 输入 `/browser` 可查看配置、可用性、Permission、暂停状态和 MCP 连接状态。`/browser stop` 会暂停并终止当前 Session 及派生任务的浏览器进程，`/browser resume` 只解除暂停而不会启动浏览器实例。运行中的轮次也可执行 stop，外控只读会话不能本地执行这两项操作（需先接管或关闭外控会话）。桌面版的 Browser Stop 使用相同的 Session 范围。人工停止、取消轮次、关闭 Session 或撤销生效的 MCP 信任会终止对应浏览器进程，恢复后下次需要浏览器工具时才会重新连接。
 
+## 角色路由、分代压缩与长期记忆
+
+在 `model.services` 中可配置 `api` 为 `messages`、`chat-completions`、`responses`（可选 `responsesWebSocket = true`）或 `gemini` 的模型服务，并通过 `[model.routing]` 为 `primary`、`compaction`、`memory`、`subagent`、`reviewer` 分配服务与模型；未配置角色继承 `primary`，引用不存在的服务或模型会在加载时立即报错。
+
+`compact` 工具支持 `status`（包含分代块计数与 `cache_ledger` 命中率）、`blocks`、`read`、`spill`、`compress`（支持 `m0000` 形式短引用 `fromRef`/`toRef` 与可选 `topic`）、`decompress`（支持可选 `oneLevel` 仅展开一层合并块）以及跨摘要与已折叠原文的 `search`。
+
+跨会话长期记忆默认关闭，需要在用户配置中显式开启：
+
+```toml
+[memory]
+enabled = true
+idleDelayMs = 60000
+maxUnusedDays = 30
+maxIndexBytes = 4096
+extractBatchLimit = 4
+```
+
+不可信项目配置层无法开启 `memory.enabled`，也无法覆盖 `idleDelayMs`、`maxUnusedDays`、`maxIndexBytes` 或 `extractBatchLimit`。`memory` 工具仅允许访问当前工作区标识或 `global` 作用域，其中 `pin` 与 `forget` 操作需要写入权限。巩固后的 Markdown 文件与独立本地 Git 基线只存放在 `dataRoot()/memories/` 下，不修改用户项目仓库。可使用 `ligule memory list`、`ligule memory consolidate` 与 `ligule memory forget <scope>/<slug>` 查看与管理。
+
+相邻旧代压缩块的自动合并默认启用，可通过 `[compaction].autoMergeOldBlocks = false` 关闭。
+
 ## 常见问题
 
 - `tui_terminal_required`：请在交互式终端运行 `ligule`，脚本中使用 `ligule run`。

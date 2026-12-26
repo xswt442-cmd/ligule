@@ -254,21 +254,23 @@ export async function connectDaemonClient(
       const id = nextId;
       nextId += 1;
       return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new KernelError('daemon_request_timeout', { detail: method }));
-        }, timeoutMs);
+        const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+          ? setTimeout(() => {
+              pending.delete(id);
+              reject(new KernelError('daemon_request_timeout', { detail: method }));
+            }, timeoutMs)
+          : undefined;
         pending.set(id, {
           resolve: (value) => resolve(value as T),
           reject,
-          timer,
+          timer: timer as ReturnType<typeof setTimeout>,
         });
         socket.write(`${JSON.stringify({ id, method, params })}\n`, (err) => {
           if (err) {
             const entry = pending.get(id);
             if (entry) {
               pending.delete(id);
-              clearTimeout(entry.timer);
+              if (entry.timer !== undefined) clearTimeout(entry.timer);
               entry.reject(new KernelError('daemon_connection_error', { cause: err, detail: err.message }));
             }
             socket.destroy();

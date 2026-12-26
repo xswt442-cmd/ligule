@@ -6,6 +6,26 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 模型协议扩展至 OpenAI Responses API（HTTP SSE/JSON 与 Node.js 24 原生 WebSocket）及原生 Gemini API（`v1beta`，`x-goog-api-key` 请求头鉴权）。
+- 新增 `[model.routing]` 五角色多模型路由（`primary`、`compaction`、`memory`、`subagent`、`reviewer`）与五类用途用量分账。
+- 新增 SQLite `v016_cache_and_memory` v2 迁移、Messages `cache_control` 断点、会话级 `prompt_cache_key`、`cache_ledger` 缓存命中归因与 `usage.diagnostics` 的 `cacheHealth` 摘要。
+- 压缩引擎升级至 Checkpoint v3（无损兼容 v1/v2），支持 `mNNNN` 短引用、任意不相邻区间折叠、`young → old` 晋升合并、按需解压与跨摘要/原文检索；`compact` 工具新增 `decompress` 与 `search`。
+- 新增默认关闭的两阶段跨会话长期记忆管线（`[memory]` 配置、fail-closed 脱敏、Durable 空闲抽取、巩固衰减、独立 Git 基线、`PROMPT_BOUNDARY` 后有界动态索引、`memory` 工具、`memory.list`/`memory.forget`/`memory.consolidate` 协议方法与 `ligule memory` 命令）。
+
+### English
+
+**Added (experimental)**
+
+- Added OpenAI Responses API (HTTP SSE/JSON and Node.js 24 native WebSocket) and native Gemini API (`v1beta` with `x-goog-api-key` header auth).
+- Added `[model.routing]` five-role model routing (`primary`, `compaction`, `memory`, `subagent`, `reviewer`) and five-purpose usage accounting.
+- Added SQLite `v016_cache_and_memory` v2 migration, Messages `cache_control` breakpoints, session `prompt_cache_key`, `cache_ledger` hit/miss attribution, and `cacheHealth` in `usage.diagnostics`.
+- Upgraded compaction to Checkpoint v3 (compatible with v1/v2) with `mNNNN` short refs, non-adjacent range folding, `young → old` promotion and merging, decompression, and cross-summary/raw search; added `decompress` and `search` actions to `compact`.
+- Added opt-in two-phase cross-session long-term memory (`[memory]` config, fail-closed redaction, Durable idle extraction, consolidation with decay pruning, isolated Git baseline, dynamic index after `PROMPT_BOUNDARY`, `memory` tool, `memory.list`/`memory.forget`/`memory.consolidate` protocol methods, and `ligule memory` CLI commands).
+
 ## [0.1.5] - 2026-12-26
 
 ### 简体中文

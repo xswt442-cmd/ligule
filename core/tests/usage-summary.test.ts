@@ -33,6 +33,18 @@ test('the summary keeps the agent and reviewer accounts apart', () => {
   });
 });
 
+test('the summary keeps compaction, memory, and subagent accounts separate', () => {
+  const summary = summarizeUsage([
+    { kind: 'usage', purpose: 'compaction', source: 'summary', input: 40, output: 6, estimated: 50 },
+    { kind: 'usage', purpose: 'memory', input: 25, output: 5, estimated: 30 },
+    { kind: 'usage', purpose: 'subagent', input: 80, output: 12, estimated: 90 },
+  ]);
+  assert.equal(summary.agent.requests, 0);
+  assert.equal(summary.compaction.input, 40);
+  assert.equal(summary.memory.input, 25);
+  assert.equal(summary.subagent.input, 80);
+});
+
 test('a cache hit is part of the input total, never an extra charge', () => {
   const summary = summarizeUsage([
     { kind: 'usage', purpose: 'agent', input: 100, output: 4, estimated: 110, cache: cache(60) },

@@ -52,9 +52,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function projectModelView(
   events: readonly SessionEvent[],
-  blocks: readonly Pick<CompactionBlock, 'fromSeq' | 'toSeq' | 'text'>[] = [],
+  blocks: readonly Pick<CompactionBlock, 'fromSeq' | 'toSeq' | 'text' | 'active'>[] = [],
 ): unknown[] {
   if (events.some((event) => event.kind === 'operationStarted')) return [];
+  const activeBlocks = blocks
+    .filter((block) => block.active !== false)
+    .slice()
+    .sort((left, right) => left.fromSeq - right.fromSeq);
   const view = [];
   const acceptedRunInputs = new Map<string, string>();
   const parentRunCalls = new Set(events.flatMap((event) => {
@@ -68,8 +72,8 @@ export function projectModelView(
       && typeof event.inputId === 'string' && typeof event.text === 'string') {
       acceptedRunInputs.set(event.inputId, event.text);
     }
-    while (blockIndex < blocks.length && event.seq > blocks[blockIndex].toSeq) blockIndex += 1;
-    const block = blocks[blockIndex];
+    while (blockIndex < activeBlocks.length && event.seq > activeBlocks[blockIndex].toSeq) blockIndex += 1;
+    const block = activeBlocks[blockIndex];
     if (block !== undefined && event.seq >= block.fromSeq) {
       if (event.seq === block.fromSeq) view.push({ role: 'user', text: block.text });
       continue;

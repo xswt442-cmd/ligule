@@ -73,5 +73,7 @@ export { createMemoryConnectionPair } from './host/memory.js';
 export { createHost, serveHost, providerFromConfig, hostProviderFromConfig, compactionLimitsOf } from './host/host.js';
 export { createMessagesProvider, capabilitiesOf, MESSAGES_CAPABILITIES } from './model/messages.js';
 export { createChatCompletionsProvider, chatCompletionsCapabilities, CHAT_COMPLETIONS_CAPABILITIES } from './model/chat-completions.js';
+export { createResponsesProvider, responsesCapabilities, RESPONSES_CAPABILITIES } from './model/responses.js';
+export { createGeminiProvider, geminiCapabilities, GEMINI_CAPABILITIES } from './model/gemini.js';
 export { DEFAULT_RETRY } from './model/http.js';
 export { resultOf, failureOf, refusalOf, spillContent, resultLimit, DEFAULT_RESULT_BYTES } from './kernel/result.js';

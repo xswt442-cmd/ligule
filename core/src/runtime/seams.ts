@@ -5,6 +5,7 @@
  */
 import { access, realpath } from 'node:fs/promises';
 import type { ConfigSnapshot } from '../kernel/config.js';
+import type { ModelRole } from '../kernel/model-services.js';
 import type { ModelProvider } from '../kernel/loop.js';
 import type { PermissionContext, PermissionProfile, PermissionNetwork, PermissionCapabilities, PermissionContextOptions } from '../kernel/permission.js';
 import type { createFiniteCommandRegistry } from '../capability/finite-command.js';
@@ -50,6 +51,9 @@ export interface RuntimeModelProvider extends ModelProvider {
   readonly contextTokens?: number;
   readonly thinkingCapability?: ThinkingCapability;
   readonly thinkingEffort?: DeepSeekThinkingEffort;
+  readonly responsesWebSocket?: boolean;
+  readonly lastResponseId?: string;
+  close?(): void;
   withModel(model: string): RuntimeModelProvider;
   withGeneration(options: RuntimeGenerationOptions): RuntimeModelProvider;
 }
@@ -61,6 +65,7 @@ export interface RuntimeModelProvider extends ModelProvider {
  */
 export interface ModelService {
   resolveProvider(config: ConfigSnapshot, generation?: RuntimeGenerationOptions): RuntimeModelProvider;
+  resolveRoleProvider(config: ConfigSnapshot, role: ModelRole, generation?: RuntimeGenerationOptions): RuntimeModelProvider;
   discoverModels: typeof discoverModels;
 }
 
@@ -125,8 +130,14 @@ export interface CompactionService {
   createCompaction: typeof createCompaction;
 }
 
+import type { MemoryConfig } from '../memory/config.js';
+import type { MemoryExtractionRecord } from '../memory/extract.js';
+import type { DurableTaskRecord } from '../durable/types.js';
+import type { SessionEvent } from '../session/event-types.js';
+import type { usageEvent } from '../session/usage.js';
+
 /**
- * Record shape reserved for cross-session long-term memory (v0.1.6+).
+ * Record shape for cross-session long-term memory.
  *
  * @experimental
  */
@@ -138,15 +149,38 @@ export interface MemoryEntry {
 }
 
 /**
- * 7. Cross-session long-term memory seam. Disabled by default in v0.1.5.
+ * 7. Cross-session long-term memory seam. Disabled by default (`[memory].enabled = false`).
  *
  * @experimental
  */
 export interface MemoryService {
   readonly enabled: boolean;
+  readonly config?: MemoryConfig;
   read(scope: string, query?: string): Promise<readonly MemoryEntry[]>;
   write(entry: MemoryEntry): Promise<void>;
   remove(scope: string, key: string): Promise<void>;
+  readonly scheduleExtraction?: (input: {
+    readonly sessionId: string;
+    readonly workspaceIdentity: string;
+    readonly events: readonly SessionEvent[];
+    readonly ephemeral?: boolean;
+    readonly isOperationSession?: boolean;
+    readonly isSubagent?: boolean;
+    readonly memoryConfig?: MemoryConfig;
+  }) => DurableTaskRecord | null;
+  readonly runDueExtractions?: (input: {
+    readonly readEvents: (sessionId: string) => Promise<readonly SessionEvent[]>;
+    readonly isSessionActive: (sessionId: string) => boolean;
+    readonly skipResume?: boolean;
+    readonly workspaceIdentity?: string;
+    readonly memoryConfig?: MemoryConfig;
+    readonly resolveProvider?: () => ModelProvider;
+    readonly onUsage?: (sessionId: string, event: NonNullable<ReturnType<typeof usageEvent>>) => void | Promise<void>;
+    readonly onUsageError?: (sessionId: string, error: unknown) => void;
+    readonly signal?: AbortSignal;
+    readonly onMorePending?: () => void;
+  }) => Promise<number>;
+  queryExtractions?(options?: { readonly workspaceIdentity?: string; readonly limit?: number }): MemoryExtractionRecord[];
 }
 
 export const MODEL_SERVICE: ServiceToken<ModelService> = createServiceToken<ModelService>('runtime.model');
