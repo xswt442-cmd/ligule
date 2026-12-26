@@ -194,6 +194,13 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
       );
     `,
   }),
+  Object.freeze({
+    version: 4,
+    name: 'v016_memory_tombstone_sources',
+    sql: `
+      ALTER TABLE memory_tombstones ADD COLUMN forgotten_extraction_ids_json TEXT NOT NULL DEFAULT '[]';
+    `,
+  }),
 ]);
 
 function validateMigrations(migrations: readonly SqliteMigration[]): void {

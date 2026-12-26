@@ -414,13 +414,27 @@ export async function forgetMemoryItem(options: {
   }>(lockPath, {
     run: async () => {
       const removed = options.db.transaction((tx) => {
+        const currentItem = tx.prepare('SELECT source_extraction_ids_json FROM memory_items WHERE scope = ? AND slug = ?;').get(options.scope, options.slug) as { source_extraction_ids_json?: string } | undefined;
         const deleted = tx.prepare('DELETE FROM memory_items WHERE scope = ? AND slug = ?;').run(options.scope, options.slug);
         if (Number(deleted.changes ?? 0) <= 0) return false;
+        const existingTombstone = tx.prepare('SELECT forgotten_extraction_ids_json FROM memory_tombstones WHERE scope = ? AND slug = ?;').get(options.scope, options.slug) as { forgotten_extraction_ids_json?: string } | undefined;
+        const parseIds = (raw: string | undefined): string[] => {
+          if (typeof raw !== 'string' || raw === '') return [];
+          try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+          } catch {
+            return [];
+          }
+        };
+        const mergedIds = [...new Set([...parseIds(existingTombstone?.forgotten_extraction_ids_json), ...parseIds(currentItem?.source_extraction_ids_json)])];
         tx.prepare(`
-          INSERT INTO memory_tombstones (scope, slug, forgotten_at)
-          VALUES (?, ?, ?)
-          ON CONFLICT(scope, slug) DO UPDATE SET forgotten_at = excluded.forgotten_at;
-        `).run(options.scope, options.slug, Date.now());
+          INSERT INTO memory_tombstones (scope, slug, forgotten_at, forgotten_extraction_ids_json)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(scope, slug) DO UPDATE SET
+            forgotten_at = excluded.forgotten_at,
+            forgotten_extraction_ids_json = excluded.forgotten_extraction_ids_json;
+        `).run(options.scope, options.slug, Date.now(), JSON.stringify(mergedIds));
         return true;
       });
       if (!removed) {
@@ -482,21 +496,38 @@ export async function consolidateMemories(options: {
         updated_at: number;
       }[];
       const tombstones = new Map<string, number>();
-      for (const row of options.db.prepare('SELECT scope, slug, forgotten_at FROM memory_tombstones;').all() as unknown as {
+      const forgottenExtractionIds = new Set<string>();
+      for (const row of options.db.prepare('SELECT scope, slug, forgotten_at, forgotten_extraction_ids_json FROM memory_tombstones;').all() as unknown as {
         scope: string;
         slug: string;
         forgotten_at: number;
+        forgotten_extraction_ids_json?: string;
       }[]) {
         tombstones.set(`${row.scope}::${row.slug}`, Number(row.forgotten_at));
+        if (typeof row.forgotten_extraction_ids_json === 'string' && row.forgotten_extraction_ids_json !== '') {
+          try {
+            const parsed = JSON.parse(row.forgotten_extraction_ids_json);
+            if (Array.isArray(parsed)) {
+              for (const id of parsed) {
+                if (typeof id === 'string') forgottenExtractionIds.add(id);
+              }
+            }
+          } catch {
+            // Ignore malformed JSON while preserving forgotten_at cutoff.
+          }
+        }
       }
       const extractionCreatedAt = new Map<string, number>();
       for (const row of extractions) extractionCreatedAt.set(row.id, Number(row.created_at));
 
-      // Group/deduplicate by (scope, slug); optionally ask memory model to synthesize clean items.
+      // Group/deduplicate by (scope, slug), excluding forgotten sources BEFORE grouping or model synthesis.
       const grouped = new Map<string, CandidateDraft>();
       for (const row of extractions) {
+        if (forgottenExtractionIds.has(row.id)) continue;
         const slug = safePathSegment(row.slug ?? 'session-note').toLowerCase();
         const key = `${row.scope}::${slug}`;
+        const forgottenAt = tombstones.get(key);
+        if (forgottenAt !== undefined && Number(row.created_at) <= forgottenAt) continue;
         const raw = redactMemoryText(row.raw_memory ?? '').text.trim();
         const sum = redactMemoryText(row.rollout_summary ?? '').text.trim();
         const existing = grouped.get(key);
@@ -603,11 +634,10 @@ export async function consolidateMemories(options: {
         for (const draft of drafts) {
           const forgottenAt = tombstones.get(`${draft.scope}::${draft.slug}`);
           if (forgottenAt !== undefined) {
-            const latestSourceAt = draft.sourceExtractionIds.reduce(
-              (max, id) => Math.max(max, extractionCreatedAt.get(id) ?? 0),
-              0,
+            const hasFreshUnforgottenSource = draft.sourceExtractionIds.some(
+              (id) => !forgottenExtractionIds.has(id) && (extractionCreatedAt.get(id) ?? 0) > forgottenAt,
             );
-            if (latestSourceAt <= forgottenAt) continue;
+            if (!hasFreshUnforgottenSource) continue;
           }
           const safeTitle = redactMemoryText(draft.title).text;
           const safeSummary = redactMemoryText(draft.summary).text.slice(0, 300);

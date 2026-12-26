@@ -196,17 +196,35 @@ export function createMemoryService(
             onUsageError: onUsageError === undefined ? undefined : (error) => onUsageError(task.ownerSessionId, error),
           });
         } catch (error) {
-          const current = durable.get(task.id);
-          if (current !== undefined && (current.status === 'pending' || current.status === 'running')) {
-            const started = current.status === 'pending' ? durable.start(task.id) : current;
-            const now = durable.clock.now();
-            const message = redactMemoryText(error instanceof Error ? error.message : String(error)).text.slice(0, 500);
+          const code = (error as { code?: string })?.code;
+          if (code === 'durable_task_not_pending' || code === 'durable_task_terminal' || code === 'durable_task_lease_lost') {
+            continue;
+          }
+          let started;
+          try {
+            started = durable.start(task.id);
+          } catch (claimError) {
+            const claimCode = (claimError as { code?: string })?.code;
+            if (claimCode === 'durable_task_not_pending' || claimCode === 'durable_task_terminal') {
+              continue;
+            }
+            throw claimError;
+          }
+          const fence = { ownerId: started.ownerId, attempt: started.attempt };
+          const now = durable.clock.now();
+          const message = redactMemoryText(error instanceof Error ? error.message : String(error)).text.slice(0, 500);
+          try {
             if (started.attempt < started.maxAttempts) {
               const backoffMs = Math.min(300_000, 1_000 * 2 ** started.attempt);
-              durable.sleepUntil(started.id, now + backoffMs, 'ready_to_extract', started.checkpoint);
+              durable.sleepUntil(started.id, now + backoffMs, 'ready_to_extract', started.checkpoint, fence);
             } else {
-              durable.fail(started.id, { code: 'memory_extract_failed', detail: message });
+              durable.fail(started.id, { code: 'memory_extract_failed', detail: message }, fence);
             }
+          } catch (transitionError) {
+            if ((transitionError as { code?: string })?.code === 'durable_task_lease_lost') {
+              continue;
+            }
+            throw transitionError;
           }
           onUsageError?.(task.ownerSessionId, error);
         } finally {

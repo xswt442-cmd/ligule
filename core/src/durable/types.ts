@@ -57,6 +57,17 @@ export interface DurableTaskOutcome {
 }
 
 /**
+ * Ownership fencing token checked atomically before mutating a leased task.
+ *
+ * @experimental
+ */
+export interface DurableOwnershipFence {
+  readonly ownerId?: string | null;
+  readonly attempt?: number;
+  readonly expectedStatus?: DurableTaskStatus;
+}
+
+/**
  * Persisted durable task record.
  *
  * @experimental

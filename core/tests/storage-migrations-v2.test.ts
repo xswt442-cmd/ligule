@@ -34,9 +34,16 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     assert.deepEqual(v2.appliedVersions, [2]);
 
     // Upgrade to v3.
-    const v3 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const v3 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS.slice(0, 3));
     assert.equal(v3.currentVersion, 3);
     assert.deepEqual(v3.appliedVersions, [3]);
+
+    // Upgrade to v4.
+    const v4 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    assert.equal(v4.currentVersion, 4);
+    assert.deepEqual(v4.appliedVersions, [4]);
+    const tombstoneCols = db.prepare('PRAGMA table_info(memory_tombstones);').all() as { name: string }[];
+    assert.ok(tombstoneCols.some((c) => c.name === 'forgotten_extraction_ids_json'));
 
     // Existing v1 rows survive untouched.
     const sessionRow = db.prepare('SELECT id, title, last_seq FROM sessions WHERE id = ?;').get('s-legacy') as { id: string; title: string; last_seq: number };

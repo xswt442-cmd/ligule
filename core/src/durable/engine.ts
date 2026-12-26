@@ -14,6 +14,7 @@ import {
   isTerminalStatus,
   SYSTEM_DURABLE_CLOCK,
   type DurableClock,
+  type DurableOwnershipFence,
   type DurableResumeSummary,
   type DurableSubmissionInput,
   type DurableSubmissionResult,
@@ -65,7 +66,7 @@ export interface DurableEngine {
     extraTx?: (tx: SqliteDatabase) => void,
   ): DurableTaskRecord;
   /** Park the task in `sleeping` until `wakeAt` (ms) without holding a thread. */
-  sleepUntil(taskId: string, wakeAt: number, nextPhase: string, checkpoint?: unknown): DurableTaskRecord;
+  sleepUntil(taskId: string, wakeAt: number, nextPhase: string, checkpoint?: unknown, fence?: DurableOwnershipFence): DurableTaskRecord;
   /** Park the task in `waiting_signal` for `signalKey`, optionally with a timeout. */
   waitSignal(
     taskId: string,
@@ -76,9 +77,9 @@ export interface DurableEngine {
   /** Deliver a signal payload to waiting tasks keyed by `signalKey`. */
   deliverSignal(signalKey: string, payload: unknown): DurableTaskRecord[];
   /** Mark a task completed with an optional structured outcome. */
-  complete(taskId: string, outcome?: DurableTaskOutcome): DurableTaskRecord;
+  complete(taskId: string, outcome?: DurableTaskOutcome, fence?: DurableOwnershipFence): DurableTaskRecord;
   /** Mark a task failed and cascade cancellation to any non-terminal child tasks. */
-  fail(taskId: string, outcome?: DurableTaskOutcome): DurableTaskRecord[];
+  fail(taskId: string, outcome?: DurableTaskOutcome, fence?: DurableOwnershipFence): DurableTaskRecord[];
   /** Mark a task aborted and cascade cancellation to any non-terminal child tasks. */
   abort(taskId: string, reason?: string): DurableTaskRecord[];
   /** Scan persisted tasks on startup or tick: enforce no-replay for dispatched external side effects. */
@@ -217,15 +218,36 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
     return updated;
   };
 
+  const assertOwnershipFence = (task: DurableTaskRecord, fence?: DurableOwnershipFence): void => {
+    if (fence === undefined) return;
+    if (fence.expectedStatus !== undefined) {
+      if (task.status !== fence.expectedStatus) {
+        throw new KernelError(fence.expectedStatus === 'pending' ? 'durable_task_not_pending' : 'durable_task_lease_lost', {
+          detail: `${task.id}: expected status=${fence.expectedStatus}, got ${task.status}`,
+        });
+      }
+    } else if (task.status !== 'running') {
+      throw new KernelError('durable_task_lease_lost', { detail: `${task.id}: status=${task.status}` });
+    }
+    if (fence.ownerId !== undefined && task.ownerId !== fence.ownerId) {
+      throw new KernelError('durable_task_lease_lost', { detail: `${task.id}: owner mismatch` });
+    }
+    if (fence.attempt !== undefined && task.attempt !== fence.attempt) {
+      throw new KernelError('durable_task_lease_lost', { detail: `${task.id}: attempt mismatch` });
+    }
+  };
+
   const cascadeTerminate = (
     rootId: string,
     rootStatus: 'failed' | 'aborted',
     rootOutcome: DurableTaskOutcome,
+    fence?: DurableOwnershipFence,
   ): DurableTaskRecord[] => {
     const now = clock.now();
     return options.db.transaction((tx) => {
       const updated: DurableTaskRecord[] = [];
       const root = requireTask(store, rootId, tx);
+      assertOwnershipFence(root, fence);
       if (!isTerminalStatus(root.status)) {
         const next: DurableTaskRecord = {
           ...root,
@@ -419,10 +441,11 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       });
     },
 
-    sleepUntil(taskId, wakeAt, nextPhase, checkpoint) {
+    sleepUntil(taskId, wakeAt, nextPhase, checkpoint, fence) {
       const now = clock.now();
       const updated = options.db.transaction((tx) => {
         const task = requireTask(store, taskId, tx);
+        assertOwnershipFence(task, fence);
         if (isTerminalStatus(task.status)) {
           throw new KernelError('durable_task_terminal', { detail: `${taskId}: ${task.status}` });
         }
@@ -491,10 +514,11 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       return delivered;
     },
 
-    complete(taskId, outcome = {}) {
+    complete(taskId, outcome = {}, fence) {
       const now = clock.now();
       const completed = options.db.transaction((tx) => {
         const task = requireTask(store, taskId, tx);
+        assertOwnershipFence(task, fence);
         if (isTerminalStatus(task.status)) return task;
         const next: DurableTaskRecord = {
           ...task,
@@ -512,8 +536,8 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       return completed;
     },
 
-    fail(taskId, outcome = { code: 'durable_task_failed' }) {
-      const result = cascadeTerminate(taskId, 'failed', outcome);
+    fail(taskId, outcome = { code: 'durable_task_failed' }, fence) {
+      const result = cascadeTerminate(taskId, 'failed', outcome, fence);
       scheduler.reschedule();
       return result;
     },
