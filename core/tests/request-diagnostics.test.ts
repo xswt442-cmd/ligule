@@ -23,9 +23,11 @@ test('compaction diagnostic totals remain unknown when any summary request usage
 test('request diagnostics are opt-in, describe the sent request, and omit prompt content', { timeout: 20_000 }, async () => {
   await withTuiHost(async ({ client, sessionId, sessionDirectory, providerRequests }) => {
     const disabled = await client.request('usage.diagnostics', { sessionId, action: 'read' }) as {
-      enabled: boolean; entries: unknown[];
+      enabled: boolean; entries: unknown[]; cacheHealth?: { totalRequests: number };
     };
-    assert.deepEqual(disabled, { enabled: false, entries: [] });
+    assert.equal(disabled.enabled, false);
+    assert.deepEqual(disabled.entries, []);
+    assert.equal(disabled.cacheHealth?.totalRequests, 0);
 
     const enabled = await client.request('usage.diagnostics', { sessionId, action: 'enable' }) as { enabled: boolean };
     assert.equal(enabled.enabled, true);

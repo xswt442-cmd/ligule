@@ -416,8 +416,11 @@ test('ligule run prints the round, asks the terminal once, and the project instr
     assert.match(outcome.stdout, /the file says so/);
     assert.match(outcome.stderr, /Allow read \{"path":"note\.txt","argumentSha256":"[a-f0-9]{64}"\} · arguments 19 bytes · SHA-256 [a-f0-9]{64}\? \[y\/N; d to view full details\]/);
     assert.match(outcome.stderr, /^Session [0-9a-f-]{36}: 2 iterations, 2 model calls$/m);
-    // 项目指令已进入请求体的系统消息。
-    assert.match(outcome.requests[0].system, /print nothing but the answer/);
+    // 项目指令已进入请求体的系统消息（位于 cache_control 静态块之后的动态块中）。
+    const systemBlocks = outcome.requests[0].system as unknown as { type: string; text: string; cache_control?: { type: string } }[];
+    assert.ok(Array.isArray(systemBlocks));
+    assert.deepEqual(systemBlocks[0].cache_control, { type: 'ephemeral' });
+    assert.match(systemBlocks.map((block) => block.text).join('\n'), /print nothing but the answer/);
   } finally {
     // Windows 可能延迟释放子进程的工作目录句柄；遇到 EBUSY 时短暂重试后再清理。
     for (let tries = 0; tries < 40; tries += 1) {
@@ -501,8 +504,10 @@ test('the wire form is named by the config instead of guessed from the address',
 
   assert.equal(providerFromConfig(withApi('messages')).name, 'messages');
   assert.equal(providerFromConfig(withApi('chat-completions')).name, 'chat-completions');
+  assert.equal(providerFromConfig(withApi('responses')).name, 'responses');
+  assert.equal(providerFromConfig(withApi('gemini')).name, 'gemini');
   // 缺少必填项或字段格式错误时应报告具体配置问题，避免向端点发送无效请求。
-  for (const api of [undefined, 'responses']) {
+  for (const api of [undefined, 'unknown-wire']) {
     assert.throws(
       () => providerFromConfig(withApi(api)),
       (error) => (error as { code: string }).code === 'provider_api_form_required' && /messages/.test((error as { detail: string }).detail) && /chat-completions/.test((error as { detail: string }).detail),
@@ -1248,7 +1253,7 @@ test('config.set writes one whitelisted field and reports a concurrent edit inst
       assert.equal(user.exists, true);
       assert.equal(local.version, '', '那一份项目本机覆盖还没写过：版本是空串');
       assert.ok(!JSON.stringify(first.layers).includes(home), '帧里没有文件路径：那格只说层名与版本');
-      assert.deepEqual(first.sources, { 'model.api': 'user', 'model.model': 'user', 'model.baseURL': 'none', 'model.apiKeyEnv': 'none', 'model.services': 'none', 'model.selection': 'none', 'model.outputTokens': 'none', 'policy.mode': 'none', 'policy.rules': 'none', 'mcp.servers': 'none', 'reviewer.enabled': 'none', 'reviewer.maxInputTokens': 'none', 'reviewer.maxOutputTokens': 'none', 'reviewer.timeoutMs': 'none', 'reviewer.maxPerRun': 'none', 'reviewer.maxTotalTokens': 'none' }, '来源包含当前全部可写字段，未写的字段为 none');
+      assert.deepEqual(first.sources, { 'model.api': 'user', 'model.model': 'user', 'model.baseURL': 'none', 'model.apiKeyEnv': 'none', 'model.services': 'none', 'model.selection': 'none', 'model.routing': 'none', 'model.outputTokens': 'none', 'policy.mode': 'none', 'policy.rules': 'none', 'mcp.servers': 'none', 'reviewer.enabled': 'none', 'reviewer.maxInputTokens': 'none', 'reviewer.maxOutputTokens': 'none', 'reviewer.timeoutMs': 'none', 'reviewer.maxPerRun': 'none', 'reviewer.maxTotalTokens': 'none' }, '来源包含当前全部可写字段，未写的字段为 none');
 
       const written = await connection.request('config.set', { field: 'model.model', value: '新的', layer: 'user', version: user.version }) as Write;
       assert.equal(written.created, false);
