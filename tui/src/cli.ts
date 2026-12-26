@@ -1033,7 +1033,7 @@ if (invalidLanguage) {
         if (jsonFlag) console.log(JSON.stringify({ stopped: false, running: false }));
         else console.log(t('daemon 未运行', 'daemon is not running'));
       } else {
-        const client = await connectDaemonClient(descriptor, 'cli');
+        const client = await connectDaemonClient(descriptor, 'cli', { token: descriptor.token });
         try {
           await client.request('daemon.stop');
         } finally {

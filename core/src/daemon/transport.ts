@@ -31,6 +31,7 @@ export interface DaemonHandshakeResponse {
   readonly instanceId?: string;
   /** Server-assigned trust role derived strictly from the presented credential. */
   readonly role?: 'human' | 'controller';
+  readonly tokenKind?: 'ui' | 'control';
   readonly error?: { readonly code: string; readonly detail: string };
 }
 
@@ -206,5 +207,6 @@ export function validateDaemonHandshake(
     protocolVersion: expected.protocolVersion,
     instanceId: expected.instanceId,
     role,
+    tokenKind: isUiToken ? 'ui' : 'control',
   };
 }

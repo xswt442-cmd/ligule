@@ -819,7 +819,7 @@ export interface HostMethodMap {
     };
   };
   readonly 'session.attach': {
-    readonly params: { readonly sessionId: string; readonly afterCursor?: number; readonly projectRoot?: string };
+    readonly params: { readonly sessionId: string; readonly afterCursor?: number; readonly afterEventSeq?: number; readonly projectRoot?: string };
     readonly result: {
       readonly sessionId: string;
       readonly latestCursor: number;
@@ -833,7 +833,7 @@ export interface HostMethodMap {
     };
   };
   readonly 'session.replay': {
-    readonly params: { readonly sessionId: string; readonly afterCursor: number; readonly limit?: number; readonly projectRoot?: string };
+    readonly params: { readonly sessionId: string; readonly afterCursor: number; readonly afterEventSeq?: number; readonly limit?: number; readonly projectRoot?: string };
     readonly result: {
       readonly sessionId: string;
       readonly latestCursor: number;

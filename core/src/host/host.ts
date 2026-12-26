@@ -155,6 +155,7 @@ import type {
   HostProgressSnapshot, HostSessionBase, HostSessionState, InitialSessionSettings, PendingRunAsk, ProjectEnvironment, RuntimeConfig,
   SessionGeneration,
 } from './types.js';
+import { HOST_CONNECTION_TRUST } from './types.js';
 export { providerFromConfig, hostProviderFromConfig } from './provider.js';
 export { shownConfigOf } from './handlers/config.js';
 export type { EnvironmentSeed, Host, HostOptions, HostProgressSnapshot, HostSessionState } from './types.js';
@@ -2918,11 +2919,12 @@ export function createHost({
     confirmPartialWorkspaceWrite: unknown,
     confirmWorkspaceTrust: unknown,
     bridge: boolean,
+    trust: ControlTrust = controlTrust,
   ): Promise<Record<string, unknown>> {
     const grant = await activeDelegation();
     // 权限变更是可信 UI、经过认证的桥连接或 Grant operator 的能力；普通 MCP 客户端不接受。
-    if (!maySetPermission(controlTrust, bridge)) {
-      if (controlTrust.agentControl === undefined) throw new KernelError('permission_control_unavailable');
+    if (!maySetPermission(trust, bridge)) {
+      if (trust.agentControl === undefined) throw new KernelError('permission_control_unavailable');
       throw new KernelError('agent_control_operator_required');
     }
     if (state.permissionChanging) throw new KernelError('permission_change_in_progress', { detail: state.id });
@@ -2960,7 +2962,7 @@ export function createHost({
       && !confirmedPartialWorkspaceWrite) {
       throw new KernelError('permission_partial_sandbox_confirmation_required');
     }
-    if (confirmWorkspaceTrust === true) requireTrustedUi('workspace-trust', controlTrust);
+    if (confirmWorkspaceTrust === true) requireTrustedUi('workspace-trust', trust);
     if (confirmWorkspaceTrust === true && !state.permission.workspaceTrusted) {
       await setTrusted(state.environment.projectRoot, true);
     }
@@ -3151,10 +3153,14 @@ export function createHost({
       // 身份与作用域只由 Host 所在的可信通道决定；连接上的桥标记由认证后端设置。
       // 进程内直接调用 Host（插件清理测试、Host 自身）没有通道对象，视作“非桥”。
       const bridge = connection !== undefined && connection[TRUSTED_AGENT_CONTROL_ORIGIN] === true;
+      const connectionTrust = connection?.[HOST_CONNECTION_TRUST];
+      const effectiveTrust: ControlTrust = connectionTrust === undefined
+        ? controlTrust
+        : { ...controlTrust, permissionControl: controlTrust.permissionControl && connectionTrust.permissionControl };
       const controllerScope = controllerScopeOf(grant?.id);
-      const runScopes = runScopesOf(controlTrust, bridge, controllerScope);
+      const runScopes = runScopesOf(effectiveTrust, bridge, controllerScope);
       const requireProjectFileAccess = async (state: HostSessionState, writing = false): Promise<void> => {
-        if (controlTrust.permissionControl) return;
+        if (effectiveTrust.permissionControl) return;
         const activeGrant = await activeDelegation();
         if (!bridge || activeGrant === undefined || state.managedGrantId !== activeGrant.id) {
           throw new KernelError('project_files_control_unavailable');
@@ -3188,7 +3194,7 @@ export function createHost({
           if (operation === undefined || state.operationOnly !== true || state.operationId !== runId) {
             throw new KernelError('run_not_found');
           }
-          requireTrustedUi('operation-run', controlTrust);
+          requireTrustedUi('operation-run', effectiveTrust);
         }
         assertVisibleRunScope(scope);
         if (grant !== undefined) assertGrantSessionScope(grant, state);
@@ -3197,7 +3203,7 @@ export function createHost({
       // 方法级准入只在分派前判定一次：Operation Session 能做什么（capabilities.ts）与
       // 哪些方法整方法要求可信本地 UI（entry.ts）各自只有一份声明，业务分支不再重复。
       const targeted = sessionId === '' ? undefined : sessions.get(sessionId);
-      admitEntry({ method: message.method, trust: controlTrust, operationSession: targeted?.operationOnly === true });
+      admitEntry({ method: message.method, trust: effectiveTrust, operationSession: targeted?.operationOnly === true });
 
       switch (message.method) {
         case 'workspace.trust': {
@@ -3407,9 +3413,9 @@ export function createHost({
         case 'run.submit':
           return await submitRun(message.method, sessionId, message.params, {
             controllerScope,
-            canRecordHuman: mayRecordHumanRun(controlTrust, bridge),
+            canRecordHuman: mayRecordHumanRun(effectiveTrust, bridge),
             authorize(state) { if (grant !== undefined) assertGrantSessionScope(grant, state); },
-            provenance: (origin, scope) => runProvenanceOf(controlTrust, bridge, origin, scope),
+            provenance: (origin, scope) => runProvenanceOf(effectiveTrust, bridge, origin, scope),
             execute: (state, input, origin, delegation, run, onAccepted) =>
               executeRun(state, input, origin, delegation, run, connection, onAccepted),
             waitForPersisted: (runId, origin) => host.handle({ method: 'run.wait', params: { sessionId, runId, origin } }, connection),
@@ -3445,7 +3451,7 @@ export function createHost({
           }
           const artifactKey = requiredString(message.params.artifactKey, 'artifactKey');
           if (message.method === 'artifact.preview') return await previewArtifact(scope, {}, artifactKey);
-          if (message.method === 'artifact.resolve') return await resolveArtifact(scope, {}, artifactKey, controlTrust);
+          if (message.method === 'artifact.resolve') return await resolveArtifact(scope, {}, artifactKey, effectiveTrust);
           return await inspectArtifact(scope, {}, artifactKey);
         }
         case 'run.wait':
@@ -3465,7 +3471,7 @@ export function createHost({
               advanceRunInputRevision(state, runId);
               return settleRunAsks(state, runId);
             },
-            source: runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge)),
+            source: runOriginOf(undefined, 'human', mayRecordHumanRun(effectiveTrust, bridge)),
             scopes: runScopes,
           });
         case 'operation.start': {
@@ -3568,7 +3574,7 @@ export function createHost({
             requireParent: (parentRunId) => requireRunReference(state, parentRunId),
             assertPresetScope() { if (grant !== undefined) assertGrantSessionScope(grant, state); },
             settleAsks: (runId) => settleRunAsks(state, runId),
-            source: runOriginOf(undefined, 'human', mayRecordHumanRun(controlTrust, bridge)),
+            source: runOriginOf(undefined, 'human', mayRecordHumanRun(effectiveTrust, bridge)),
             logger,
           });
         }
@@ -3591,6 +3597,7 @@ export function createHost({
             message.params.confirmPartialWorkspaceWrite,
             message.params.confirmWorkspaceTrust,
             bridge,
+            effectiveTrust,
           ));
         }
         case 'mode.set': {
@@ -3925,13 +3932,20 @@ export function createHost({
               throw error;
             }
           }
+          const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
           const frames = events
             .map((event, idx) => ({
               cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
               kind: 'event',
               payload: event as unknown as Record<string, unknown>,
             }))
-            .filter((frame) => frame.cursor > afterCursor);
+            .filter((frame) => {
+              if (afterEventSeq !== undefined) {
+                const evSeq = typeof frame.payload.seq === 'number' ? frame.payload.seq : frame.cursor - 1;
+                return evSeq > afterEventSeq;
+              }
+              return frame.cursor > afterCursor;
+            });
           const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           const pendingInteractions = durable === undefined
             ? []
@@ -3966,6 +3980,7 @@ export function createHost({
         case 'session.replay': {
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
+          const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
           const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : 100;
           const sessionState = sessions.get(sid);
           const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
@@ -3985,7 +4000,13 @@ export function createHost({
               kind: 'event',
               payload: event as unknown as Record<string, unknown>,
             }))
-            .filter((frame) => frame.cursor > afterCursor);
+            .filter((frame) => {
+              if (afterEventSeq !== undefined) {
+                const evSeq = typeof frame.payload.seq === 'number' ? frame.payload.seq : frame.cursor - 1;
+                return evSeq > afterEventSeq;
+              }
+              return frame.cursor > afterCursor;
+            });
           const frames = allAfter.slice(0, limit);
           const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           let persistedCursor: number | undefined;

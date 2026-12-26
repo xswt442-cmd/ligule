@@ -39,7 +39,7 @@ test('sqlite session bridge mirrors appends, tracks monotonic cursors, and rebui
     assert.equal(indexed.id, 'sess-a');
     assert.equal(indexed.title, 'Demo Session');
     assert.equal(indexed.lastSeq, 1);
-    assert.ok(bridge.currentCursor('sess-a') >= 2);
+    assert.equal(bridge.currentCursor('sess-a'), 0);
 
     const nextCursor = bridge.advanceCursor('sess-a', 1);
     assert.ok(nextCursor > 0);

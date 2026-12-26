@@ -30,6 +30,13 @@ export interface SessionReplayBuffer {
     kind: ReplayedSessionFrame['kind'],
     payload: Record<string, unknown>,
   ): ReplayedSessionFrame;
+  appendWithCursor(
+    sessionId: string,
+    cursor: number,
+    kind: ReplayedSessionFrame['kind'],
+    payload: Record<string, unknown>,
+  ): ReplayedSessionFrame;
+  seedCursor(sessionId: string, cursor: number): void;
   replay(sessionId: string, afterCursor: number, limit?: number): SessionReplaySnapshot;
   latestCursor(sessionId: string): number;
   clear(sessionId: string): void;
@@ -46,24 +53,43 @@ export function createSessionReplayBuffer(options: SessionReplayBufferOptions = 
   const cursors = new Map<string, number>();
   const buffers = new Map<string, ReplayedSessionFrame[]>();
 
+  const pushFrame = (
+    sessionId: string,
+    cursor: number,
+    kind: ReplayedSessionFrame['kind'],
+    payload: Record<string, unknown>,
+  ): ReplayedSessionFrame => {
+    const prev = cursors.get(sessionId) ?? 0;
+    const nextCursor = Math.max(prev + 1, cursor);
+    cursors.set(sessionId, nextCursor);
+    const frame: ReplayedSessionFrame = {
+      cursor: nextCursor,
+      sessionId,
+      kind,
+      payload,
+      timestamp: Date.now(),
+    };
+    const list = buffers.get(sessionId) ?? [];
+    list.push(frame);
+    if (list.length > maxEntries) {
+      list.splice(0, list.length - maxEntries);
+    }
+    buffers.set(sessionId, list);
+    return frame;
+  };
+
   return {
     append(sessionId, kind, payload) {
-      const cursor = (cursors.get(sessionId) ?? 0) + 1;
-      cursors.set(sessionId, cursor);
-      const frame: ReplayedSessionFrame = {
-        cursor,
-        sessionId,
-        kind,
-        payload,
-        timestamp: Date.now(),
-      };
-      const list = buffers.get(sessionId) ?? [];
-      list.push(frame);
-      if (list.length > maxEntries) {
-        list.splice(0, list.length - maxEntries);
-      }
-      buffers.set(sessionId, list);
-      return frame;
+      return pushFrame(sessionId, (cursors.get(sessionId) ?? 0) + 1, kind, payload);
+    },
+
+    appendWithCursor(sessionId, cursor, kind, payload) {
+      return pushFrame(sessionId, cursor, kind, payload);
+    },
+
+    seedCursor(sessionId, cursor) {
+      const prev = cursors.get(sessionId) ?? 0;
+      if (cursor > prev) cursors.set(sessionId, cursor);
     },
 
     replay(sessionId, afterCursor, limit = 100) {

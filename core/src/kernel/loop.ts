@@ -417,6 +417,9 @@ export function createLoop({
               engine: durable.engine,
               sessionId: durable.sessionId,
               runId: runOptions.runId,
+              ...(typeof (session as unknown as { directory?: unknown } | undefined)?.directory === 'string'
+                ? { sessionDir: (session as unknown as { directory: string }).directory }
+                : {}),
             });
             task.start();
             return task;

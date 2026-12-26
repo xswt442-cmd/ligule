@@ -130,9 +130,8 @@ export function createSqliteSessionBridge(options: SqliteSessionBridgeOptions): 
 
       tx.prepare(`
         INSERT INTO session_cursors (session_id, next_cursor, last_event_seq, updated_at)
-        VALUES (?, 2, ?, ?)
+        VALUES (?, 1, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET
-          next_cursor = session_cursors.next_cursor + 1,
           last_event_seq = MAX(session_cursors.last_event_seq, excluded.last_event_seq),
           updated_at = excluded.updated_at;
       `).run(id, seq, now);

@@ -274,6 +274,9 @@ export interface Host {
   release(): Promise<void>;
 }
 
+export const HOST_CONNECTION_TRUST = Symbol('ligule.host.connectionTrust');
+
 export type HostClientConnection = Pick<Connection, 'notify' | 'request'> & {
   readonly [TRUSTED_AGENT_CONTROL_ORIGIN]?: true;
+  readonly [HOST_CONNECTION_TRUST]?: { readonly permissionControl: boolean };
 };
