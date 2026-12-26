@@ -336,8 +336,10 @@ export function editTomlValue(text: string, path: readonly [string, string], lit
           handledRoles.add(role);
         } else {
           const start = leadingCommentStart(text, parsed.root, sub);
-          const next = parsed.tables.find((t) => t.range[0] > sub.range[0]);
-          const end = next !== undefined ? leadingCommentStart(text, parsed.root, next) : text.length;
+          const next = parsed.tables.find((t) => t.range[0] >= sub.range[1]);
+          const end = next !== undefined
+            ? leadingCommentStart(text, parsed.root, next)
+            : trailingCommentStart(text, parsed.root) ?? text.length;
           edits.push({ start, end, text: '' });
         }
       }

@@ -131,7 +131,7 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
         name?: string;
         offsetBytes?: number;
       },
-      { config }: { config: Record<string, unknown> },
+      { config, signal }: { config: Record<string, unknown>; signal?: AbortSignal },
     ) {
       const resultBytes = resultLimit(config);
       const action = args.action;
@@ -246,6 +246,7 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
           regex: args.regex === true,
           ...(args.limit === undefined ? {} : { limit: args.limit }),
           ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
+          ...(signal === undefined ? {} : { signal }),
         };
         const result: ContextSearchResult = current.searchContextDetailed !== undefined
           ? await current.searchContextDetailed(searchArgs)
@@ -256,20 +257,24 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
               truncatedItems: 0,
               nextCursor: null,
             };
-        const incompleteNote = result.incomplete
-          ? `\n(scan incomplete: scanned ${result.scannedChars} chars, ${result.truncatedItems} truncated item(s)`
-            + `${result.nextCursor === null ? '' : `, resume with cursor=${result.nextCursor}`})`
-          : '';
+        const notes: string[] = [];
+        if (result.incomplete) {
+          notes.push(`scan incomplete: scanned ${result.scannedChars} chars, ${result.truncatedItems} truncated item(s)`);
+        }
+        if (result.nextCursor !== null) {
+          notes.push(`more items remain; resume with cursor=${result.nextCursor}`);
+        }
+        const footer = notes.length > 0 ? `\n(${notes.join('; ')})` : '';
         if (result.hits.length === 0) {
           if (result.incomplete) {
-            return { text: `search incomplete before finding matches for ${JSON.stringify(args.query)}${incompleteNote}` };
+            return { text: `search incomplete before finding matches for ${JSON.stringify(args.query)}${footer}` };
           }
-          return { text: `no context matches for ${JSON.stringify(args.query)}` };
+          return { text: `no context matches for ${JSON.stringify(args.query)}${footer}` };
         }
         const rendered = result.hits.map((hit) => hit.source === 'block'
           ? `[block ${hit.blockId} active=${hit.active} ${hit.ref}..${formatMessageRef(hit.toSeq ?? 0)}] ${hit.excerpt}`
           : `[event ${hit.ref} seq=${hit.seq} role=${hit.role} folded=${hit.folded}] ${hit.excerpt}`);
-        return { text: windowSlice(`${rendered.join('\n')}${incompleteNote}`, args.offsetBytes ?? 0, resultBytes, 'search results') };
+        return { text: windowSlice(`${rendered.join('\n')}${footer}`, args.offsetBytes ?? 0, resultBytes, 'search results') };
       }
 
       // compress：支持 fromSeq/toSeq 与 fromRef/toRef 双寻址（同时传入且不一致时立即报错）。

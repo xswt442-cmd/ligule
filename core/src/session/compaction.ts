@@ -2,6 +2,7 @@
 // 压力触发在请求发送前根据本地估算判断，估算值会用服务端报告的用量校准。
 // 超长触发只在服务端报告上下文超限后执行；一次运行最多压缩并重试一次。原始事件日志保持不变。
 import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import {
   activeBlocksOf,
   createBlock,
@@ -114,6 +115,72 @@ export interface ContextSearchResult {
 
 const MAX_SEARCH_TEXT_CHARS = 32_768;
 const MAX_SEARCH_TOTAL_CHARS = 512_000;
+const REGEX_SEARCH_TIMEOUT_MS = 500;
+
+const REGEX_WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { pattern, items, maxHits } = workerData;
+const compiled = new RegExp(pattern, 'iu');
+const matches = [];
+let scanned = 0;
+for (let i = 0; i < items.length; i += 1) {
+  if (matches.length >= maxHits) break;
+  const text = items[i];
+  const m = compiled.exec(text);
+  scanned = i + 1;
+  if (m !== null) matches.push({ offset: i, index: m.index, length: m[0].length });
+}
+parentPort.postMessage({ matches, scanned });
+`;
+
+async function runRegexSearchInWorker(
+  pattern: string,
+  items: readonly string[],
+  maxHits: number,
+  options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+): Promise<{ readonly matches: readonly { readonly offset: number; readonly index: number; readonly length: number }[]; readonly scanned: number }> {
+  if (items.length === 0) return { matches: [], scanned: 0 };
+  if (options.signal?.aborted) throw new KernelError('loop_cancelled');
+  const timeoutMs = options.timeoutMs ?? REGEX_SEARCH_TIMEOUT_MS;
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    const worker = new Worker(REGEX_WORKER_SOURCE, {
+      eval: true,
+      workerData: { pattern, items, maxHits },
+    });
+    const finish = (err?: Error, value?: { readonly matches: readonly { readonly offset: number; readonly index: number; readonly length: number }[]; readonly scanned: number }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      if (err !== undefined) reject(err);
+      else resolve(value!);
+    };
+    const timer = setTimeout(() => {
+      void worker.terminate();
+      finish(new KernelError('compact_range_invalid', { detail: 'regex search exceeded time budget' }));
+    }, timeoutMs);
+    timer.unref?.();
+    const onAbort = (): void => {
+      void worker.terminate();
+      finish(new KernelError('loop_cancelled'));
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    worker.once('message', (msg: { matches: { offset: number; index: number; length: number }[]; scanned: number }) => {
+      void worker.terminate();
+      finish(undefined, msg);
+    });
+    worker.once('error', (error) => {
+      void worker.terminate();
+      finish(new KernelError('compact_range_invalid', { cause: error, detail: 'regex search worker failed' }));
+    });
+    worker.once('exit', (code) => {
+      if (!settled && code !== 0) {
+        finish(new KernelError('compact_range_invalid', { detail: `regex search worker exited with code ${code}` }));
+      }
+    });
+  });
+}
 
 function isSafeRegexPattern(pattern: string): boolean {
   if (pattern.length === 0 || pattern.length > 256) return false;
@@ -394,6 +461,7 @@ export function createCompaction({
   // 单次失败只记原因，仍会重试。
   let summaryFailure: string | null = null;
   let summaryFailures = 0;
+  let skippedAutoMergeKey: string | null = null;
   let collectRequestDiagnostics = false;
   let requestDiagnosticsInitialized = false;
   let latestRequestDiagnostics = emptyRequestCompactionDiagnostics();
@@ -774,6 +842,8 @@ export function createCompaction({
         }
       }
       if (targets.length < minOldGenBlocks) return null;
+      const autoMergeKey = targets.map((block) => block.blockId).join(',');
+      if (skippedAutoMergeKey === autoMergeKey) return null;
     }
 
     const fromSeq = targets[0].fromSeq;
@@ -783,6 +853,7 @@ export function createCompaction({
       throw new KernelError('compact_range_invalid', { detail: `events ${fromSeq}..${toSeq} are not contiguous` });
     }
     let summaryText: string;
+    const usedSummaryProvider = options.summary === undefined;
     if (options.summary !== undefined) {
       if (typeof options.summary !== 'string' || options.summary.trim() === '') {
         throw new KernelError('compact_summary_required', { detail: 'merge summary must be non-empty text' });
@@ -792,8 +863,6 @@ export function createCompaction({
       const combined = targets.map((block) => `[block ${block.blockId} ${formatMessageRef(block.fromSeq)}..${formatMessageRef(block.toSeq)}]\n${block.text}`).join('\n\n');
       try {
         summaryText = await summarise(covered, combined, options.signal);
-        summaryFailure = null;
-        summaryFailures = 0;
       } catch (error) {
         if (options.signal?.aborted) throw new KernelError('loop_cancelled', { cause: error });
         const code = (error as { code?: string }).code;
@@ -834,12 +903,20 @@ export function createCompaction({
     const tokensBefore = estimateTokens(projectModelView(events, blocks));
     const tokensAfter = estimateTokens(projectModelView(events, updatedBlocks));
     if (tokensAfter >= tokensBefore) {
+      if (options.blockIds === undefined) {
+        skippedAutoMergeKey = targets.map((block) => block.blockId).join(',');
+      }
       logger?.log?.('compaction merge would not shrink the projection, skipping', {
         sessionId: id, tokensBefore, tokensAfter, mergedBlocks: targets.length,
       });
       return null;
     }
     await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updatedBlocks }));
+    skippedAutoMergeKey = null;
+    if (usedSummaryProvider) {
+      summaryFailure = null;
+      summaryFailures = 0;
+    }
     return { blockId: merged.blockId, fromSeq, toSeq, tier: nextTier, parentBlockIds };
   }
 
@@ -871,42 +948,34 @@ export function createCompaction({
       }
     }
     await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updated }));
+    skippedAutoMergeKey = null;
     return { blockId: target.blockId, fromSeq: target.fromSeq, toSeq: target.toSeq, restoredParentBlockIds };
   }
 
   /** Search across active summaries, inactive historical blocks, folded raw events, and visible events with completeness metadata and scan cursor. */
-  async function searchContextDetailed({ query, regex = false, limit = 20, cursor = 0 }: {
+  async function searchContextDetailed({ query, regex = false, limit = 20, cursor = 0, signal, regexTimeoutMs }: {
     readonly query: string;
     readonly regex?: boolean;
     readonly limit?: number;
     readonly cursor?: number;
+    readonly signal?: AbortSignal;
+    readonly regexTimeoutMs?: number;
   }): Promise<ContextSearchResult> {
     if (typeof query !== 'string' || query.trim() === '' || query.length > 256) {
       throw new KernelError('compact_range_invalid', { detail: 'search query must be non-empty text of at most 256 characters' });
     }
     const maxHits = Math.max(1, Math.min(Math.floor(limit), 100));
     const startIndex = Number.isSafeInteger(cursor) && cursor > 0 ? Math.floor(cursor) : 0;
-    let matcher: (text: string) => { readonly index: number; readonly length: number } | null;
     if (regex) {
       if (!isSafeRegexPattern(query)) {
         throw new KernelError('compact_range_invalid', { detail: 'regex pattern rejected for safety or length' });
       }
-      let compiled: RegExp;
       try {
-        compiled = new RegExp(query, 'iu');
+        // Validate syntax upfront before spawning the bounded worker.
+        new RegExp(query, 'iu');
       } catch {
         throw new KernelError('compact_range_invalid', { detail: 'invalid regex pattern' });
       }
-      matcher = (text) => {
-        const match = compiled.exec(text);
-        return match === null ? null : { index: match.index, length: match[0].length };
-      };
-    } else {
-      const needle = query.toLowerCase();
-      matcher = (text) => {
-        const index = text.toLowerCase().indexOf(needle);
-        return index < 0 ? null : { index, length: needle.length };
-      };
     }
 
     const events = await session.read();
@@ -921,47 +990,78 @@ export function createCompaction({
     let index = startIndex;
     let hitBudget = false;
 
-    for (; index < totalItems; index += 1) {
-      if (hits.length >= maxHits) break;
-      if (totalScanned >= MAX_SEARCH_TOTAL_CHARS) {
-        hitBudget = true;
-        break;
+    const toHit = (itemIndex: number, sample: string, found: { readonly index: number; readonly length: number }): ContextSearchHit => {
+      if (itemIndex < blocks.length) {
+        const block = blocks[itemIndex]!;
+        return {
+          source: 'block',
+          ref: formatMessageRef(block.fromSeq),
+          active: block.active !== false,
+          blockId: block.blockId,
+          fromSeq: block.fromSeq,
+          toSeq: block.toSeq,
+          excerpt: excerptAround(sample, found.index, found.length),
+        };
       }
-      if (index < blocks.length) {
-        const block = blocks[index]!;
-        if (block.text.length > MAX_SEARCH_TEXT_CHARS) truncatedItems += 1;
-        const sample = block.text.length > MAX_SEARCH_TEXT_CHARS ? block.text.slice(0, MAX_SEARCH_TEXT_CHARS) : block.text;
-        totalScanned += sample.length;
-        const found = matcher(sample);
-        if (found !== null) {
-          hits.push({
-            source: 'block',
-            ref: formatMessageRef(block.fromSeq),
-            active: block.active !== false,
-            blockId: block.blockId,
-            fromSeq: block.fromSeq,
-            toSeq: block.toSeq,
-            excerpt: excerptAround(sample, found.index, found.length),
-          });
+      const event = projectedEvents[itemIndex - blocks.length]!;
+      const seq = Number(event.seq);
+      const folded = active.some((block) => seq >= block.fromSeq && seq <= block.toSeq);
+      return {
+        source: 'event',
+        ref: formatMessageRef(seq),
+        folded,
+        seq,
+        role: event.kind === 'runInput' ? 'user' : String(event.kind),
+        excerpt: excerptAround(sample, found.index, found.length),
+      };
+    };
+
+    if (regex) {
+      const candidateIndices: number[] = [];
+      const candidateSamples: string[] = [];
+      for (; index < totalItems; index += 1) {
+        if (totalScanned >= MAX_SEARCH_TOTAL_CHARS) {
+          hitBudget = true;
+          break;
         }
-      } else {
-        const event = projectedEvents[index - blocks.length]!;
-        const rawText = eventTextOf(event, acceptedInputs);
+        const rawText = index < blocks.length
+          ? blocks[index]!.text
+          : eventTextOf(projectedEvents[index - blocks.length]!, acceptedInputs);
         if (rawText.length > MAX_SEARCH_TEXT_CHARS) truncatedItems += 1;
-        const text = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
-        totalScanned += text.length;
-        const found = matcher(text);
-        if (found !== null) {
-          const seq = Number(event.seq);
-          const folded = active.some((block) => seq >= block.fromSeq && seq <= block.toSeq);
-          hits.push({
-            source: 'event',
-            ref: formatMessageRef(seq),
-            folded,
-            seq,
-            role: event.kind === 'runInput' ? 'user' : String(event.kind),
-            excerpt: excerptAround(text, found.index, found.length),
-          });
+        const sample = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
+        totalScanned += sample.length;
+        candidateIndices.push(index);
+        candidateSamples.push(sample);
+      }
+      const workerResult = await runRegexSearchInWorker(query, candidateSamples, maxHits, {
+        timeoutMs: regexTimeoutMs,
+        signal,
+      });
+      for (const match of workerResult.matches) {
+        const itemIndex = candidateIndices[match.offset]!;
+        const sample = candidateSamples[match.offset]!;
+        hits.push(toHit(itemIndex, sample, { index: match.index, length: match.length }));
+      }
+      if (hits.length >= maxHits && workerResult.scanned < candidateIndices.length) {
+        index = candidateIndices[workerResult.scanned]!;
+      }
+    } else {
+      const needle = query.toLowerCase();
+      for (; index < totalItems; index += 1) {
+        if (hits.length >= maxHits) break;
+        if (totalScanned >= MAX_SEARCH_TOTAL_CHARS) {
+          hitBudget = true;
+          break;
+        }
+        const rawText = index < blocks.length
+          ? blocks[index]!.text
+          : eventTextOf(projectedEvents[index - blocks.length]!, acceptedInputs);
+        if (rawText.length > MAX_SEARCH_TEXT_CHARS) truncatedItems += 1;
+        const sample = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
+        totalScanned += sample.length;
+        const foundIndex = sample.toLowerCase().indexOf(needle);
+        if (foundIndex >= 0) {
+          hits.push(toHit(index, sample, { index: foundIndex, length: needle.length }));
         }
       }
     }
