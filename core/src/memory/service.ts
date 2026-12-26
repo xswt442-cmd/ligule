@@ -97,22 +97,25 @@ export function createMemoryService(
           const now = Date.now();
           const safeValue = redactMemoryText(entry.value).text;
           const summary = safeValue.split(/\r?\n/u)[0]?.slice(0, 200) ?? safeKey;
-          sqlite.prepare(`
-            INSERT INTO memory_items (
-              id, scope, slug, title, summary, body, source_extraction_ids_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)
-            ON CONFLICT(scope, slug) DO UPDATE SET
-              title = excluded.title,
-              summary = excluded.summary,
-              body = excluded.body,
-              updated_at = CASE
-                WHEN memory_items.title = excluded.title
-                  AND memory_items.summary = excluded.summary
-                  AND memory_items.body = excluded.body
-                THEN memory_items.updated_at
-                ELSE excluded.updated_at
-              END;
-          `).run(randomUUID(), scope, safeKey, safeKey, summary, safeValue, now, now);
+          sqlite.transaction((tx) => {
+            tx.prepare(`
+              INSERT INTO memory_items (
+                id, scope, slug, title, summary, body, source_extraction_ids_json, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)
+              ON CONFLICT(scope, slug) DO UPDATE SET
+                title = excluded.title,
+                summary = excluded.summary,
+                body = excluded.body,
+                updated_at = CASE
+                  WHEN memory_items.title = excluded.title
+                    AND memory_items.summary = excluded.summary
+                    AND memory_items.body = excluded.body
+                  THEN memory_items.updated_at
+                  ELSE excluded.updated_at
+                END;
+            `).run(randomUUID(), scope, safeKey, safeKey, summary, safeValue, now, now);
+            tx.prepare('DELETE FROM memory_tombstones WHERE scope = ? AND slug = ?;').run(scope, safeKey);
+          });
           await syncMemoryMarkdownAndGit(sqlite, memoriesDir, `memory: write ${scope}/${safeKey}`);
           return { write: false as const, result: undefined };
         },
@@ -143,7 +146,7 @@ export function createMemoryService(
         sourceLastSeq: eligibility.sourceLastSeq,
       });
     },
-    async runDueExtractions({ readEvents, isSessionActive, skipResume, workspaceIdentity, memoryConfig, resolveProvider, onUsage, onUsageError }) {
+    async runDueExtractions({ readEvents, isSessionActive, skipResume, workspaceIdentity, memoryConfig, resolveProvider, onUsage, onUsageError, signal, onMorePending }) {
       const effectiveConfig = memoryConfig ?? config;
       const providerFactory = resolveProvider ?? options.resolveProvider;
       if (!effectiveConfig.enabled || durable === undefined || providerFactory === undefined) return 0;
@@ -167,13 +170,19 @@ export function createMemoryService(
         });
       const seen = new Set<string>();
       let processed = 0;
+      let hasMore = false;
       for (const task of pending) {
-        if (processed >= effectiveConfig.extractBatchLimit) break;
+        if (signal?.aborted) break;
+        if (processed >= effectiveConfig.extractBatchLimit) {
+          hasMore = true;
+          break;
+        }
         if (seen.has(task.id)) continue;
         seen.add(task.id);
-        const events = await readEvents(task.ownerSessionId);
-        const provider = providerFactory();
+        let provider: ModelProvider | undefined;
         try {
+          const events = await readEvents(task.ownerSessionId);
+          provider = providerFactory();
           await runMemoryExtractionTask({
             task,
             durable,
@@ -182,13 +191,31 @@ export function createMemoryService(
             provider,
             events,
             isSessionActive,
+            signal,
             onUsage: onUsage === undefined ? undefined : (event) => onUsage(task.ownerSessionId, event),
             onUsageError: onUsageError === undefined ? undefined : (error) => onUsageError(task.ownerSessionId, error),
           });
+        } catch (error) {
+          const current = durable.get(task.id);
+          if (current !== undefined && (current.status === 'pending' || current.status === 'running')) {
+            const started = current.status === 'pending' ? durable.start(task.id) : current;
+            const now = durable.clock.now();
+            const message = redactMemoryText(error instanceof Error ? error.message : String(error)).text.slice(0, 500);
+            if (started.attempt < started.maxAttempts) {
+              const backoffMs = Math.min(300_000, 1_000 * 2 ** started.attempt);
+              durable.sleepUntil(started.id, now + backoffMs, 'ready_to_extract', started.checkpoint);
+            } else {
+              durable.fail(started.id, { code: 'memory_extract_failed', detail: message });
+            }
+          }
+          onUsageError?.(task.ownerSessionId, error);
         } finally {
-          provider.close?.();
+          provider?.close?.();
         }
         processed += 1;
+      }
+      if (hasMore && !signal?.aborted) {
+        onMorePending?.();
       }
       return processed;
     },

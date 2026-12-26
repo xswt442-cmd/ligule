@@ -46,12 +46,10 @@ export function mountMemoryIndexFragment(
   config: MemoryConfig,
 ): () => void {
   if (!config.enabled) return () => {};
-  const text = renderMemoryIndex(db, workspaceIdentity, config);
-  if (text === '') return () => {};
   return prompt.fragment({
     name: 'memory-index',
     anchor: 90,
-    text,
+    text: () => renderMemoryIndex(db, workspaceIdentity, config),
     maxBytes: config.maxIndexBytes,
   });
 }

@@ -5,7 +5,7 @@
  * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
  */
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
@@ -55,6 +55,15 @@ function safePathSegment(segment: string): string {
   return cleaned.slice(0, 128);
 }
 
+function collisionFreePathSegment(raw: string): string {
+  const base = safePathSegment(raw);
+  if (base === raw && raw.length <= 128 && raw !== 'default') return base;
+  if (raw === 'default') return base;
+  const hash = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+  const trimmed = base.slice(0, Math.max(1, 128 - hash.length - 1));
+  return `${trimmed}-${hash}`;
+}
+
 function ensureWithin(baseDir: string, targetPath: string): string {
   const resolvedBase = resolve(baseDir);
   const resolvedTarget = resolve(targetPath);
@@ -66,10 +75,36 @@ function ensureWithin(baseDir: string, targetPath: string): string {
 
 const execFileAsync = promisify(execFile);
 
+const GIT_ENV_OVERRIDES = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_NAMESPACE',
+] as const;
+
+function isolatedGitEnv(memoriesDir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_ENV_OVERRIDES) {
+    delete env[key];
+  }
+  env.GIT_CEILING_DIRECTORIES = resolve(memoriesDir, '..');
+  return env;
+}
+
 async function runGit(cwd: string, args: readonly string[]): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: Error }> {
+  const resolvedRoot = resolve(cwd);
+  const hasGitDir = existsSync(join(resolvedRoot, '.git'));
+  const scopedArgs = hasGitDir && args[0] !== '--version' && args[0] !== 'init'
+    ? [`--git-dir=${join(resolvedRoot, '.git')}`, `--work-tree=${resolvedRoot}`, ...args]
+    : [...args];
   try {
-    const result = await execFileAsync('git', [...args], {
-      cwd,
+    const result = await execFileAsync('git', scopedArgs, {
+      cwd: resolvedRoot,
+      env: isolatedGitEnv(resolvedRoot),
       encoding: 'utf8',
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024,
@@ -111,6 +146,14 @@ async function commitMemoriesGitBaseline(memoriesDir: string, message: string): 
     }
     await runGit(memoriesDir, ['config', '--local', 'user.name', 'Ligule Memory']);
     await runGit(memoriesDir, ['config', '--local', 'user.email', 'memory@local']);
+  }
+  const topLevel = await runGit(memoriesDir, ['rev-parse', '--show-toplevel']);
+  if (topLevel.status !== 0 || resolve(topLevel.stdout) !== resolve(memoriesDir)) {
+    return {
+      gitAvailable: true,
+      gitCommitted: false,
+      warning: `git repository root mismatch (expected ${resolve(memoriesDir)}, got ${topLevel.stdout || topLevel.stderr})`,
+    };
   }
   const add = await runGit(memoriesDir, ['add', '-A']);
   if (add.status !== 0) {
@@ -218,26 +261,39 @@ export function listMemoryItems(
   options: { readonly scope?: string; readonly query?: string; readonly limit?: number } = {},
 ): MemoryItemRecord[] {
   const safeLimit = Math.max(1, Math.min(Math.floor(options.limit ?? 100), 500));
-  const rows = options.scope !== undefined
-    ? db.prepare(`
-        SELECT * FROM memory_items
-        WHERE scope = ? OR scope = 'global'
-        ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC
-        LIMIT ?;
-      `).all(options.scope, safeLimit)
-    : db.prepare(`
-        SELECT * FROM memory_items
-        ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC
-        LIMIT ?;
-      `).all(safeLimit);
-  const items = (rows as unknown as RawMemoryItemRow[]).map(toItemRecord);
   const q = typeof options.query === 'string' ? options.query.trim().toLowerCase() : '';
+  const rows = q === ''
+    ? (options.scope !== undefined
+        ? db.prepare(`
+            SELECT * FROM memory_items
+            WHERE scope = ? OR scope = 'global'
+            ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC
+            LIMIT ?;
+          `).all(options.scope, safeLimit)
+        : db.prepare(`
+            SELECT * FROM memory_items
+            ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC
+            LIMIT ?;
+          `).all(safeLimit))
+    : (options.scope !== undefined
+        ? db.prepare(`
+            SELECT * FROM memory_items
+            WHERE scope = ? OR scope = 'global'
+            ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC;
+          `).all(options.scope)
+        : db.prepare(`
+            SELECT * FROM memory_items
+            ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC;
+          `).all());
+  const items = (rows as unknown as RawMemoryItemRow[]).map(toItemRecord);
   if (q === '') return items;
-  return items.filter((item) =>
-    item.slug.toLowerCase().includes(q)
-    || item.title.toLowerCase().includes(q)
-    || item.summary.toLowerCase().includes(q)
-    || item.body.toLowerCase().includes(q));
+  return items
+    .filter((item) =>
+      item.slug.toLowerCase().includes(q)
+      || item.title.toLowerCase().includes(q)
+      || item.summary.toLowerCase().includes(q)
+      || item.body.toLowerCase().includes(q))
+    .slice(0, safeLimit);
 }
 
 /** Atomically read a memory item and increment its `usage_count` / `last_used_at`. */
@@ -278,9 +334,9 @@ async function syncMarkdownFiles(memoriesDir: string, items: readonly MemoryItem
   const expectedFiles = new Set<string>();
   let written = 0;
   for (const item of items) {
-    const scopeDir = ensureWithin(memoriesDir, join(memoriesDir, safePathSegment(item.scope)));
+    const scopeDir = ensureWithin(memoriesDir, join(memoriesDir, collisionFreePathSegment(item.scope)));
     await mkdir(scopeDir, { recursive: true });
-    const filePath = ensureWithin(memoriesDir, join(scopeDir, `${safePathSegment(item.slug)}.md`));
+    const filePath = ensureWithin(memoriesDir, join(scopeDir, `${collisionFreePathSegment(item.slug)}.md`));
     expectedFiles.add(filePath);
     await writeFile(filePath, renderMemoryMarkdown(item), 'utf8');
     written += 1;
@@ -357,8 +413,16 @@ export async function forgetMemoryItem(options: {
     readonly warning?: string;
   }>(lockPath, {
     run: async () => {
-      const deleted = options.db.prepare('DELETE FROM memory_items WHERE scope = ? AND slug = ?;').run(options.scope, options.slug);
-      const removed = Number(deleted.changes ?? 0) > 0;
+      const removed = options.db.transaction((tx) => {
+        const deleted = tx.prepare('DELETE FROM memory_items WHERE scope = ? AND slug = ?;').run(options.scope, options.slug);
+        if (Number(deleted.changes ?? 0) <= 0) return false;
+        tx.prepare(`
+          INSERT INTO memory_tombstones (scope, slug, forgotten_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(scope, slug) DO UPDATE SET forgotten_at = excluded.forgotten_at;
+        `).run(options.scope, options.slug, Date.now());
+        return true;
+      });
       if (!removed) {
         return { write: false as const, result: { removed: false, gitAvailable: true, gitCommitted: false } };
       }
@@ -401,7 +465,7 @@ export async function consolidateMemories(options: {
   return await withLockedAtomicFile(lockPath, {
     run: async () => {
       const extractions = options.db.prepare(`
-        SELECT id, scope, slug, raw_memory, rollout_summary, usage_count, last_used_at, updated_at
+        SELECT id, scope, slug, raw_memory, rollout_summary, usage_count, last_used_at, created_at, updated_at
         FROM memory_extractions
         WHERE status = 'succeeded'
           AND COALESCE(last_used_at, updated_at) >= ?
@@ -414,8 +478,19 @@ export async function consolidateMemories(options: {
         rollout_summary: string | null;
         usage_count: number;
         last_used_at: number | null;
+        created_at: number;
         updated_at: number;
       }[];
+      const tombstones = new Map<string, number>();
+      for (const row of options.db.prepare('SELECT scope, slug, forgotten_at FROM memory_tombstones;').all() as unknown as {
+        scope: string;
+        slug: string;
+        forgotten_at: number;
+      }[]) {
+        tombstones.set(`${row.scope}::${row.slug}`, Number(row.forgotten_at));
+      }
+      const extractionCreatedAt = new Map<string, number>();
+      for (const row of extractions) extractionCreatedAt.set(row.id, Number(row.created_at));
 
       // Group/deduplicate by (scope, slug); optionally ask memory model to synthesize clean items.
       const grouped = new Map<string, CandidateDraft>();
@@ -526,6 +601,14 @@ export async function consolidateMemories(options: {
 
       const prunedCount = options.db.transaction((tx) => {
         for (const draft of drafts) {
+          const forgottenAt = tombstones.get(`${draft.scope}::${draft.slug}`);
+          if (forgottenAt !== undefined) {
+            const latestSourceAt = draft.sourceExtractionIds.reduce(
+              (max, id) => Math.max(max, extractionCreatedAt.get(id) ?? 0),
+              0,
+            );
+            if (latestSourceAt <= forgottenAt) continue;
+          }
           const safeTitle = redactMemoryText(draft.title).text;
           const safeSummary = redactMemoryText(draft.summary).text.slice(0, 300);
           const safeBody = redactMemoryText(draft.body).text.slice(0, 16_000);

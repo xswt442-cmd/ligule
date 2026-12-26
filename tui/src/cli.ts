@@ -685,9 +685,9 @@ if (invalidLanguage) {
     let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
     try {
       const root = resolve(projectFlag ?? process.cwd());
-      const { config } = await configSnapshot(root);
+      const { config, layers } = await configSnapshot(root);
       storage = openHostRuntimeStorage();
-      host = createHost({ config, provider: hostProviderFromConfig(config), permissionControl: true, sqlite: storage.sqlite, durable: storage.durable });
+      host = createHost({ config, configLayers: layers, provider: hostProviderFromConfig(config), permissionControl: true, sqlite: storage.sqlite, durable: storage.durable });
       const connection: Pick<Connection, 'notify' | 'request'> = {
         notify() {},
         request: async () => { throw new KernelError('cli_interaction_unavailable'); },
@@ -716,9 +716,12 @@ if (invalidLanguage) {
           if (typeof result.warning === 'string' && result.warning !== '') console.error(result.warning);
         }
       } else {
-        const slash = target!.indexOf('/');
-        const scope = target!.slice(0, slash);
-        const slug = target!.slice(slash + 1);
+        const slash = target!.lastIndexOf('/');
+        const scope = slash > 0 ? target!.slice(0, slash) : '';
+        const slug = slash > 0 ? target!.slice(slash + 1) : '';
+        if (scope === '' || slug === '') {
+          throw new KernelError('cli_memory_action_invalid', { detail: 'forget requires <scope>/<slug> with non-empty scope and slug' });
+        }
         const result = responseRecord(await host.handle({ method: 'memory.forget', params: { scope, slug } }, connection));
         if (jsonFlag) console.log(JSON.stringify(result));
         else {

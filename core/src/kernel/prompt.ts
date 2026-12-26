@@ -27,7 +27,7 @@ export function prefixDigestOf(
 export interface PromptFragment {
   readonly name: string;
   readonly anchor: number;
-  readonly text: string;
+  readonly text: string | (() => string);
   readonly maxBytes: number;
 }
 
@@ -74,7 +74,7 @@ export function createPromptAssembly(options: PromptAssemblyOptions = {}): Promp
     fragment(definition) {
       if (!Number.isFinite(definition?.anchor)) throw new KernelError('prompt_fragment_anchor_required');
       if (typeof definition.name !== 'string' || definition.name === '') throw new KernelError('prompt_fragment_name_required');
-      if (typeof definition.text !== 'string') throw new KernelError('prompt_fragment_text_required');
+      if (typeof definition.text !== 'string' && typeof definition.text !== 'function') throw new KernelError('prompt_fragment_text_required');
       if (!(definition.maxBytes >= 1)) throw new KernelError('prompt_fragment_max_bytes_required');
       fragments.push(definition);
       return () => {
@@ -86,18 +86,25 @@ export function createPromptAssembly(options: PromptAssemblyOptions = {}): Promp
       const dynamic = fragments
         .slice()
         .sort((left, right) => left.anchor - right.anchor || left.name.localeCompare(right.name))
-        .map((fragment) => cap(fragment.text, fragment.maxBytes, fragment.name))
+        .map((fragment) => {
+          const text = typeof fragment.text === 'function' ? fragment.text() : fragment.text;
+          return text === '' ? '' : cap(text, fragment.maxBytes, fragment.name);
+        })
+        .filter((part) => part !== '')
         .join('\n\n');
       // 按固定顺序组合各段，并忽略空段。
       return [this.staticPrefix, PROMPT_BOUNDARY, dynamic, options.append ?? ''].filter((part) => part !== '').join('\n\n');
     },
     measure() {
       const ordered = fragments.slice().sort((left, right) => left.anchor - right.anchor || left.name.localeCompare(right.name));
-      const rendered = ordered.map((fragment) => ({
-        name: fragment.name,
-        bytes: Buffer.byteLength(cap(fragment.text, fragment.maxBytes, fragment.name), 'utf8'),
-        truncated: Buffer.byteLength(fragment.text, 'utf8') > fragment.maxBytes,
-      }));
+      const rendered = ordered.map((fragment) => {
+        const text = typeof fragment.text === 'function' ? fragment.text() : fragment.text;
+        return {
+          name: fragment.name,
+          bytes: text === '' ? 0 : Buffer.byteLength(cap(text, fragment.maxBytes, fragment.name), 'utf8'),
+          truncated: Buffer.byteLength(text, 'utf8') > fragment.maxBytes,
+        };
+      });
       return {
         systemPrefixBytes: Buffer.byteLength(this.staticPrefix, 'utf8'),
         projectGuideBytes: rendered.filter((fragment) => fragment.name === 'instructions').reduce((sum, fragment) => sum + fragment.bytes, 0),

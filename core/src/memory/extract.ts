@@ -229,6 +229,7 @@ export interface RunMemoryExtractionInput {
   readonly isSessionActive: (sessionId: string) => boolean;
   readonly onUsage?: (event: NonNullable<ReturnType<typeof usageEvent>>) => void | Promise<void>;
   readonly onUsageError?: (error: unknown) => void;
+  readonly signal?: AbortSignal;
 }
 
 export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): Promise<
@@ -251,7 +252,31 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
 
   const started = input.durable.start(input.task.id);
   const now = input.durable.clock.now();
-  const excerpt = buildRolloutExcerpt(input.events);
+  const slicedEvents = sourceLastSeq >= 0
+    ? input.events.filter((event) => typeof event.seq !== 'number' || event.seq <= sourceLastSeq)
+    : input.events;
+  const completedTurnAtWatermark = sourceLastSeq < 0
+    || slicedEvents.some((event) => event.kind === 'turn' && event.seq === sourceLastSeq);
+  if (!completedTurnAtWatermark) {
+    const extractionId = input.sqlite.transaction((tx) => {
+      const existing = tx.prepare('SELECT id FROM memory_extractions WHERE task_id = ?;').get(started.id) as { id?: string } | undefined;
+      if (typeof existing?.id === 'string') {
+        input.durable.complete(started.id, { value: { extractionId: existing.id, status: 'succeeded_no_output' } });
+        return existing.id;
+      }
+      const id = randomUUID();
+      tx.prepare(`
+        INSERT INTO memory_extractions (
+          id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope,
+          attempt, last_error, source_last_seq, task_id, created_at, updated_at
+        ) VALUES (?, ?, ?, 'succeeded_no_output', NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?);
+      `).run(id, sessionId, workspaceIdentity, workspaceIdentity, started.attempt, sourceLastSeq, started.id, now, now);
+      input.durable.complete(started.id, { value: { extractionId: id, status: 'succeeded_no_output' } });
+      return id;
+    });
+    return { status: 'succeeded_no_output', extractionId };
+  }
+  const excerpt = buildRolloutExcerpt(slicedEvents);
   const request = {
     system: EXTRACT_SYSTEM_PROMPT,
     tools: [],
@@ -271,7 +296,7 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
   };
   try {
     let text = '';
-    for await (const event of input.provider.stream(request)) {
+    for await (const event of input.provider.stream(request, input.signal === undefined ? undefined : { signal: input.signal })) {
       collected.push(event);
       if (event.type === 'text') text += event.text;
       if (event.type === 'tool-call') {
@@ -291,16 +316,24 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
     }
 
     const parsed = parseExtractionJson(text);
-    const extractionId = randomUUID();
     const scope = parsed.scope === 'global' ? 'global' : workspaceIdentity;
     if (parsed.status === 'no_output') {
-      input.sqlite.prepare(`
-        INSERT INTO memory_extractions (
-          id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope,
-          attempt, last_error, source_last_seq, created_at, updated_at
-        ) VALUES (?, ?, ?, 'succeeded_no_output', NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?);
-      `).run(extractionId, sessionId, workspaceIdentity, scope, started.attempt, sourceLastSeq, now, now);
-      input.durable.complete(started.id, { value: { extractionId, status: 'succeeded_no_output' } });
+      const extractionId = input.sqlite.transaction((tx) => {
+        const existing = tx.prepare('SELECT id FROM memory_extractions WHERE task_id = ?;').get(started.id) as { id?: string } | undefined;
+        if (typeof existing?.id === 'string') {
+          input.durable.complete(started.id, { value: { extractionId: existing.id, status: 'succeeded_no_output' } });
+          return existing.id;
+        }
+        const id = randomUUID();
+        tx.prepare(`
+          INSERT INTO memory_extractions (
+            id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope,
+            attempt, last_error, source_last_seq, task_id, created_at, updated_at
+          ) VALUES (?, ?, ?, 'succeeded_no_output', NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?);
+        `).run(id, sessionId, workspaceIdentity, scope, started.attempt, sourceLastSeq, started.id, now, now);
+        input.durable.complete(started.id, { value: { extractionId: id, status: 'succeeded_no_output' } });
+        return id;
+      });
       await emitUsageSafely(usageToReport);
       return { status: 'succeeded_no_output', extractionId };
     }
@@ -308,13 +341,22 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
     const safeRawMemory = redactMemoryText(parsed.rawMemory ?? '').text;
     const safeRolloutSummary = redactMemoryText(parsed.rolloutSummary ?? '').text;
     const safeSlug = sanitizeSlug(redactMemoryText(parsed.slug ?? 'session-note').text);
-    input.sqlite.prepare(`
-      INSERT INTO memory_extractions (
-        id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope,
-        attempt, last_error, source_last_seq, created_at, updated_at
-      ) VALUES (?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, NULL, ?, ?, ?);
-    `).run(extractionId, sessionId, workspaceIdentity, safeRawMemory, safeRolloutSummary, safeSlug, scope, started.attempt, sourceLastSeq, now, now);
-    input.durable.complete(started.id, { value: { extractionId, status: 'succeeded' } });
+    const extractionId = input.sqlite.transaction((tx) => {
+      const existing = tx.prepare('SELECT id FROM memory_extractions WHERE task_id = ?;').get(started.id) as { id?: string } | undefined;
+      if (typeof existing?.id === 'string') {
+        input.durable.complete(started.id, { value: { extractionId: existing.id, status: 'succeeded' } });
+        return existing.id;
+      }
+      const id = randomUUID();
+      tx.prepare(`
+        INSERT INTO memory_extractions (
+          id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope,
+          attempt, last_error, source_last_seq, task_id, created_at, updated_at
+        ) VALUES (?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?);
+      `).run(id, sessionId, workspaceIdentity, safeRawMemory, safeRolloutSummary, safeSlug, scope, started.attempt, sourceLastSeq, started.id, now, now);
+      input.durable.complete(started.id, { value: { extractionId: id, status: 'succeeded' } });
+      return id;
+    });
     await emitUsageSafely(usageToReport);
     return { status: 'succeeded', extractionId };
   } catch (error) {

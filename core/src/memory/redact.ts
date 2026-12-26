@@ -30,7 +30,7 @@ const REDACTION_RULES: readonly RedactionRule[] = Object.freeze([
   },
   {
     category: 'api_key',
-    pattern: /\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/gu,
+    pattern: /\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/gu,
     replacement: '[REDACTED:api_key]',
   },
   {

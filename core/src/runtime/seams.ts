@@ -177,6 +177,8 @@ export interface MemoryService {
     readonly resolveProvider?: () => ModelProvider;
     readonly onUsage?: (sessionId: string, event: NonNullable<ReturnType<typeof usageEvent>>) => void | Promise<void>;
     readonly onUsageError?: (sessionId: string, error: unknown) => void;
+    readonly signal?: AbortSignal;
+    readonly onMorePending?: () => void;
   }) => Promise<number>;
   queryExtractions?(options?: { readonly workspaceIdentity?: string; readonly limit?: number }): MemoryExtractionRecord[];
 }
