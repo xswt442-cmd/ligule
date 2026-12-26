@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Readable, Writable } from 'node:stream';
 import { mkdirSync } from 'node:fs';
-import { access, readFile, realpath, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../kernel/error.js';
 import { SETTLE_GRACE_MS, settleWithin } from '../kernel/settle.js';
@@ -58,7 +58,6 @@ import { TRUSTED_AGENT_CONTROL_ORIGIN } from './agent-control-runtime.js';
 import { controllerScopeOf, mayRecordHumanRun, maySetPermission, requirePermissionControl, requireTrustedUi, runChannelOf, runOriginBasis, runScopesOf, type ControlTrust } from './capabilities.js';
 import { admitEntry } from './entry.js';
 import { summarizeUsage } from '../session/usage-summary.js';
-import { readSessionRecord } from '../session/record.js';
 import { repairUnresolvedCalls } from '../session/repair.js';
 import { readPolicyOverride } from '../session/format.js';
 import { SPILL_NAME } from '../session/spill.js';
@@ -398,20 +397,11 @@ export function createHost({
     ? externalRuntime.createChild('workspace')
     : createRuntimeContainer('root');
   registerDefaultRuntimeServices(runtime, {
-    ...(externalRuntime?.has(MODEL_SERVICE)
-      ? { model: externalRuntime.resolve(MODEL_SERVICE) }
-      : {
-          model: {
-            resolveProvider: (cfg, gen) => deriveProvider(cfg, gen) as RuntimeModelProvider,
-            discoverModels,
-          },
-        }),
-    ...(externalRuntime?.has(FS_SERVICE) ? { fs: externalRuntime.resolve(FS_SERVICE) } : {}),
-    ...(externalRuntime?.has(EXEC_SERVICE) ? { exec: externalRuntime.resolve(EXEC_SERVICE) } : {}),
-    ...(externalRuntime?.has(SANDBOX_SERVICE) ? { sandbox: externalRuntime.resolve(SANDBOX_SERVICE) } : {}),
-    ...(externalRuntime?.has(SESSION_STORE_SERVICE) ? { sessionStore: externalRuntime.resolve(SESSION_STORE_SERVICE) } : {}),
-    ...(externalRuntime?.has(COMPACTION_SERVICE) ? { compaction: externalRuntime.resolve(COMPACTION_SERVICE) } : {}),
-    ...(externalRuntime?.has(MEMORY_SERVICE) ? { memory: externalRuntime.resolve(MEMORY_SERVICE) } : {}),
+    skipExisting: true,
+    model: {
+      resolveProvider: (cfg, gen) => deriveProvider(cfg, gen) as RuntimeModelProvider,
+      discoverModels,
+    },
     ...(sqlite === undefined ? {} : { sqlite }),
   });
   const modelService = runtime.resolve(MODEL_SERVICE);
@@ -434,25 +424,37 @@ export function createHost({
     });
     return resolveProfileAssembly(mapped.profile, mapped.diagnostics).inspect();
   };
-  const profileReloader = createRuntimeReloader({
-    initial: {
-      value: () => ({
-        inspection: buildProfileInspection(defaultEnvironment),
-        provider: defaultEnvironment.provider,
-      }),
-      dispose() {},
-    },
-    isTurnActive: () => [...sessions.values()].some((state) => state.running !== undefined),
-    waitForTurnBoundary: async (signal) => {
-      while ([...sessions.values()].some((state) => state.running !== undefined)) {
-        if (signal.aborted) throw signal.reason ?? new KernelError('runtime_reload_turn_timeout');
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 25);
-          signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
-        });
-      }
-    },
-  });
+  type ReloadCommittedValue = {
+    readonly inspection: ReturnType<typeof buildProfileInspection>;
+    readonly environment: ProjectEnvironment;
+  };
+  const profileReloaders = new Map<string, ReturnType<typeof createRuntimeReloader<ReloadCommittedValue>>>();
+  function reloaderFor(env: ProjectEnvironment): ReturnType<typeof createRuntimeReloader<ReloadCommittedValue>> {
+    const key = workspaceIdentity(env.projectRoot);
+    const existing = profileReloaders.get(key);
+    if (existing !== undefined) return existing;
+    const isWorkspaceTurnActive = () => [...sessions.values()].some(
+      (state) => workspaceIdentity(state.environment.projectRoot) === key && state.running !== undefined,
+    );
+    const reloader = createRuntimeReloader<ReloadCommittedValue>({
+      initial: {
+        value: { inspection: buildProfileInspection(env), environment: env },
+        dispose() {},
+      },
+      isTurnActive: isWorkspaceTurnActive,
+      waitForTurnBoundary: async (signal) => {
+        while (isWorkspaceTurnActive()) {
+          if (signal.aborted) throw signal.reason ?? new KernelError('runtime_reload_turn_timeout');
+          await new Promise<void>((resolveWait) => {
+            const timer = setTimeout(resolveWait, 25);
+            signal.addEventListener('abort', () => { clearTimeout(timer); resolveWait(); }, { once: true });
+          });
+        }
+      },
+    });
+    profileReloaders.set(key, reloader);
+    return reloader;
+  }
   // Share file mutation ordering across this Host's Session Kernels only.
   const fileWriteQueue = createFileWriteQueue();
   const telemetry = createTelemetry(telemetryOptions ?? telemetryOptionsOfUserLayer(configLayers?.user), code => {
@@ -495,7 +497,7 @@ export function createHost({
     };
   }
 
-  const defaultEnvironment = prepareEnvironment({
+  let defaultEnvironment = prepareEnvironment({
     config, provider, policy, modeName, modePaths, skillRegistry, templateRegistry, extensions,
     // 根据加载器提供的配置层创建存储，以便读取时返回每个值的来源。
     // 加载器已创建存储时直接复用。
@@ -522,7 +524,7 @@ export function createHost({
 
   async function assertDelegationProject(grant: DelegationGrant, root: string): Promise<void> {
     let actual: string;
-    try { actual = await realpath(root); }
+    try { actual = await fsService.realpath(root); }
     catch (cause) { throw new KernelError('agent_control_project_forbidden', { cause }); }
     const expected = process.platform === 'win32' ? grant.projectRoot.toLowerCase() : grant.projectRoot;
     const found = process.platform === 'win32' ? actual.toLowerCase() : actual;
@@ -1063,7 +1065,7 @@ export function createHost({
       }
       const boundary = boundaryOf(state.environment.config);
       const path = target === 'workspace'
-        ? await realpath(boundary)
+        ? await fsService.realpath(boundary)
         : await fsService.resolveWithin(boundary, args.path, { cwd: workingDirectoryOf(state.environment.config) });
       rule = { tool, decision: 'allow', target, path };
     } else if (tool.startsWith('mcp:')) {
@@ -1365,7 +1367,7 @@ export function createHost({
 
   // 只为当前页包含的记录读取溢出文件。
   async function fillSpills(events: SessionEvent[], env: { readonly directory: string }): Promise<SessionEvent[]> {
-    const base = await realpath(env.directory);
+    const base = await fsService.realpath(env.directory);
     const complete = [];
     for (const event of events) {
       const recordedResult = event.kind === 'tool' ? event.result : undefined;
@@ -1376,7 +1378,7 @@ export function createHost({
       }
       let content;
       try {
-        const path = await realpath(join(env.directory, result.spilled));
+        const path = await fsService.realpath(join(env.directory, result.spilled));
         const local = relative(base, path);
         if (isAbsolute(local) || local === '..' || local.startsWith('../') || local.startsWith('..\\')) {
           throw new KernelError('session_spill_reference_invalid', { detail: `event ${event.seq}` });
@@ -1667,6 +1669,8 @@ export function createHost({
     const interactions = createSessionInteractions({
       state, projectRoot: env.projectRoot, connection, permissionControl, canPersistRules: state.environment.store !== undefined,
       pendingApprovalDetails, telemetry, logger, durable,
+      getGrantCeiling: agentControl === undefined ? undefined : async () => (await activeDelegation())?.maxPermissionProfile,
+      currentPermissionProfile: () => state.permission.profile,
       recordActivity: (kind, tool, requestId, callId) => appendToolActivity(state as HostSessionState, kind, tool, requestId, callId),
       setWaiting: (waiting, kind) => updateWaitingForUser(state as HostSessionState, connection, waiting, kind),
       rememberRule: (tool, input, command, scope, target, digest) =>
@@ -3229,11 +3233,11 @@ export function createHost({
               ?? (owner === undefined ? defaultEnvironment : sessions.get(owner)?.environment ?? defaultEnvironment);
           const path = recordPathOf(sessionId, env);
           try {
-            await access(path);
+            await fsService.access(path);
           } catch (error) {
             throw new KernelError('session_not_found', { detail: sessionId, cause: error });
           }
-          const record = await readSessionRecord(path);
+          const record = await sessionStoreService.readRecord(path);
           return { sessionId, summary: summarizeUsage(record.events) };
         }
         case 'usage.diagnostics': {
@@ -3464,29 +3468,92 @@ export function createHost({
         case 'session.attach': {
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
+          const sessionState = sessions.get(sid);
+          const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
+          const recordPath = recordPathOf(sid, env);
+          let events: readonly SessionEvent[] = [];
+          try {
+            const loaded = await sessionStoreService.readRecord(recordPath);
+            events = loaded.events;
+          } catch (error) {
+            if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
+              throw error;
+            }
+          }
+          const frames = events
+            .map((event, idx) => ({
+              cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
+              kind: 'event',
+              payload: event as unknown as Record<string, unknown>,
+            }))
+            .filter((frame) => frame.cursor > afterCursor);
+          const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           const pendingInteractions = durable === undefined
             ? []
             : durable.store.listByStatus(['waiting_signal'])
               .filter((task) => task.ownerSessionId === sid)
               .map((task) => task.checkpoint);
-          const sessionState = sessions.get(sid);
+          const logForDraft = sessionState?.session ?? sessionStoreService.openLog({ directory: env.directory, id: sid });
+          let provisionalOutput: unknown = null;
+          let provisionalOutputError: string | undefined;
+          try {
+            provisionalOutput = await logForDraft.readProvisionalOutput(events);
+          } catch (error) {
+            provisionalOutputError = errorCode(error) ?? 'session_stream_invalid';
+          }
+          let persistedCursor: number | undefined;
+          if (sqlite !== undefined) {
+            const row = sqlite.prepare('SELECT next_cursor FROM session_cursors WHERE session_id = ?;').get(sid) as { next_cursor?: number } | undefined;
+            if (typeof row?.next_cursor === 'number') persistedCursor = Math.max(0, row.next_cursor - 1);
+          }
           return {
             sessionId: sid,
-            latestCursor: afterCursor,
-            frames: [],
+            latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
+            frames,
             truncated: false,
             activeRunId: sessionState?.activeRunId ?? null,
             pendingInteractions,
+            provisionalOutput,
+            ...(provisionalOutputError === undefined ? {} : { provisionalOutputError }),
+            ...(persistedCursor === undefined ? {} : { persistedCursor }),
           };
         }
         case 'session.replay': {
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
+          const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : 100;
+          const sessionState = sessions.get(sid);
+          const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
+          const recordPath = recordPathOf(sid, env);
+          let events: readonly SessionEvent[] = [];
+          try {
+            const loaded = await sessionStoreService.readRecord(recordPath);
+            events = loaded.events;
+          } catch (error) {
+            if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
+              throw error;
+            }
+          }
+          const allAfter = events
+            .map((event, idx) => ({
+              cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
+              kind: 'event',
+              payload: event as unknown as Record<string, unknown>,
+            }))
+            .filter((frame) => frame.cursor > afterCursor);
+          const frames = allAfter.slice(0, limit);
+          const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
+          let persistedCursor: number | undefined;
+          if (sqlite !== undefined) {
+            const row = sqlite.prepare('SELECT next_cursor FROM session_cursors WHERE session_id = ?;').get(sid) as { next_cursor?: number } | undefined;
+            if (typeof row?.next_cursor === 'number') persistedCursor = Math.max(0, row.next_cursor - 1);
+          }
           return {
             sessionId: sid,
-            latestCursor: afterCursor,
-            frames: [],
-            truncated: false,
+            latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
+            frames,
+            truncated: allAfter.length > frames.length,
+            ...(persistedCursor === undefined ? {} : { persistedCursor }),
           };
         }
         case 'session.detach': {
@@ -3500,18 +3567,54 @@ export function createHost({
         case 'runtime.reload': {
           const env = await environmentFor(message.params.projectRoot);
           const timeoutMs = typeof message.params.timeoutMs === 'number' ? message.params.timeoutMs : undefined;
-          const result = await profileReloader.reload(() => {
-            const inspection = buildProfileInspection(env);
-            const refreshedProvider = resolveHostProvider(env.config, env.generation?.options);
-            return {
-              value: () => ({ inspection, provider: refreshedProvider }),
-              digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
-              dispose() {},
-            };
+          const reloader = reloaderFor(env);
+          const result = await reloader.reload(async () => {
+            const stagedScope = runtime.createChild('workspace');
+            try {
+              const nextEnv = loadEnvironment !== undefined
+                ? prepareEnvironment(await loadEnvironment(env.projectRoot))
+                : {
+                    ...env,
+                    provider: resolveHostProvider(env.config, env.generation?.options),
+                  };
+              const inspection = buildProfileInspection(nextEnv);
+              stagedScope.register(MODEL_SERVICE, {
+                resolveProvider: (cfg, gen) => resolveHostProvider(cfg, gen as HostGenerationOptions) as RuntimeModelProvider,
+                discoverModels,
+              });
+              return {
+                value: { inspection, environment: nextEnv },
+                digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
+                dispose() {
+                  stagedScope.dispose();
+                },
+              };
+            } catch (error) {
+              stagedScope.dispose();
+              throw error;
+            }
           }, timeoutMs === undefined ? undefined : { timeoutMs });
           if (result.ok) {
-            const committed = result.value();
-            env.provider = committed.provider;
+            const committed = result.value;
+            const nextEnv = committed.environment;
+            const nextModel = isRecord(nextEnv.config.model) ? nextEnv.config.model : {};
+            nextEnv.generation = { provider: nextEnv.provider, model: nextModel, options: {} };
+            environments.set(env.projectRoot, nextEnv);
+            if (defaultEnvironment === env) defaultEnvironment = nextEnv;
+            for (const state of sessions.values()) {
+              if (state.environment !== env) continue;
+              const own = state.pendingGeneration ?? state.generation;
+              if (own.explicit === true) continue;
+              const sessionProvider = nextEnv.provider.withGeneration(state.generation.options);
+              const nextGen: SessionGeneration = { provider: sessionProvider, model: nextModel, options: state.generation.options };
+              if (state.running === undefined) {
+                state.generation = nextGen;
+                state.pendingGeneration = undefined;
+                state.compaction = state.rebuildCompaction(nextModel);
+              } else {
+                state.pendingGeneration = nextGen;
+              }
+            }
             connection.notify({
               notify: 'runtime.reloaded',
               version: result.version,
@@ -3525,7 +3628,7 @@ export function createHost({
             waitedForTurn: result.waitedForTurn,
             ...(result.digest === undefined ? {} : { digest: result.digest }),
             ...(result.error === undefined ? {} : { error: result.error }),
-            inspection: result.value().inspection,
+            inspection: result.value.inspection,
           };
         }
         case 'config.get':
@@ -3591,7 +3694,10 @@ export function createHost({
         sessions.clear();
         pendingApprovalDetails.clear();
         await telemetry.shutdown().catch(() => {});
-        await profileReloader.dispose().catch((error) => { failures.push(error); });
+        for (const reloader of profileReloaders.values()) {
+          await reloader.dispose().catch((error) => { failures.push(error); });
+        }
+        profileReloaders.clear();
         try { runtime.dispose(); }
         catch (error) { failures.push(error); }
         if (failures.length > 0) throw new AggregateError(failures, 'host_release_failed');

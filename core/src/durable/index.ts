@@ -35,6 +35,11 @@ export {
   type TurnTaskPhase,
 } from './turn-task.js';
 export {
+  reconcileUnknownOutcomesToSessionLogs,
+  type ReconcileUnknownOutcomesOptions,
+  type ReconciledUnknownOutcome,
+} from './recovery-bridge.js';
+export {
   interactionSignalKey,
   parkInteraction,
   settleInteraction,

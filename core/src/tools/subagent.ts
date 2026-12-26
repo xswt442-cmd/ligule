@@ -354,8 +354,11 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           record.phase = 'preparing';
           record.updatedAt = Date.now();
           if (deps.durable !== undefined && record.durableTaskId !== undefined) {
-            deps.durable.start(record.durableTaskId);
-            deps.durable.markDispatched(record.durableTaskId);
+            const durableTaskId = record.durableTaskId;
+            deps.durable.store.db.transaction(() => {
+              deps.durable!.start(durableTaskId);
+              deps.durable!.markDispatched(durableTaskId);
+            });
           }
           started = true;
           if (prepared.preset === undefined) {
@@ -386,9 +389,12 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         record.updatedAt = Date.now();
         record.completedAt = record.updatedAt;
         if (deps.durable !== undefined && record.durableTaskId !== undefined) {
-          if (record.state === 'completed') deps.durable.complete(record.durableTaskId, { code: 'completed' });
-          else if (record.state === 'cancelled') deps.durable.abort(record.durableTaskId, record.errorCode ?? 'cancelled');
-          else deps.durable.fail(record.durableTaskId, { code: record.errorCode ?? 'subagent_failed' });
+          const current = deps.durable.get(record.durableTaskId);
+          if (current !== undefined && current.status !== 'completed' && current.status !== 'failed' && current.status !== 'aborted') {
+            if (record.state === 'completed') deps.durable.complete(record.durableTaskId, { code: 'completed' });
+            else if (record.state === 'cancelled') deps.durable.abort(record.durableTaskId, record.errorCode ?? 'cancelled');
+            else deps.durable.fail(record.durableTaskId, { code: record.errorCode ?? 'subagent_failed' });
+          }
         }
         if (!referenceReady) ready.reject(new KernelError(record.errorCode ?? (started ? 'agent_preset_snapshot_unavailable' : 'subagent_failed')));
         return result;
@@ -398,8 +404,11 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         record.updatedAt = Date.now();
         record.completedAt = record.updatedAt;
         if (deps.durable !== undefined && record.durableTaskId !== undefined) {
-          if (record.state === 'cancelled') deps.durable.abort(record.durableTaskId, record.errorCode);
-          else deps.durable.fail(record.durableTaskId, { code: record.errorCode });
+          const current = deps.durable.get(record.durableTaskId);
+          if (current !== undefined && current.status !== 'completed' && current.status !== 'failed' && current.status !== 'aborted') {
+            if (record.state === 'cancelled') deps.durable.abort(record.durableTaskId, record.errorCode);
+            else deps.durable.fail(record.durableTaskId, { code: record.errorCode });
+          }
         }
         if (!referenceReady) ready.reject(error);
         throw error;
@@ -596,7 +605,10 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
       if (record.state === 'starting' || record.state === 'running') {
         record.controller.abort(new KernelError('subagent_host_closed'));
         if (deps.durable !== undefined && record.durableTaskId !== undefined) {
-          deps.durable.abort(record.durableTaskId, 'subagent_host_closed');
+          const current = deps.durable.get(record.durableTaskId);
+          if (current !== undefined && current.status !== 'completed' && current.status !== 'failed' && current.status !== 'aborted') {
+            deps.durable.abort(record.durableTaskId, 'subagent_host_closed');
+          }
         }
       }
     }

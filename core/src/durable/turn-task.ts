@@ -27,7 +27,11 @@ export interface DurableTurnTask {
   readonly deduplicated: boolean;
   start(): DurableTaskRecord;
   enterPhase(phase: TurnTaskPhase, checkpoint?: unknown): DurableTaskRecord;
-  recordToolBatchStart(callIds: readonly string[], sideEffectClass: SideEffectClass): DurableTaskRecord;
+  recordToolBatchStart(
+    callIds: readonly string[],
+    sideEffectClass: SideEffectClass,
+    toolNames?: Readonly<Record<string, string>>,
+  ): DurableTaskRecord;
   recordToolBatchSettled(callIds: readonly string[]): DurableTaskRecord;
   recordToolOutcome(callId: string, status: 'completed' | 'failed' | 'aborted', code?: string): void;
   complete(outcome?: { readonly code?: string; readonly value?: unknown }): DurableTaskRecord;
@@ -79,12 +83,13 @@ export function createDurableTurnTask(options: {
       });
     },
 
-    recordToolBatchStart(callIds, sideEffectClass) {
+    recordToolBatchStart(callIds, sideEffectClass, toolNames) {
       // Execute tool task creation, start, dispatched flag, and parent phase update
       // in a single atomic SQLite transaction so a crash cannot leave an external
       // side-effect tool started without `dispatched = true`.
       return options.engine.store.db.transaction(() => {
         for (const callId of callIds) {
+          const toolName = toolNames?.[callId];
           const sub = options.engine.submit({
             requestId: toolRequestId(callId),
             sessionId: options.sessionId,
@@ -93,7 +98,7 @@ export function createDurableTurnTask(options: {
             phase: 'dispatched',
             sideEffectClass,
             maxAttempts: sideEffectClass === 'external_side_effect' ? 1 : 2,
-            checkpoint: { runId: options.runId, callId },
+            checkpoint: { runId: options.runId, callId, ...(toolName === undefined ? {} : { tool: toolName }) },
           });
           options.engine.start(sub.taskId);
           if (sideEffectClass === 'external_side_effect') {
@@ -112,19 +117,28 @@ export function createDurableTurnTask(options: {
         for (const callId of callIds) {
           const existingTaskId = options.engine.store.getSubmissionTaskId(toolRequestId(callId));
           if (existingTaskId !== undefined) {
-            options.engine.complete(existingTaskId, { code: 'settled' });
+            const current = options.engine.get(existingTaskId);
+            if (current !== undefined && current.status !== 'completed' && current.status !== 'failed' && current.status !== 'aborted') {
+              options.engine.complete(existingTaskId, { code: 'settled' });
+            }
           }
         }
-        return options.engine.commitPhase(taskId, {
-          phase: 'model_request',
-          checkpoint: { runId: options.runId, lastSettledCallIds: [...callIds] },
-        });
+        const parent = options.engine.get(taskId);
+        if (parent !== undefined && parent.status !== 'completed' && parent.status !== 'failed' && parent.status !== 'aborted') {
+          return options.engine.commitPhase(taskId, {
+            phase: 'model_request',
+            checkpoint: { runId: options.runId, lastSettledCallIds: [...callIds] },
+          });
+        }
+        return parent!;
       });
     },
 
     recordToolOutcome(callId, status, code) {
       const existingTaskId = options.engine.store.getSubmissionTaskId(toolRequestId(callId));
       if (existingTaskId === undefined) return;
+      const current = options.engine.get(existingTaskId);
+      if (current === undefined || current.status === 'completed' || current.status === 'failed' || current.status === 'aborted') return;
       if (status === 'completed') options.engine.complete(existingTaskId, { code: code ?? 'settled' });
       else if (status === 'aborted') options.engine.abort(existingTaskId, code ?? 'cancelled');
       else options.engine.fail(existingTaskId, { code: code ?? 'tool_failed' });

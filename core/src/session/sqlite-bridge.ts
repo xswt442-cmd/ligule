@@ -9,7 +9,7 @@ import { workspaceIdentity } from '../workspace-identity.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../storage/migrations.js';
 import type { SessionEvent } from './format.js';
-import { listSessions, listWorkspaceSessions, sessionDirectory } from './list.js';
+import { listSessions, listWorkspaceSessions, sessionDirectory, type SessionSummary } from './list.js';
 import { readSessionRecord } from './record.js';
 import { createSessionLog, type CreateSessionLogOptions, type SessionLog } from './session.js';
 
@@ -261,12 +261,54 @@ export function createSqliteSessionBridge(options: SqliteSessionBridgeOptions): 
     return summaries.length;
   }
 
+  async function syncSummariesToSqlite(summaries: readonly SessionSummary[], fallbackProjectRoot?: string): Promise<void> {
+    if (db.readOnly || summaries.length === 0) return;
+    const now = new Date().toISOString();
+    db.transaction((tx) => {
+      for (const summary of summaries) {
+        if (summary.error !== undefined) continue;
+        const root = summary.projectRoot || fallbackProjectRoot || '';
+        const wsId = root === '' ? '' : workspaceIdentity(root);
+        const lastSeq = typeof summary.lastSeq === 'number' ? summary.lastSeq : Math.max(-1, (summary.events ?? 0) - 1);
+        tx.prepare(`
+          INSERT INTO sessions (
+            id, workspace_identity, project_root, title, format_version, created_at, updated_at, last_seq, active_run_state
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          ON CONFLICT(id) DO UPDATE SET
+            workspace_identity = CASE WHEN excluded.workspace_identity != '' THEN excluded.workspace_identity ELSE sessions.workspace_identity END,
+            project_root = CASE WHEN excluded.project_root != '' THEN excluded.project_root ELSE sessions.project_root END,
+            title = COALESCE(excluded.title, sessions.title),
+            format_version = MAX(sessions.format_version, excluded.format_version),
+            updated_at = excluded.updated_at,
+            last_seq = MAX(sessions.last_seq, excluded.last_seq);
+        `).run(
+          summary.id,
+          wsId,
+          root,
+          summary.name !== '' ? summary.name : null,
+          summary.formatVersion,
+          summary.createdAt ?? now,
+          summary.updatedAt ?? now,
+          lastSeq,
+        );
+      }
+    });
+  }
+
   return {
     sessionDirectory,
     openLog,
     readRecord: readSessionRecord,
-    listSessions,
-    listWorkspaceSessions,
+    async listSessions(directory, listOpts) {
+      const summaries = await listSessions(directory, listOpts);
+      await syncSummariesToSqlite(summaries, listOpts?.projectRoot);
+      return summaries;
+    },
+    async listWorkspaceSessions(config, listOpts) {
+      const summaries = await listWorkspaceSessions(config, listOpts);
+      await syncSummariesToSqlite(summaries, listOpts?.projectRoot ?? config.workspaceRoot ?? config.boundary);
+      return summaries;
+    },
     advanceCursor,
     currentCursor,
     getIndexedSession,

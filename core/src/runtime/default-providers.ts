@@ -3,7 +3,7 @@
  *
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, realpath } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
 import { resolveModel } from '../kernel/model-services.js';
@@ -179,26 +179,8 @@ export function createDefaultFsService(): FsService {
   return Object.freeze({
     resolveWithin,
     isWithin,
-    async readFile(boundary: string, target: string, options?: { readonly cwd?: string }) {
-      const resolved = await resolveWithin(boundary, target, options);
-      return await readFile(resolved, 'utf8');
-    },
-    async writeFile(boundary: string, target: string, content: string, options?: { readonly cwd?: string }) {
-      const resolved = await resolveWithin(boundary, target, options);
-      await writeFile(resolved, content, 'utf8');
-    },
-    async mkdir(boundary: string, target: string, options?: { readonly cwd?: string; readonly recursive?: boolean }) {
-      const resolved = await resolveWithin(boundary, target, options);
-      await mkdir(resolved, { recursive: options?.recursive ?? true });
-    },
-    async rm(boundary: string, target: string, options?: { readonly cwd?: string; readonly recursive?: boolean; readonly force?: boolean }) {
-      const resolved = await resolveWithin(boundary, target, options);
-      await rm(resolved, { recursive: options?.recursive ?? false, force: options?.force ?? false });
-    },
-    async readdir(boundary: string, target: string, options?: { readonly cwd?: string }) {
-      const resolved = await resolveWithin(boundary, target, options);
-      return await readdir(resolved);
-    },
+    access,
+    realpath,
   });
 }
 
@@ -259,6 +241,8 @@ export interface DefaultRuntimeServiceOverrides {
   readonly memory?: MemoryService;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
+  /** Skip tokens already registered on the container or an ancestor scope. */
+  readonly skipExisting?: boolean;
 }
 
 /**
@@ -272,18 +256,20 @@ export function registerDefaultRuntimeServices(
   overrides: DefaultRuntimeServiceOverrides = {},
 ): () => void {
   const disposers: (() => void)[] = [];
-  const register = (fn: () => () => void): void => {
-    disposers.push(fn());
+  const skipExisting = overrides.skipExisting === true;
+  const register = <T>(token: { readonly id: string; readonly key: symbol }, value: T): void => {
+    if (skipExisting && container.has(token)) return;
+    disposers.push(container.register(token, value));
   };
 
   try {
-    register(() => container.register(MODEL_SERVICE, overrides.model ?? createDefaultModelService()));
-    register(() => container.register(FS_SERVICE, overrides.fs ?? createDefaultFsService()));
-    register(() => container.register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService()));
-    register(() => container.register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService()));
-    register(() => container.register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite)));
-    register(() => container.register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService()));
-    register(() => container.register(MEMORY_SERVICE, overrides.memory ?? createDisabledMemoryService()));
+    register(MODEL_SERVICE, overrides.model ?? createDefaultModelService());
+    register(FS_SERVICE, overrides.fs ?? createDefaultFsService());
+    register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService());
+    register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService());
+    register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite));
+    register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService());
+    register(MEMORY_SERVICE, overrides.memory ?? createDisabledMemoryService());
   } catch (error) {
     const cleanupErrors: unknown[] = [];
     while (disposers.length > 0) {

@@ -800,6 +800,56 @@ export interface HostMethodMap {
       readonly [key: string]: unknown;
     };
   };
+  readonly 'session.attach': {
+    readonly params: { readonly sessionId: string; readonly afterCursor?: number; readonly projectRoot?: string };
+    readonly result: {
+      readonly sessionId: string;
+      readonly latestCursor: number;
+      readonly frames: readonly { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[];
+      readonly truncated: boolean;
+      readonly activeRunId: string | null;
+      readonly pendingInteractions: readonly unknown[];
+      readonly provisionalOutput: unknown;
+      readonly provisionalOutputError?: string;
+      readonly persistedCursor?: number;
+    };
+  };
+  readonly 'session.replay': {
+    readonly params: { readonly sessionId: string; readonly afterCursor: number; readonly limit?: number; readonly projectRoot?: string };
+    readonly result: {
+      readonly sessionId: string;
+      readonly latestCursor: number;
+      readonly frames: readonly { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[];
+      readonly truncated: boolean;
+      readonly persistedCursor?: number;
+    };
+  };
+  readonly 'session.detach': {
+    readonly params: { readonly sessionId: string };
+    readonly result: { readonly detached: boolean; readonly sessionId: string };
+  };
+  readonly 'runtime.profile.inspect': {
+    readonly params: { readonly projectRoot?: string };
+    readonly result: Record<string, unknown>;
+  };
+  readonly 'runtime.reload': {
+    readonly params: { readonly projectRoot?: string; readonly timeoutMs?: number };
+    readonly result: {
+      readonly ok: boolean;
+      readonly version: number;
+      readonly waitedForTurn: boolean;
+      readonly digest?: string;
+      readonly error?: { readonly code: string; readonly detail?: string };
+      readonly inspection: Record<string, unknown>;
+    };
+  };
+}
+
+export interface RuntimeReloadedNotification {
+  readonly notify: 'runtime.reloaded';
+  readonly version: number;
+  readonly digest?: string;
+  readonly projectRoot: string;
 }
 
 export type HostMethodName = keyof HostMethodMap;

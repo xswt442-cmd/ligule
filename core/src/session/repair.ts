@@ -12,7 +12,7 @@ export interface UnresolvedCall {
   assistantSeq: number;
 }
 
-const OUTCOME_UNKNOWN = 'tool_outcome_unknown';
+export const OUTCOME_UNKNOWN = 'tool_outcome_unknown';
 
 // 根据工具是否可能改变外部状态，选择相应的恢复说明。
 // 只读调用可安全重试；可能产生副作用的调用需先检查实际状态。

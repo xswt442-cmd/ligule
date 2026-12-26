@@ -58,6 +58,8 @@ interface SessionInteractionContext {
   readonly telemetry: Telemetry;
   readonly logger?: Pick<LoggerBackend, 'log'>;
   readonly durable?: DurableEngine;
+  readonly getGrantCeiling?: () => Promise<string | undefined>;
+  readonly currentPermissionProfile?: () => string;
   recordActivity(kind: 'awaiting_approval' | 'awaiting_user', tool: string, requestId: string, callId?: string): Promise<void>;
   setWaiting(waiting: boolean, kind: 'approval' | 'input'): void;
   rememberRule(tool: string, input: unknown, command: string | undefined, scope: PolicyRememberScope,
@@ -66,9 +68,16 @@ interface SessionInteractionContext {
 
 export function createSessionInteractions({
   state, projectRoot, connection, permissionControl, canPersistRules, pendingApprovalDetails,
-  telemetry, logger, durable, recordActivity, setWaiting, rememberRule,
+  telemetry, logger, durable, getGrantCeiling, currentPermissionProfile, recordActivity, setWaiting, rememberRule,
 }: SessionInteractionContext) {
   const id = state.id;
+  function abortIfNonTerminal(taskId: string | undefined, reason: string): void {
+    if (durable === undefined || taskId === undefined) return;
+    const current = durable.get(taskId);
+    if (current !== undefined && current.status !== 'completed' && current.status !== 'failed' && current.status !== 'aborted') {
+      durable.abort(taskId, reason);
+    }
+  }
   async function askApproval({
     tool, input, command, reason, shell, executable, policy, policySource, policyForced, rememberable, scriptBinding, callId, identityDigest,
   }: PolicyQuestion): Promise<PolicyAskResult> {
@@ -120,6 +129,8 @@ export function createSessionInteractions({
       if (durable !== undefined && interactionRunId !== undefined) {
         const turnTaskId = durable.store.getSubmissionTaskId(`turn:${id}:${interactionRunId}`);
         if (turnTaskId !== undefined) {
+          const activeCeiling = await getGrantCeiling?.();
+          const effectiveCeiling = activeCeiling ?? (permissionControl ? undefined : currentPermissionProfile?.());
           const submitted = durable.submit({
             requestId: `interaction:approval:${id}:${interactionRunId}:${requestId}`,
             sessionId: id,
@@ -140,7 +151,7 @@ export function createSessionInteractions({
               requestId,
               tool,
               summary: { command, reason, policy },
-              grantCeiling: permissionControl ? undefined : 'workspace-write',
+              ...(effectiveCeiling === undefined ? {} : { grantCeiling: effectiveCeiling }),
               requestedAt: durable.clock.now(),
             },
           });
@@ -153,10 +164,8 @@ export function createSessionInteractions({
           ...(scriptBinding === undefined ? {} : { scriptBinding }),
         }).then(async (value): Promise<PolicyAskResult> => {
           if (!approvalActive || requestSteeringRevision !== revisionOf(state, interactionRunId)) {
-            if (durable !== undefined && interactionTaskId !== undefined) {
-              durable.abort(interactionTaskId, 'policy_approval_cancelled');
-              interactionTaskId = undefined;
-            }
+            abortIfNonTerminal(interactionTaskId, 'policy_approval_cancelled');
+            interactionTaskId = undefined;
             return { decision: 'cancelled', code: 'policy_approval_cancelled' };
           }
           const response = isRecord(value) ? value : value === true ? { decision: 'allow' } : value === false ? { decision: 'deny' } : {};
@@ -164,6 +173,9 @@ export function createSessionInteractions({
             ? 'controller'
             : response.source === 'controller' ? 'controller' : 'human';
           if (durable !== undefined && interactionRunId !== undefined && interactionTaskId !== undefined) {
+            const requestedProfile = response.permissionProfile !== undefined
+              ? (typeof response.permissionProfile === 'string' ? response.permissionProfile : '__invalid__')
+              : currentPermissionProfile?.();
             const settled = settleInteraction({
               engine: durable,
               sessionId: id,
@@ -171,12 +183,10 @@ export function createSessionInteractions({
               requestId,
               source,
               response,
-              requestedPermissionProfile: typeof response.permissionProfile === 'string'
-                ? response.permissionProfile
-                : permissionControl ? undefined : 'read-only',
+              requestedPermissionProfile: requestedProfile,
             });
             if (settled.deniedCode !== undefined) {
-              durable.abort(interactionTaskId, settled.deniedCode);
+              abortIfNonTerminal(interactionTaskId, settled.deniedCode);
               interactionTaskId = undefined;
               return { decision: 'unavailable', code: settled.deniedCode, reason: 'approval exceeds grant ceiling' };
             }
@@ -240,10 +250,8 @@ export function createSessionInteractions({
       });
       return answer;
     } finally {
-      if (durable !== undefined && interactionTaskId !== undefined) {
-        durable.abort(interactionTaskId, 'approval_settled_or_cancelled');
-        interactionTaskId = undefined;
-      }
+      abortIfNonTerminal(interactionTaskId, 'approval_settled_or_cancelled');
+      interactionTaskId = undefined;
       approvalActive = false;
       endInteraction?.();
       pendingApprovalDetails.delete(requestId);
@@ -320,27 +328,21 @@ export function createSessionInteractions({
         cancelled,
       ]);
       if (outcome === 'cancelled') {
-        if (durable !== undefined && questionTaskId !== undefined) {
-          durable.abort(questionTaskId, 'ask_user_cancelled');
-          questionTaskId = undefined;
-        }
+        abortIfNonTerminal(questionTaskId, 'ask_user_cancelled');
+        questionTaskId = undefined;
         throw new KernelError('ask_user_cancelled', { detail: `${id}: the round was cancelled while the question waited for an answer` });
       }
       return outcome;
     } catch (error) {
-      if (durable !== undefined && questionTaskId !== undefined) {
-        durable.abort(questionTaskId, errorCode(error) ?? 'ask_user_failed');
-        questionTaskId = undefined;
-      }
+      abortIfNonTerminal(questionTaskId, errorCode(error) ?? 'ask_user_failed');
+      questionTaskId = undefined;
       if (error instanceof KernelError) throw error;
       const reason = isRecord(error) && typeof error.message === 'string' ? error.message : String(error);
       logger?.log?.('ask user request failed', { sessionId: id, code: errorCode(error), reason });
       throw new KernelError('ask_user_host_gone', { detail: `${id}: ${reason}` });
     } finally {
-      if (durable !== undefined && questionTaskId !== undefined) {
-        durable.abort(questionTaskId, 'ask_user_ended');
-        questionTaskId = undefined;
-      }
+      abortIfNonTerminal(questionTaskId, 'ask_user_ended');
+      questionTaskId = undefined;
       endInteraction?.();
       untrackAsk(state, pendingAsk, interactionRunId);
       if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'question', false);

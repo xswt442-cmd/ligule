@@ -288,8 +288,12 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
             ...(parentExecutionId === undefined ? {} : { parentExecutionId }),
             ...(durableTurn === undefined ? {} : {
               onBeforeExecute: () => {
-                const readOnly = kernel.execution(call.name) === 'parallel';
-                durableTurn.recordToolBatchStart([call.id], readOnly ? 'pure' : 'external_side_effect');
+                const readOnly = kernel.readOnly().includes(call.name);
+                durableTurn.recordToolBatchStart(
+                  [call.id],
+                  readOnly ? 'pure' : 'external_side_effect',
+                  { [call.id]: call.name },
+                );
                 dispatched = true;
               },
             }),
