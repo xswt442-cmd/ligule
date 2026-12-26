@@ -71,7 +71,7 @@ test('status shows usage and the compressible range, and says when compaction is
 test('compress takes the range and the summary the model wrote and replaces the projection', async () => {
   await seededSession(async ({ directory, id, session, tool }) => {
     const done = (await tool.run({ action: 'compress', toSeq: 4, summary: '第一轮问过 note.txt，读过 a 与 b，结论保留' }, { config: {} })).text;
-    assert.match(done, /block 1 now covers events 0\.\.4/);
+    assert.match(done, /block 1 now covers m0000\.\.m0004 \(events 0\.\.4\)/);
 
     const read = await loadCheckpointFile({ directory, id, events: await session.read() });
     assert.equal(read.blocks.length, 1);
@@ -120,7 +120,7 @@ test('blocks lists summaries with their reasons and read returns the original tr
   await seededSession(async ({ tool }) => {
     await tool.run({ action: 'compress', toSeq: 4, summary: '第一轮的结论' }, { config: {} });
     const blocks = (await tool.run({ action: 'blocks' }, { config: {} })).text;
-    assert.match(blocks, /block 1: events 0\.\.4, ~\d+ tokens, model/);
+    assert.match(blocks, /block 1: m0000\.\.m0004 \(events 0\.\.4\), ~\d+ tokens, tier=1, gen=young, survived=0, active=true, model/);
     assert.match(blocks, /第一轮的结论/);
 
     const read = (await tool.run({ action: 'read', blockId: 1 }, { config: {} })).text;
