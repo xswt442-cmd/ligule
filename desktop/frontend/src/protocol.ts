@@ -21,6 +21,7 @@ export type Frame = {
   requestId?: string;
   progress?: unknown;
   event?: Record<string, unknown>;
+  cursor?: number;
   code?: string;
   detail?: string;
 };

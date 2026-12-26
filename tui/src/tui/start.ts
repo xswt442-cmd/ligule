@@ -4,7 +4,7 @@
 import { createElement } from 'react';
 import { render, type RenderOptions } from 'ink';
 import { createConnection, createInteractivePermissionContext, createMemoryConnectionPair, serveHost } from '@ligule/core/tui.js';
-import { attachTuiToDaemon } from './daemon-attach.js';
+import { connectTuiClientToDaemon, type DaemonTuiClientBridge } from './daemon-attach.js';
 import { App } from './app.js';
 import type { TuiClient } from './app.js';
 import { flushHistory, historyPathOf, loadHistory, rememberHistory, type Locale } from '@ligule/core/tui.js';
@@ -34,26 +34,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export async function runTui({ config, provider, policy, logger, modeName, modePaths, extensions, locale = 'zh', stdout = process.stdout, stdin = process.stdin, stderr = process.stderr, editor = process.env.VISUAL || process.env.EDITOR, historyFile = historyPathOf(), inputFile = inputPathOf(), keyFile = keyPathOf(), daemon = process.env.LIGULE_DAEMON === '1', ...hostOptions }: RunTuiOptions): Promise<void> {
-  const pair = createMemoryConnectionPair();
-  const permission = await createInteractivePermissionContext({
-    shellConfig: config,
-    workspaceRoot: typeof config.workspaceRoot === 'string' ? config.workspaceRoot : typeof config.boundary === 'string' ? config.boundary : process.cwd(),
-  });
-  // 启动 TUI 前已确认 stdin 和 stdout 连接交互式终端，因此可以处理用户提问。
-  const host = serveHost({
-    ...hostOptions,
-    input: pair.host.input, output: pair.host.output, config, provider, policy, logger, modeName, modePaths, extensions,
-    interactive: true, permission, permissionControl: true,
-  });
-  // 内存连接与此处创建的 Host 配对；`TuiClient` 定义协议方法在本进程中的响应结构。
-  const client = createConnection(pair.client) as TuiClient;
+  const workspaceRoot = typeof config.workspaceRoot === 'string'
+    ? config.workspaceRoot
+    : typeof config.boundary === 'string'
+      ? config.boundary
+      : process.cwd();
+  let pair: ReturnType<typeof createMemoryConnectionPair> | undefined;
+  let host: ReturnType<typeof serveHost> | undefined;
+  let daemonBridge: DaemonTuiClientBridge | undefined;
+  let client: TuiClient;
+  if (daemon) {
+    daemonBridge = await connectTuiClientToDaemon(workspaceRoot);
+    client = daemonBridge.client;
+  } else {
+    pair = createMemoryConnectionPair();
+    const permission = await createInteractivePermissionContext({
+      shellConfig: config,
+      workspaceRoot,
+    });
+    // 启动 TUI 前已确认 stdin 和 stdout 连接交互式终端，因此可以处理用户提问。
+    host = serveHost({
+      ...hostOptions,
+      input: pair.host.input, output: pair.host.output, config, provider, policy, logger, modeName, modePaths, extensions,
+      interactive: true, permission, permissionControl: true,
+    });
+    // 内存连接与此处创建的 Host 配对；`TuiClient` 定义协议方法在本进程中的响应结构。
+    client = createConnection(pair.client) as TuiClient;
+  }
   try {
     const created = await client.request('session.create', {});
     if (!isRecord(created) || typeof created.sessionId !== 'string') throw new Error('tui_session_create_invalid');
     const { sessionId } = created;
-    const daemonAttachment = daemon ? await attachTuiToDaemon(sessionId, 0) : undefined;
-    try {
-      // 启动时读取输入历史并交给界面；之后的浏览由界面处理，写入也由界面发起。
+    if (daemonBridge !== undefined) {
+      await daemonBridge.attachSession(sessionId, 0);
+    }
+    // 启动时读取输入历史并交给界面；之后的浏览由界面处理，写入也由界面发起。
     const history = {
       entries: await loadHistory(historyFile),
       // 只提交新输入；写入时 Host 在锁内读取最新历史并合并，避免覆盖其他客户端的更新。
@@ -89,9 +104,6 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
       { stdout, stdin, stderr, exitOnCtrlC: false, interactive: Boolean(stdin.isTTY && stdout.isTTY) },
     );
     await instance.waitUntilExit();
-    } finally {
-      daemonAttachment?.close();
-    }
   } finally {
     // 退出前清除终端标题，避免关闭后仍显示过期的模型和会话信息。
     // 标题清理失败不应阻止后续资源释放。
@@ -101,9 +113,13 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
     try {
       await Promise.all([flushHistory(historyFile), flushInput(inputFile), flushKeys()]);
     } finally {
-      // 界面退出后关闭客户端连接；Host 收到 EOF 后会取消活动轮次并按逆序释放插件。
-      pair.client.output.end();
-      await host.release();
+      if (daemonBridge !== undefined) {
+        daemonBridge.close();
+      } else if (pair !== undefined && host !== undefined) {
+        // 界面退出后关闭客户端连接；Host 收到 EOF 后会取消活动轮次并按逆序释放插件。
+        pair.client.output.end();
+        await host.release();
+      }
     }
   }
 }

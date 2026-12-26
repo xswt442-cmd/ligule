@@ -10,15 +10,15 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 **改进**
 
-- Desktop Host 入口默认打开 SQLite WAL 状态库并在启动时执行 Durable 任务恢复。
-- 前端会话流缓冲支持按游标记录状态并应用断线重连后的 `provisionalOutput` 快照。
+- Desktop Host 入口默认打开 SQLite WAL 状态库并在启动时执行 Durable 任务恢复与未决外部工具结果对账；Electron Main 支持通过 `LIGULE_DAEMON=1` 附着到本地常驻 Daemon。
+- 前端会话流缓冲支持按游标记录状态，并在打开会话与流式更新时应用 `provisionalOutput` 快照。
 
 ### English
 
 **Improved**
 
-- The Desktop Host entry now opens the SQLite WAL state database and runs durable task recovery at startup.
-- The frontend session stream buffer now tracks monotonic cursors and applies `provisionalOutput` snapshots on reconnect.
+- The Desktop Host entry now opens the SQLite WAL state database and runs durable task recovery with unknown-outcome reconciliation at startup; Electron Main supports attaching to a local resident Daemon when `LIGULE_DAEMON=1` is set.
+- The frontend session stream buffer now tracks monotonic cursors and applies `provisionalOutput` snapshots when opening sessions and receiving streaming deltas.
 
 ## [0.1.4] - 2026-11-29
 

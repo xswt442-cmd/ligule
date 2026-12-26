@@ -273,7 +273,7 @@ export function App({ transport }: { transport: Transport }) {
   const newParameters = useRef<ReturnType<typeof createCallOf>>({});
   const booted = useRef(false);
   const active = useRef<string | null>(null);
-  const { rows, setRows, live, setLive, openRequest, receiveDelta, receiveRecord, settleStream, clearStream,
+  const { rows, setRows, live, setLive, openRequest, receiveDelta, applyProvisionalOutput, lastCursorOf, receiveRecord, settleStream, clearStream,
     beginOpen, invalidateOpen, abandonOpen, readPage, readInitial, readThrough, finishOpen } = useHostSession(client, active);
   const acceptExternalDelta = useCallback((kind: 'text' | 'reasoning', text: string) => {
     if (sessionId !== null) receiveDelta(sessionId, kind, text);
@@ -944,7 +944,8 @@ export function App({ transport }: { transport: Transport }) {
       }
       if (message.notify === 'delta') {
         const event = message.event as { type?: string; text?: string } | undefined;
-        receiveDelta(owner, event?.type ?? '', event?.text ?? '');
+        const cursor = typeof message.cursor === 'number' ? message.cursor : undefined;
+        receiveDelta(owner, event?.type ?? '', event?.text ?? '', cursor);
         return;
       }
       if (message.notify === 'event') {
@@ -1085,6 +1086,9 @@ export function App({ transport }: { transport: Transport }) {
         ...events.flatMap((record) => projectRecord(record)),
         ...kept.map((line) => metaRow('meta', line.zh, line.en)),
       ]);
+      if (newest.provisionalOutput !== undefined && newest.provisionalOutput !== null) {
+        applyProvisionalOutput(id, newest.provisionalOutput, lastCursorOf(id));
+      }
       connectionLost.current = false;
       setLink(null);
       setPage({ before: Number(events[0]?.seq ?? 1), hasMore });
@@ -1113,7 +1117,7 @@ export function App({ transport }: { transport: Transport }) {
     if (openRequest.current !== request) return;
     if (!observing) void refreshStatus(id);
     return true;
-  }, [abandonOpen, beginOpen, finishOpen, projectRoot, readInitial, readThrough, refreshStatus, restoreInputs, takeEchoes]);
+  }, [abandonOpen, applyProvisionalOutput, beginOpen, finishOpen, lastCursorOf, projectRoot, readInitial, readThrough, refreshStatus, restoreInputs, takeEchoes]);
 
   // Side chat 的选区捕获、确认框与创建流程由 use-side-chat 持有；App 只传入当前会话与打开方式。
   const sideChat = useSideChat({

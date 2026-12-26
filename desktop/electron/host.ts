@@ -1,5 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createConnection as createNetConnection, type Socket } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { MAX_FRAME_BYTES, parseFrameObject, type RendererFrame } from './security.ts';
 
@@ -22,6 +26,7 @@ export class HostController {
   private readonly options: HostControllerOptions;
   private generation = 0;
   private child: ChildProcessWithoutNullStreams | undefined;
+  private daemonSocket: Socket | undefined;
   private pendingWrites = 0;
   private readonly nativeRequests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   private stopped = true;
@@ -42,11 +47,15 @@ export class HostController {
   }
 
   private async startInternal(): Promise<void> {
-    if (this.child !== undefined) throw new Error('Host is already running');
+    if (this.child !== undefined || this.daemonSocket !== undefined) throw new Error('Host is already running');
     await this.cleanup;
     this.cleanup = undefined;
     this.stopped = false;
     const generation = ++this.generation;
+    if (this.options.env.LIGULE_DAEMON === '1') {
+      await this.startDaemonConnection(generation);
+      return;
+    }
     let child: ChildProcessWithoutNullStreams;
     try {
       const arguments_ = this.options.entry === undefined
@@ -93,6 +102,33 @@ export class HostController {
 
   private writeFrame(frame: string): Promise<void> {
     if (this.lifecycleOperation !== undefined) return Promise.reject(new Error('Host lifecycle operation is in progress'));
+    const daemonSocket = this.daemonSocket;
+    if (daemonSocket !== undefined) {
+      if (this.stopped || daemonSocket.destroyed || daemonSocket.writableEnded) {
+        return Promise.reject(new Error('Host transport is closed'));
+      }
+      const payload = `${frame}\n`;
+      const size = Buffer.byteLength(payload, 'utf8');
+      const generation = this.generation;
+      if (this.pendingWrites + size > MAX_WRITE_QUEUE_BYTES) {
+        if (generation === this.generation && daemonSocket === this.daemonSocket) this.options.onFault('write-queue-full');
+        return Promise.reject(new Error('Host write queue is full'));
+      }
+      this.pendingWrites += size;
+      return new Promise((resolve, reject) => {
+        daemonSocket.write(payload, 'utf8', (error) => {
+          if (generation === this.generation && daemonSocket === this.daemonSocket) {
+            this.pendingWrites = Math.max(0, this.pendingWrites - size);
+          }
+          if (error !== null && error !== undefined) {
+            this.fault(generation, 'write-failed');
+            reject(new Error('Host frame could not be written'));
+            return;
+          }
+          resolve();
+        });
+      });
+    }
     const child = this.child;
     if (this.stopped || child === undefined || child.stdin.destroyed || child.stdin.writableEnded) {
       return Promise.reject(new Error('Host transport is closed'));
@@ -160,14 +196,155 @@ export class HostController {
 
   private async stopInternal(): Promise<void> {
     const child = this.child;
+    const daemonSocket = this.daemonSocket;
     this.stopped = true;
     this.dropNativeRequests('host_stopped');
     this.generation += 1;
+    if (daemonSocket !== undefined) {
+      this.daemonSocket = undefined;
+      daemonSocket.end();
+      daemonSocket.destroy();
+    }
     if (child === undefined) {
       await this.cleanup;
       return;
     }
     await this.stopCurrent(child);
+  }
+
+  private async startDaemonConnection(generation: number): Promise<void> {
+    const dataHome = this.options.env.LIGULE_HOME && this.options.env.LIGULE_HOME.trim() !== ''
+      ? this.options.env.LIGULE_HOME
+      : join(homedir(), '.ligule');
+    const descriptorPath = join(dataHome, 'daemon', 'runtime.json');
+    let descriptor: { endpoint: string; instanceId: string; token: string; protocolVersion: number };
+    try {
+      const parsed = JSON.parse(await readFile(descriptorPath, 'utf8')) as Record<string, unknown>;
+      if (typeof parsed.endpoint !== 'string' || typeof parsed.instanceId !== 'string'
+        || typeof parsed.token !== 'string' || typeof parsed.protocolVersion !== 'number') {
+        throw new Error('daemon_descriptor_invalid');
+      }
+      descriptor = {
+        endpoint: parsed.endpoint,
+        instanceId: parsed.instanceId,
+        token: parsed.token,
+        protocolVersion: parsed.protocolVersion,
+      };
+    } catch {
+      this.stopped = true;
+      this.options.onFault('spawn-failed');
+      throw new Error('Local Ligule daemon descriptor is unavailable');
+    }
+
+    const socket = await new Promise<Socket>((resolve, reject) => {
+      const s = createNetConnection(descriptor.endpoint);
+      s.once('connect', () => {
+        s.off('error', reject);
+        resolve(s);
+      });
+      s.once('error', reject);
+    }).catch(() => {
+      this.stopped = true;
+      this.options.onFault('spawn-failed');
+      throw new Error('Could not connect to local Ligule daemon');
+    });
+
+    const handshakeLine = await new Promise<string>((resolve, reject) => {
+      let buf = '';
+      const onData = (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const idx = buf.indexOf('\n');
+        if (idx >= 0) {
+          socket.off('data', onData);
+          socket.off('error', onError);
+          resolve(buf.slice(0, idx));
+        }
+      };
+      const onError = (err: Error) => {
+        socket.off('data', onData);
+        reject(err);
+      };
+      socket.on('data', onData);
+      socket.once('error', onError);
+      socket.write(`${JSON.stringify({
+        kind: 'handshake',
+        protocolVersion: descriptor.protocolVersion,
+        instanceId: descriptor.instanceId,
+        token: descriptor.token,
+        client: 'desktop',
+      })}\n`);
+    }).catch(() => {
+      socket.destroy();
+      this.stopped = true;
+      this.options.onFault('spawn-failed');
+      throw new Error('Daemon handshake failed');
+    });
+
+    const ack = parseFrameObject(handshakeLine);
+    if (ack === undefined || ack.ok !== true) {
+      socket.destroy();
+      this.stopped = true;
+      this.options.onFault('spawn-failed');
+      throw new Error('Daemon handshake rejected');
+    }
+
+    this.daemonSocket = socket;
+    this.pendingWrites = 0;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let pending = '';
+    let pendingBytes = 0;
+    socket.on('data', (chunk: Buffer) => {
+      if (generation !== this.generation) return;
+      let decoded: string;
+      try {
+        decoded = decoder.decode(chunk, { stream: true });
+      } catch {
+        this.fault(generation, 'stdout-invalid-utf8');
+        return;
+      }
+      let start = 0;
+      while (start <= decoded.length) {
+        const end = decoded.indexOf('\n', start);
+        const segment = decoded.slice(start, end < 0 ? decoded.length : end);
+        pendingBytes += Buffer.byteLength(segment, 'utf8');
+        if (pendingBytes > MAX_FRAME_BYTES) {
+          this.fault(generation, 'stdout-frame-too-large');
+          return;
+        }
+        pending += segment;
+        if (end < 0) return;
+        const rawFrame = pending.endsWith('\r') ? pending.slice(0, -1) : pending;
+        const message = parseFrameObject(rawFrame);
+        if (message === undefined) {
+          this.fault(generation, 'stdout-invalid-json');
+          return;
+        }
+        pending = '';
+        pendingBytes = 0;
+        const normalized = message.ok === true && 'id' in message
+          ? JSON.stringify({ id: message.id, result: message.result })
+          : message.ok === false && 'id' in message
+            ? JSON.stringify({ id: message.id, error: message.error })
+            : rawFrame;
+        const normalizedObj = parseFrameObject(normalized) ?? message;
+        if (typeof normalizedObj.id === 'string' && normalizedObj.id.startsWith('desktop-main:')) {
+          const waiting = this.nativeRequests.get(normalizedObj.id);
+          if (waiting !== undefined) {
+            this.nativeRequests.delete(normalizedObj.id);
+            clearTimeout(waiting.timer);
+            if (normalizedObj.error !== undefined) {
+              const error = normalizedObj.error as { code?: unknown } | null;
+              waiting.reject(new Error(typeof error?.code === 'string' ? error.code : 'native_host_error'));
+            } else waiting.resolve(normalizedObj.result);
+          }
+        } else {
+          this.options.onFrame(normalized);
+        }
+        start = end + 1;
+      }
+    });
+    socket.on('error', () => this.fault(generation, 'process-error'));
+    socket.on('close', () => this.fault(generation, 'process-exit'));
   }
 
   private withLifecycle(operation: 'start' | 'stop' | 'restart', action: () => Promise<void>): Promise<void> {
@@ -264,6 +441,9 @@ export class HostController {
     this.options.onFault(fault);
     const child = this.child;
     this.child = undefined;
+    const daemonSocket = this.daemonSocket;
+    this.daemonSocket = undefined;
+    daemonSocket?.destroy();
     child?.stdin.destroy();
     if (child !== undefined) {
       this.killOwnedProcess(child);

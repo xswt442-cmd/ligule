@@ -121,8 +121,18 @@ let jsonFlag = false;
 let operatorFlag = false;
 let screenCaptureFlag = false;
 let fullAccessFlag = false;
+let daemonFlag = false;
+let detachFlag = false;
 for (let index = 0; index < argv.length; index += 1) {
   const arg = argv[index];
+  if (arg === '--daemon') {
+    daemonFlag = true;
+    continue;
+  }
+  if (arg === '--detach') {
+    detachFlag = true;
+    continue;
+  }
   if (arg === '--allow-full-access') {
     fullAccessFlag = true;
     continue;
@@ -802,7 +812,7 @@ if (invalidLanguage) {
       readDaemonDescriptor,
     } = await import('@ligule/core/daemon.js');
     if (subcommand === 'start') {
-      const detach = flags.includes('--detach');
+      const detach = detachFlag;
       if (detach) {
         let existing;
         let failed = false;
@@ -844,8 +854,10 @@ if (invalidLanguage) {
                   probe.close();
                 }
                 break;
-              } catch {
-                // Daemon may still be completing listen() setup; retry until deadline.
+              } catch (probeError) {
+                const code = errorFields(probeError).code;
+                const transient = code === 'ECONNREFUSED' || code === 'ENOENT' || code === 'daemon_connection_error' || code === 'daemon_handshake_timeout';
+                if (!transient) throw probeError;
               }
             }
             await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1047,6 +1059,7 @@ if (invalidLanguage) {
           policy: config.policy,
           extensions,
           locale,
+          daemon: daemonFlag || process.env.LIGULE_DAEMON === '1',
           ...resolveMode(config),
           configLayers: layers,
           configStoreFor: (projectRoot, ownLayers) => createConfigStore({ projectRoot, layers: ownLayers }),
@@ -1072,7 +1085,7 @@ if (invalidLanguage) {
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
   console.log(t('run --allow-full-access：本次 run 明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
     'run --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
-  console.log(t('选项：--config <key.path=value>（可重复）、--mode <name>、--project <绝对目录>、--grant <ID>、--operator、--json、--lang <zh|en|auto>', 'Options: --config <key.path=value> (repeatable), --mode <name>, --project <absolute-directory>, --grant <ID>, --operator, --json, --lang <zh|en|auto>'));
+  console.log(t('选项：--config <key.path=value>（可重复）、--mode <name>、--project <绝对目录>、--grant <ID>、--operator、--daemon、--detach、--json、--lang <zh|en|auto>', 'Options: --config <key.path=value> (repeatable), --mode <name>, --project <absolute-directory>, --grant <ID>, --operator, --daemon, --detach, --json, --lang <zh|en|auto>'));
   console.log(t('--json 与 run 一起使用时输出机器可读终态，不包含回答正文；失败以非零状态退出。', '--json with run prints a machine-readable terminal result without response text; failures exit non-zero.'));
   console.log(t('run、tui 和 host 从配置读取 model.api、model.baseURL 与 model.model；密钥由 model.apiKeyEnv 指定，未设置时读取 LIGULE_API_KEY。', 'run, tui and host read model.api, model.baseURL and model.model from config; the key uses model.apiKeyEnv, or LIGULE_API_KEY when unset.'));
   console.log(t('run、tui 和 host 默认使用 minimal 模式；--mode 可覆盖 mode 配置。tools 和 call 不读取模式。', 'run, tui and host use the minimal mode by default; --mode overrides the mode config. tools and call do not read a mode.'));

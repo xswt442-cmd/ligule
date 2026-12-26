@@ -12,6 +12,12 @@ interface SessionPage {
   readonly header: { readonly projectRoot?: string } | null;
   readonly label: { readonly name: string; readonly archived: boolean };
   readonly writerActive?: boolean;
+  readonly provisionalOutput?: {
+    readonly responseId: string;
+    readonly text: string;
+    readonly reasoning: string;
+    readonly truncated: boolean;
+  } | null;
 }
 
 interface ReadScope {
