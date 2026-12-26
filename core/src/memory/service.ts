@@ -37,7 +37,7 @@ export function createMemoryService(
   const sqlite = options.sqlite;
   const durable = options.durable;
 
-  if (!config.enabled || sqlite === undefined) {
+  if (sqlite === undefined) {
     return Object.freeze({
       enabled: false,
       config,
@@ -63,7 +63,7 @@ export function createMemoryService(
   }
 
   const service: MemoryService & Required<Pick<MemoryService, 'config' | 'scheduleExtraction' | 'runDueExtractions' | 'queryExtractions'>> = {
-    enabled: true,
+    enabled: config.enabled,
     config,
     async read(scope: string, query?: string): Promise<readonly MemoryEntry[]> {
       const normalized = typeof query === 'string' ? query.trim().toLowerCase() : '';
@@ -84,12 +84,17 @@ export function createMemoryService(
       })));
     },
     async write(entry: MemoryEntry): Promise<void> {
+      const scope = typeof entry.scope === 'string' ? entry.scope.trim() : '';
+      const rawKey = typeof entry.key === 'string' ? entry.key : '';
+      const safeKey = redactMemoryText(rawKey).text.trim();
+      if (scope === '' || safeKey === '') {
+        throw new KernelError('memory_entry_invalid', { detail: 'memory entry requires non-empty scope and key' });
+      }
       const memoriesDir = defaultMemoriesRoot();
       const lockPath = join(memoriesDir, '.consolidate.lock');
       await withLockedAtomicFile(lockPath, {
         run: async () => {
           const now = Date.now();
-          const safeKey = redactMemoryText(entry.key).text.trim();
           const safeValue = redactMemoryText(entry.value).text;
           const summary = safeValue.split(/\r?\n/u)[0]?.slice(0, 200) ?? safeKey;
           sqlite.prepare(`
@@ -107,8 +112,8 @@ export function createMemoryService(
                 THEN memory_items.updated_at
                 ELSE excluded.updated_at
               END;
-          `).run(randomUUID(), entry.scope, safeKey, safeKey, summary, safeValue, now, now);
-          await syncMemoryMarkdownAndGit(sqlite, memoriesDir, `memory: write ${entry.scope}/${safeKey}`);
+          `).run(randomUUID(), scope, safeKey, safeKey, summary, safeValue, now, now);
+          await syncMemoryMarkdownAndGit(sqlite, memoriesDir, `memory: write ${scope}/${safeKey}`);
           return { write: false as const, result: undefined };
         },
       });
@@ -118,9 +123,11 @@ export function createMemoryService(
     },
     scheduleExtraction(input) {
       if (durable === undefined) return null;
+      const effectiveConfig = input.memoryConfig ?? config;
+      if (!effectiveConfig.enabled) return null;
       const lastExtractedSeq = latestExtractedSeqFor(sqlite, input.sessionId);
       const eligibility = isEligibleForMemoryExtraction({
-        config,
+        config: effectiveConfig,
         events: input.events,
         lastExtractedSeq,
         ephemeral: input.ephemeral,
@@ -130,14 +137,16 @@ export function createMemoryService(
       if (!eligibility.eligible) return null;
       return scheduleMemoryExtraction({
         durable,
-        config,
+        config: effectiveConfig,
         sessionId: input.sessionId,
         workspaceIdentity: input.workspaceIdentity,
         sourceLastSeq: eligibility.sourceLastSeq,
       });
     },
-    async runDueExtractions({ readEvents, isSessionActive, skipResume, onUsage }) {
-      if (durable === undefined || options.resolveProvider === undefined) return 0;
+    async runDueExtractions({ readEvents, isSessionActive, skipResume, workspaceIdentity, memoryConfig, resolveProvider, onUsage, onUsageError }) {
+      const effectiveConfig = memoryConfig ?? config;
+      const providerFactory = resolveProvider ?? options.resolveProvider;
+      if (!effectiveConfig.enabled || durable === undefined || providerFactory === undefined) return 0;
       const pendingIds = new Set<string>();
       if (skipResume !== true) {
         const resumed = durable.resume();
@@ -145,25 +154,40 @@ export function createMemoryService(
         for (const id of resumed.requeuedTaskIds) pendingIds.add(id);
       }
       const pending = durable.store.listByStatus(['pending'])
-        .filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND && (pendingIds.has(task.id) || task.wakeAt === null || task.wakeAt <= durable.clock.now()));
+        .filter((task) => {
+          if (task.kind !== MEMORY_EXTRACT_TASK_KIND) return false;
+          if (!(pendingIds.has(task.id) || task.wakeAt === null || task.wakeAt <= durable.clock.now())) return false;
+          if (workspaceIdentity !== undefined) {
+            const cp = (typeof task.checkpoint === 'object' && task.checkpoint !== null
+              ? task.checkpoint
+              : {}) as { workspaceIdentity?: unknown };
+            if (cp.workspaceIdentity !== workspaceIdentity) return false;
+          }
+          return true;
+        });
       const seen = new Set<string>();
       let processed = 0;
       for (const task of pending) {
-        if (processed >= config.extractBatchLimit) break;
+        if (processed >= effectiveConfig.extractBatchLimit) break;
         if (seen.has(task.id)) continue;
         seen.add(task.id);
         const events = await readEvents(task.ownerSessionId);
-        const provider = options.resolveProvider();
-        await runMemoryExtractionTask({
-          task,
-          durable,
-          sqlite,
-          config,
-          provider,
-          events,
-          isSessionActive,
-          onUsage: onUsage === undefined ? undefined : (event) => onUsage(task.ownerSessionId, event),
-        });
+        const provider = providerFactory();
+        try {
+          await runMemoryExtractionTask({
+            task,
+            durable,
+            sqlite,
+            config: effectiveConfig,
+            provider,
+            events,
+            isSessionActive,
+            onUsage: onUsage === undefined ? undefined : (event) => onUsage(task.ownerSessionId, event),
+            onUsageError: onUsageError === undefined ? undefined : (error) => onUsageError(task.ownerSessionId, error),
+          });
+        } finally {
+          provider.close?.();
+        }
         processed += 1;
       }
       return processed;

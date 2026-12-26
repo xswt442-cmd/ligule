@@ -502,15 +502,22 @@ export async function consolidateMemories(options: {
               detail: 'memory consolidation item requires non-empty scope, slug, and body',
             });
           }
+          let sourceExtractionIds: string[] = [];
+          if (rec.sourceExtractionIds !== undefined) {
+            if (!Array.isArray(rec.sourceExtractionIds) || !rec.sourceExtractionIds.every((id) => typeof id === 'string')) {
+              throw new KernelError('memory_consolidation_invalid', {
+                detail: 'memory consolidation sourceExtractionIds must be an array of strings',
+              });
+            }
+            sourceExtractionIds = rec.sourceExtractionIds;
+          }
           refined.push({
             scope: rec.scope.trim(),
             slug: safePathSegment(rec.slug).toLowerCase(),
             title: redactMemoryText(typeof rec.title === 'string' && rec.title.trim() !== '' ? rec.title.trim() : rec.slug).text,
             summary: redactMemoryText(typeof rec.summary === 'string' && rec.summary.trim() !== '' ? rec.summary.trim() : rec.body.slice(0, 160)).text,
             body: redactMemoryText(rec.body).text,
-            sourceExtractionIds: Array.isArray(rec.sourceExtractionIds)
-              ? rec.sourceExtractionIds.filter((id): id is string => typeof id === 'string')
-              : [],
+            sourceExtractionIds,
           });
         }
         drafts.length = 0;

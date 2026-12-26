@@ -7,7 +7,7 @@ import { access, realpath } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
 import { isRecord } from '../shared/guards.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
-import { modelSelection, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
+import { MODEL_SERVICE_APIS, modelSelection, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { createPermissionContext } from '../kernel/permission.js';
 import { runManagedExec } from '../capability/exec.js';
 import { createFiniteCommandRegistry } from '../capability/finite-command.js';
@@ -85,8 +85,8 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
   const explicitSelection = configuredModel.selection === undefined ? undefined : modelSelection(configuredModel.selection);
   const model = resolveModel(configuredModel, explicitSelection);
   const api = model.api;
-  if (api !== 'messages' && api !== 'chat-completions' && api !== 'responses' && api !== 'gemini') {
-    throw new KernelError('provider_api_form_required', { detail: 'model.api must be "messages", "chat-completions", "responses", or "gemini"' });
+  if (typeof api !== 'string' || !(MODEL_SERVICE_APIS as readonly string[]).includes(api)) {
+    throw new KernelError('provider_api_form_required', { detail: `model.api must be one of ${MODEL_SERVICE_APIS.join(', ')}` });
   }
   const apiKeyEnv = model.apiKeyEnv;
   if (apiKeyEnv !== undefined && typeof apiKeyEnv !== 'string') {

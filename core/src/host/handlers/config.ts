@@ -100,22 +100,18 @@ export async function writeConfig<Environment extends ConfigEnvironment>(
       const config = { ...target.config, ...own };
       hostProviderFromConfig(config);
       if (field === 'model.selection') context.deriveProvider(config);
-      if (field === 'model.routing' && isRecord(config.model) && config.model.routing !== undefined) {
-        const routing = modelRouting(config.model.routing, modelServices(config.model.services));
+      const validateRouting = (cfg: typeof config): void => {
+        if (!isRecord(cfg.model) || cfg.model.routing === undefined) return;
+        const routing = modelRouting(cfg.model.routing, modelServices(cfg.model.services));
         for (const role of MODEL_ROLES) {
           const selection = routing[role];
-          if (selection !== undefined) context.deriveProvider({ ...config, model: { ...config.model, selection } });
+          if (selection !== undefined) context.deriveProvider({ ...cfg, model: { ...cfg.model, selection } });
         }
-      }
+      };
+      if (field === 'model.routing') validateRouting(config);
       if (field === 'model.services' && isRecord(config.model)) {
         if (config.model.selection !== undefined) resolveModel(config.model);
-        if (config.model.routing !== undefined) {
-          const routing = modelRouting(config.model.routing, modelServices(config.model.services));
-          for (const role of MODEL_ROLES) {
-            const selection = routing[role];
-            if (selection !== undefined) context.deriveProvider({ ...config, model: { ...config.model, selection } });
-          }
-        }
+        validateRouting(config);
         for (const service of modelServices(config.model.services)) {
           for (const setting of service.modelSettings ?? []) {
             context.deriveProvider({

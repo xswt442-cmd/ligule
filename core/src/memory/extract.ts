@@ -228,6 +228,7 @@ export interface RunMemoryExtractionInput {
   readonly events: readonly SessionEvent[];
   readonly isSessionActive: (sessionId: string) => boolean;
   readonly onUsage?: (event: NonNullable<ReturnType<typeof usageEvent>>) => void | Promise<void>;
+  readonly onUsageError?: (error: unknown) => void;
 }
 
 export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): Promise<
@@ -263,8 +264,9 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
     if (usage === null || input.onUsage === undefined) return;
     try {
       await input.onUsage(usage);
-    } catch {
+    } catch (usageError) {
       // Usage reporting runs only after Durable state has settled so a sink error cannot stall the task in `running`.
+      input.onUsageError?.(usageError);
     }
   };
   try {

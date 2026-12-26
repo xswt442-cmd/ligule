@@ -61,6 +61,14 @@ export function taskLimitsOf(config: RuntimeLimitConfig, modelCalls: number, req
   return effective;
 }
 
+export function compactionAutoMergeOf(config: RuntimeLimitConfig & { readonly compaction?: unknown }): boolean {
+  if (!isRecord(config.compaction) || config.compaction.autoMergeOldBlocks === undefined) return true;
+  if (typeof config.compaction.autoMergeOldBlocks !== 'boolean') {
+    throw new KernelError('host_compaction_limits_invalid', { detail: 'compaction.autoMergeOldBlocks must be a boolean' });
+  }
+  return config.compaction.autoMergeOldBlocks;
+}
+
 // Compression thresholds combine the selected model window with workspace caps and the shared result-size limit.
 export function compactionLimitsOf(config: RuntimeLimitConfig, selectedContextTokens?: unknown, selectedOutputTokens?: unknown) {
   const limits = limitsOf(config);

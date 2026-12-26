@@ -206,8 +206,20 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
   const wakeHandlers = new Set<(tasks: readonly DurableTaskRecord[]) => void>();
   const notifyWake = (tasks: readonly DurableTaskRecord[]): void => {
     if (tasks.length === 0) return;
-    options.onWake?.(tasks);
-    for (const handler of wakeHandlers) handler(tasks);
+    if (options.onWake !== undefined) {
+      try {
+        options.onWake(tasks);
+      } catch {
+        // Isolate wake callback errors so remaining handlers and scheduler rescheduling continue.
+      }
+    }
+    for (const handler of wakeHandlers) {
+      try {
+        handler(tasks);
+      } catch {
+        // Isolate individual handler failures so other workspace hosts and the scheduler still run.
+      }
+    }
   };
 
   const scheduler = createDurableScheduler({

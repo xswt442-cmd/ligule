@@ -159,20 +159,25 @@ export interface MemoryService {
   read(scope: string, query?: string): Promise<readonly MemoryEntry[]>;
   write(entry: MemoryEntry): Promise<void>;
   remove(scope: string, key: string): Promise<void>;
-  scheduleExtraction?(input: {
+  readonly scheduleExtraction?: (input: {
     readonly sessionId: string;
     readonly workspaceIdentity: string;
     readonly events: readonly SessionEvent[];
     readonly ephemeral?: boolean;
     readonly isOperationSession?: boolean;
     readonly isSubagent?: boolean;
-  }): DurableTaskRecord | null;
-  runDueExtractions?(input: {
+    readonly memoryConfig?: MemoryConfig;
+  }) => DurableTaskRecord | null;
+  readonly runDueExtractions?: (input: {
     readonly readEvents: (sessionId: string) => Promise<readonly SessionEvent[]>;
     readonly isSessionActive: (sessionId: string) => boolean;
     readonly skipResume?: boolean;
+    readonly workspaceIdentity?: string;
+    readonly memoryConfig?: MemoryConfig;
+    readonly resolveProvider?: () => ModelProvider;
     readonly onUsage?: (sessionId: string, event: NonNullable<ReturnType<typeof usageEvent>>) => void | Promise<void>;
-  }): Promise<number>;
+    readonly onUsageError?: (sessionId: string, error: unknown) => void;
+  }) => Promise<number>;
   queryExtractions?(options?: { readonly workspaceIdentity?: string; readonly limit?: number }): MemoryExtractionRecord[];
 }
 

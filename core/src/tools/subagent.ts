@@ -867,7 +867,14 @@ const { session, acceptance, steering } = beginChildRun({
                 onRequestDiagnostic: deps.onRequestDiagnostic,
                 sessionId: id,
                 usagePurpose: 'subagent',
-                ...(deps.onModelUsage === undefined ? {} : { onModelUsage: deps.onModelUsage }),
+                ...(deps.onModelUsage === undefined ? {} : {
+                  onModelUsage: (req, evts, meta) => deps.onModelUsage!(req, evts, {
+                    ...meta,
+                    purpose: 'subagent',
+                    ...(typeof (provider as unknown as { name?: unknown }).name === 'string' ? { providerName: (provider as unknown as { name: string }).name } : {}),
+                    ...(typeof provider.model === 'string' ? { modelName: provider.model } : {}),
+                  }),
+                }),
                 onProgress: lifecycle?.onProgress,
                 ...(runId === undefined ? {} : { parentRunId: runId }),
                 ...(executionId === undefined ? {} : { parentExecutionId: executionId }),

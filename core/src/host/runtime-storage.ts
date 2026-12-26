@@ -24,10 +24,22 @@ export interface HostRuntimeStorage {
  *
  * @experimental
  */
-export function openHostRuntimeStorage(options: OpenSqliteOptions = {}): HostRuntimeStorage {
+export interface OpenHostRuntimeStorageOptions extends OpenSqliteOptions {
+  /** When true, calls `durable.resume()` after opening to re-arm sleeping/pending tasks. */
+  readonly resume?: boolean;
+}
+
+/**
+ * Open the Host runtime SQLite database, apply core migrations, and create the `DurableEngine`.
+ * Calling `close()` stops the durable scheduler, checkpoints file-backed WAL databases, and closes SQLite idempotently.
+ *
+ * @experimental
+ */
+export function openHostRuntimeStorage(options: OpenHostRuntimeStorageOptions = {}): HostRuntimeStorage {
+  const { resume = false, ...sqliteOptions } = options;
   const sqlite = openSqliteDatabase({
-    ...options,
-    path: options.path ?? defaultStateDatabasePath(),
+    ...sqliteOptions,
+    path: sqliteOptions.path ?? defaultStateDatabasePath(),
   });
   let durable: DurableEngine | undefined;
   let closed = false;
@@ -47,6 +59,7 @@ export function openHostRuntimeStorage(options: OpenSqliteOptions = {}): HostRun
   try {
     applyMigrations(sqlite, CORE_SCHEMA_MIGRATIONS);
     durable = createDurableEngine({ db: sqlite, migrate: false });
+    if (resume) durable.resume();
     return Object.freeze({ sqlite, durable, close });
   } catch (error) {
     close();

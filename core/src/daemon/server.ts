@@ -15,6 +15,8 @@ import { KernelError } from '../errors.js';
 import { createDurableEngine, type DurableEngine } from '../durable/engine.js';
 import { parkInteraction, settleInteraction } from '../durable/interaction-signal.js';
 import { reconcileUnknownOutcomesToSessionLogs } from '../durable/recovery-bridge.js';
+import type { DurableTaskRecord } from '../durable/types.js';
+import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
 import { sessionDirectory } from '../session/list.js';
@@ -805,6 +807,32 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     heartbeatTimer.unref();
   };
 
+  const wakeMemoryWorkspaces = (tasks: readonly DurableTaskRecord[]): void => {
+    if (stopping !== undefined) return;
+    const dueMemory = tasks.filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND);
+    if (dueMemory.length === 0) return;
+    const roots = new Set<string>();
+    for (const task of dueMemory) {
+      const indexed = sessionBridge.getIndexedSession(task.ownerSessionId);
+      if (indexed !== undefined && indexed.projectRoot !== '') {
+        roots.add(indexed.projectRoot);
+        continue;
+      }
+      const row = sqlite.prepare('SELECT project_root FROM sessions WHERE id = ?;').get(task.ownerSessionId) as { project_root?: string } | undefined;
+      if (typeof row?.project_root === 'string' && row.project_root !== '') roots.add(row.project_root);
+    }
+    for (const root of roots) {
+      if (stopping !== undefined) return;
+      const wsId = workspaceIdentity(root);
+      const existing = managedWorkspaces.get(wsId);
+      if (existing?.host !== undefined) continue;
+      void ensureWorkspace(root).catch((error) => {
+        process.stderr.write(`daemon memory workspace wake failed (${wsId}): ${error instanceof Error ? error.message : String(error)}\n`);
+      });
+    }
+  };
+  const unregisterDaemonMemoryWake = durable.registerWakeHandler(wakeMemoryWorkspaces);
+
   const start = async (): Promise<DaemonDescriptor> => {
     if (server !== undefined) return descriptor;
     const resumeReport = durable.resume();
@@ -820,6 +848,11 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           return undefined;
         },
       });
+    }
+    const dueMemoryTasks = durable.store.listByStatus(['pending'])
+      .filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND && (task.wakeAt === null || task.wakeAt <= durable.clock.now()));
+    if (dueMemoryTasks.length > 0) {
+      wakeMemoryWorkspaces(dueMemoryTasks);
     }
     await claimDaemonDescriptor(descriptor, descriptorPath);
     prepareSocketEndpoint(endpoint);
@@ -863,6 +896,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         clearInterval(heartbeatTimer);
         heartbeatTimer = undefined;
       }
+      unregisterDaemonMemoryWake();
       for (const pending of pendingHostInteractions.values()) {
         pending.resolve({ decision: 'cancelled', code: 'daemon_stopping' });
       }

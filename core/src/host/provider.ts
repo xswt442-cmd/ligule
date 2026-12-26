@@ -5,14 +5,11 @@ import {
   type RuntimeGenerationOptions,
   type RuntimeModelProvider,
 } from '../runtime/index.js';
+import { isRecord } from '../shared/guards.js';
 import { resolveModel, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
 
 export type HostGenerationOptions = RuntimeGenerationOptions;
 export type HostProvider = RuntimeModelProvider;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 export function modelSelectionOf(model: Record<string, unknown>): ModelSelection | undefined {
   return isRecord(model.selection) && typeof model.selection.provider === 'string' && typeof model.selection.model === 'string'

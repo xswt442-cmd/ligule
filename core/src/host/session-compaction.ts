@@ -1,6 +1,6 @@
 import { currentKernelExecutionContext } from '../kernel/execution-context.js';
 import type { LoopCompaction, LoopProgressEvent } from '../kernel/loop.js';
-import { hasRoleRoute, resolveModel, type ModelRole } from '../kernel/model-services.js';
+import { hasRoleRoute, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { prefixDigestOf, staticSystemPrefixOf } from '../kernel/prompt.js';
 import {
   classifyCacheAttribution,
@@ -83,12 +83,20 @@ export function createSessionCompaction({
   function recordCache(
     request: Parameters<LoopCompaction['observe']>[0],
     events: Parameters<LoopCompaction['observe']>[1],
-    meta?: { readonly runId?: string; readonly seq?: number; readonly purpose?: 'agent' | 'compaction' | 'subagent' },
+    meta?: {
+      readonly runId?: string;
+      readonly seq?: number;
+      readonly purpose?: 'agent' | 'compaction' | 'subagent';
+      readonly providerName?: string;
+      readonly modelName?: string;
+    },
   ): void {
     const purpose = meta?.purpose ?? 'agent';
     const usage = usageEvent(request, events, purpose, { unknownWhenUnreported: true, ...(purpose === 'compaction' ? { source: 'summary' as const } : {}) });
     if (usage === null) return;
-    const identity = telemetryModel?.() ?? { provider: provider.name, ...(provider.model === null ? {} : { model: provider.model }) };
+    const identity = meta?.providerName !== undefined
+      ? { provider: meta.providerName, ...(meta.modelName === undefined ? {} : { model: meta.modelName }) }
+      : (telemetryModel?.() ?? { provider: provider.name, ...(provider.model === null ? {} : { model: provider.model }) });
     const { prefixHash, toolsHash } = prefixDigestOf(staticSystemPrefixOf(request.system), Array.isArray(request.tools) ? request.tools : []);
     const historyHeadHash = stableHistoryHash(purpose, request.messages);
     const entry = {
@@ -139,58 +147,92 @@ export function createSessionCompaction({
     return sqlite !== undefined ? summarizeCacheHealth(sqlite, options.id) : summarizeCacheRows(memoryLedger);
   }
 
+  let activeCompactionProvider: HostProvider | undefined;
+  let activeCompactionRunId: string | undefined;
   function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options) {
-    const selectedModel = resolveModel(model);
+    const primarySelection = resolveRoleSelection(model, 'primary');
+    const selectedModel = resolveModel(model, primarySelection);
     const outputTokens = generationOptions.outputTokens ?? selectedModel.outputTokens;
     const limits = compactionLimitsOf(config, selectedModel.serviceContextTokens, outputTokens);
+    const previousCompactionProvider = activeCompactionProvider;
     const compactionProvider = resolveRoleProvider !== undefined && hasRoleRoute(model, 'compaction')
       ? resolveRoleProvider('compaction', generationOptions, model)
       : provider;
+    const wrappedCompactionProvider = limits === undefined ? undefined : progressProvider(compactionProvider, reportProgress);
+    activeCompactionProvider = wrappedCompactionProvider;
+    if (previousCompactionProvider !== undefined && previousCompactionProvider !== provider && previousCompactionProvider !== compactionProvider) {
+      previousCompactionProvider.close?.();
+    }
     return limits === undefined ? null : createCompactionImpl({
-      ...options, provider: progressProvider(compactionProvider, reportProgress), session, limits,
+      ...options, provider: wrappedCompactionProvider!, session, limits,
       usagePurpose: 'compaction',
       onSummaryUsage: (summaryReq, summaryEvents, seq) => {
         const ctx = currentKernelExecutionContext();
+        const runId = ctx?.runId ?? activeCompactionRunId;
         recordCache(
           { system: summaryReq.system, tools: summaryReq.tools, messages: [...summaryReq.messages] },
           [...summaryEvents],
           {
-            ...(ctx?.runId === undefined ? {} : { runId: ctx.runId }),
+            ...(runId === undefined ? {} : { runId }),
             ...(seq === null ? {} : { seq }),
             purpose: 'compaction',
+            providerName: compactionProvider.name,
+            ...(compactionProvider.model === null ? {} : { modelName: compactionProvider.model }),
           },
         );
       },
     });
   }
   const loop: LoopCompaction = {
-    prepare: (request, signal, collectDiagnostics) => state.compaction?.prepare(request, signal, collectDiagnostics) ?? Promise.resolve(request.messages),
-    recover: (error, request, signal, collectDiagnostics) => state.compaction?.recover(error, request, signal, collectDiagnostics) ?? Promise.resolve(null),
-    observe: async (request, events, meta) => {
-      const current = state.compaction;
-      if (current !== undefined && current !== null) {
-        await current.observe(request, events);
-        if (typeof current.advanceSurvival === 'function') {
-          await current.advanceSurvival();
-        }
-        if (autoMergeOldBlocks && typeof current.mergeOldBlocks === 'function') {
-          try {
-            await current.mergeOldBlocks(meta?.signal === undefined ? undefined : { signal: meta.signal });
-          } catch (error) {
-            const code = typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code) : 'merge_failed';
-            const detail = error instanceof Error ? error.message : String(error);
-            options.logger?.log?.('compaction old-block merge failed', { sessionId: options.id, code, detail });
-          }
-        }
-      } else {
-        const usage = usageEvent(request, events, 'agent', { unknownWhenUnreported: true });
-        if (usage !== null) await session.append(usage);
+    prepare: async (request, signal, collectDiagnostics, runId) => {
+      const prevRunId = activeCompactionRunId;
+      activeCompactionRunId = runId ?? currentKernelExecutionContext()?.runId ?? prevRunId;
+      try {
+        return await (state.compaction?.prepare(request, signal, collectDiagnostics) ?? Promise.resolve(request.messages));
+      } finally {
+        activeCompactionRunId = prevRunId;
       }
-      recordCache(request, events, {
-        ...(meta?.runId === undefined ? {} : { runId: meta.runId }),
-        ...(meta?.seq === undefined ? {} : { seq: meta.seq }),
-        purpose: 'agent',
-      });
+    },
+    recover: async (error, request, signal, collectDiagnostics, runId) => {
+      const prevRunId = activeCompactionRunId;
+      activeCompactionRunId = runId ?? currentKernelExecutionContext()?.runId ?? prevRunId;
+      try {
+        return await (state.compaction?.recover(error, request, signal, collectDiagnostics) ?? Promise.resolve(null));
+      } finally {
+        activeCompactionRunId = prevRunId;
+      }
+    },
+    observe: async (request, events, meta) => {
+      const prevRunId = activeCompactionRunId;
+      if (meta?.runId !== undefined) activeCompactionRunId = meta.runId;
+      try {
+        const current = state.compaction;
+        if (current !== undefined && current !== null) {
+          await current.observe(request, events);
+          if (typeof current.advanceSurvival === 'function') {
+            await current.advanceSurvival();
+          }
+          if (autoMergeOldBlocks && typeof current.mergeOldBlocks === 'function') {
+            try {
+              await current.mergeOldBlocks(meta?.signal === undefined ? undefined : { signal: meta.signal });
+            } catch (error) {
+              const code = typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code) : 'merge_failed';
+              const detail = error instanceof Error ? error.message : String(error);
+              options.logger?.log?.('compaction old-block merge failed', { sessionId: options.id, code, detail });
+            }
+          }
+        } else {
+          const usage = usageEvent(request, events, 'agent', { unknownWhenUnreported: true });
+          if (usage !== null) await session.append(usage);
+        }
+        recordCache(request, events, {
+          ...(meta?.runId === undefined ? {} : { runId: meta.runId }),
+          ...(meta?.seq === undefined ? {} : { seq: meta.seq }),
+          purpose: 'agent',
+        });
+      } finally {
+        activeCompactionRunId = prevRunId;
+      }
     },
     diagnostics: () => state.compaction?.diagnostics(),
     seedDiagnostics: (diagnostics) => state.compaction?.seedDiagnostics(diagnostics),
