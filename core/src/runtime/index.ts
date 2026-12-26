@@ -39,6 +39,7 @@ export {
   registerDefaultRuntimeServices,
   type DefaultRuntimeServiceOverrides,
 } from './default-providers.js';
+export { runRegexSearchInWorker } from './regex-search-worker.js';
 export {
   buildProfileFromLegacyEnvironment,
   checkProjectLayerExecutableDeclarations,

@@ -2,7 +2,6 @@
 // 压力触发在请求发送前根据本地估算判断，估算值会用服务端报告的用量校准。
 // 超长触发只在服务端报告上下文超限后执行；一次运行最多压缩并重试一次。原始事件日志保持不变。
 import { createHash } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
 import {
   activeBlocksOf,
   createBlock,
@@ -115,71 +114,37 @@ export interface ContextSearchResult {
 
 const MAX_SEARCH_TEXT_CHARS = 32_768;
 const MAX_SEARCH_TOTAL_CHARS = 512_000;
-const REGEX_SEARCH_TIMEOUT_MS = 500;
 
-const REGEX_WORKER_SOURCE = `
-const { parentPort, workerData } = require('node:worker_threads');
-const { pattern, items, maxHits } = workerData;
-const compiled = new RegExp(pattern, 'iu');
-const matches = [];
-let scanned = 0;
-for (let i = 0; i < items.length; i += 1) {
-  if (matches.length >= maxHits) break;
-  const text = items[i];
-  const m = compiled.exec(text);
-  scanned = i + 1;
-  if (m !== null) matches.push({ offset: i, index: m.index, length: m[0].length });
+export interface RegexSearchResult {
+  readonly matches: readonly { readonly offset: number; readonly index: number; readonly length: number }[];
+  readonly scanned: number;
 }
-parentPort.postMessage({ matches, scanned });
-`;
 
-async function runRegexSearchInWorker(
+export type RegexSearchRunner = (
   pattern: string,
   items: readonly string[],
   maxHits: number,
-  options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
-): Promise<{ readonly matches: readonly { readonly offset: number; readonly index: number; readonly length: number }[]; readonly scanned: number }> {
-  if (items.length === 0) return { matches: [], scanned: 0 };
-  if (options.signal?.aborted) throw new KernelError('loop_cancelled');
-  const timeoutMs = options.timeoutMs ?? REGEX_SEARCH_TIMEOUT_MS;
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    const worker = new Worker(REGEX_WORKER_SOURCE, {
-      eval: true,
-      workerData: { pattern, items, maxHits },
-    });
-    const finish = (err?: Error, value?: { readonly matches: readonly { readonly offset: number; readonly index: number; readonly length: number }[]; readonly scanned: number }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
-      if (err !== undefined) reject(err);
-      else resolve(value!);
-    };
-    const timer = setTimeout(() => {
-      void worker.terminate();
-      finish(new KernelError('compact_range_invalid', { detail: 'regex search exceeded time budget' }));
-    }, timeoutMs);
-    timer.unref?.();
-    const onAbort = (): void => {
-      void worker.terminate();
-      finish(new KernelError('loop_cancelled'));
-    };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-    worker.once('message', (msg: { matches: { offset: number; index: number; length: number }[]; scanned: number }) => {
-      void worker.terminate();
-      finish(undefined, msg);
-    });
-    worker.once('error', (error) => {
-      void worker.terminate();
-      finish(new KernelError('compact_range_invalid', { cause: error, detail: 'regex search worker failed' }));
-    });
-    worker.once('exit', (code) => {
-      if (!settled && code !== 0) {
-        finish(new KernelError('compact_range_invalid', { detail: `regex search worker exited with code ${code}` }));
-      }
-    });
-  });
+  options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+) => Promise<RegexSearchResult>;
+
+function runRegexSearchInline(
+  pattern: string,
+  items: readonly string[],
+  maxHits: number,
+  options?: { readonly signal?: AbortSignal },
+): RegexSearchResult {
+  if (options?.signal?.aborted) throw new KernelError('loop_cancelled');
+  const compiled = new RegExp(pattern, 'iu');
+  const matches: { offset: number; index: number; length: number }[] = [];
+  let scanned = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    if (options?.signal?.aborted) throw new KernelError('loop_cancelled');
+    if (matches.length >= maxHits) break;
+    const m = compiled.exec(items[i]!);
+    scanned = i + 1;
+    if (m !== null) matches.push({ offset: i, index: m.index, length: m[0].length });
+  }
+  return { matches, scanned };
 }
 
 function isSafeRegexPattern(pattern: string): boolean {
@@ -409,6 +374,7 @@ export function createCompaction({
   promotionThreshold = DEFAULT_PROMOTION_THRESHOLD,
   minOldGenBlocks = DEFAULT_MIN_OLD_GEN_BLOCKS,
   maxSummaryLength = DEFAULT_MAX_SUMMARY_LENGTH,
+  regexSearch,
 }: {
   provider: ModelProvider;
   session: {
@@ -431,6 +397,8 @@ export function createCompaction({
   promotionThreshold?: number;
   minOldGenBlocks?: number;
   maxSummaryLength?: number;
+  /** Optional bounded regex runner (Host/Runtime injects a cancellable worker thread runner). */
+  regexSearch?: RegexSearchRunner;
 }) {
   if (!(limits.compactRetainRatio < limits.compactThresholdRatio)) {
     throw new Error('compaction_retain_must_be_below_threshold');
@@ -1033,17 +1001,19 @@ export function createCompaction({
         candidateIndices.push(index);
         candidateSamples.push(sample);
       }
-      const workerResult = await runRegexSearchInWorker(query, candidateSamples, maxHits, {
-        timeoutMs: regexTimeoutMs,
-        signal,
-      });
-      for (const match of workerResult.matches) {
+      const regexResult = regexSearch !== undefined
+        ? await regexSearch(query, candidateSamples, maxHits, {
+            timeoutMs: regexTimeoutMs,
+            signal,
+          })
+        : runRegexSearchInline(query, candidateSamples, maxHits, { signal });
+      for (const match of regexResult.matches) {
         const itemIndex = candidateIndices[match.offset]!;
         const sample = candidateSamples[match.offset]!;
         hits.push(toHit(itemIndex, sample, { index: match.index, length: match.length }));
       }
-      if (hits.length >= maxHits && workerResult.scanned < candidateIndices.length) {
-        index = candidateIndices[workerResult.scanned]!;
+      if (hits.length >= maxHits && regexResult.scanned < candidateIndices.length) {
+        index = candidateIndices[regexResult.scanned]!;
       }
     } else {
       const needle = query.toLowerCase();

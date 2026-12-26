@@ -25,6 +25,7 @@ import { createMessagesProvider } from '../model/messages.js';
 import { createResponsesProvider } from '../model/responses.js';
 import { checkedThinkingEffort, thinkingCapabilityOf } from '../model/thinking.js';
 import { createCompaction } from '../session/compaction.js';
+import { runRegexSearchInWorker } from './regex-search-worker.js';
 import { listSessions, listWorkspaceSessions, sessionDirectory } from '../session/list.js';
 import { readSessionRecord } from '../session/record.js';
 import { createSessionLog } from '../session/session.js';
@@ -246,7 +247,10 @@ export function createDefaultSessionStoreService(sqlite?: SqliteDatabase): Sessi
 
 export function createDefaultCompactionService(): CompactionService {
   return Object.freeze({
-    createCompaction,
+    createCompaction: (options: Parameters<typeof createCompaction>[0]) => createCompaction({
+      regexSearch: runRegexSearchInWorker,
+      ...options,
+    }),
   });
 }
 

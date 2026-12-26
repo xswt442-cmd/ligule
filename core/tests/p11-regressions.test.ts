@@ -13,7 +13,7 @@ import { HOST_CONNECTION_TRUST } from '../dist/host/types.js';
 import { editTomlValue } from '../dist/kernel/config-edit.js';
 import { resolveModel } from '../dist/kernel/model-services.js';
 import { createPromptAssembly } from '../dist/kernel/prompt.js';
-import { createRuntimeContainer, MODEL_SERVICE, type ModelService } from '../dist/runtime/index.js';
+import { createRuntimeContainer, MODEL_SERVICE, runRegexSearchInWorker, type ModelService } from '../dist/runtime/index.js';
 import { createSqliteSessionBridge } from '../dist/session/sqlite-bridge.js';
 import { consolidateMemories, forgetMemoryItem, listMemoryItems } from '../dist/memory/consolidate.js';
 import { runMemoryExtractionTask } from '../dist/memory/extract.js';
@@ -595,6 +595,7 @@ test('P11 follow-up: worker regex enforces timeout, daemon disk replay paginates
       provider: dummyProvider,
       session: createSessionLog({ directory: dir, id: 's-regex-to' }),
       limits: { contextTokens: 4000, compactThresholdRatio: 0.75, compactRetainRatio: 0.25, resultBytes: 2048 },
+      regexSearch: runRegexSearchInWorker,
     });
     await assert.rejects(
       () => comp.searchContextDetailed({ query: '(a)+$', regex: true, regexTimeoutMs: 10 }),
