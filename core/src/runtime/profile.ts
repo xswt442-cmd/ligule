@@ -205,6 +205,7 @@ export function resolveProfileAssembly(
   const modeSet = new Set<string>();
   const defaults: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 
+  const bundleDigests = new Map<string, string>();
   for (const bundle of sortedBundles) {
     if (!bundle || typeof bundle.id !== 'string' || bundle.id.trim() === '') {
       throw new KernelError('runtime_bundle_id_required');
@@ -220,6 +221,7 @@ export function resolveProfileAssembly(
         modes: bundle.modes ?? [],
       }),
     );
+    bundleDigests.set(`${bundle.layer}:${bundle.id}`, bundleDigest);
 
     for (const entry of bundle.services ?? []) {
       const key = entry.token.key;
@@ -268,7 +270,7 @@ export function resolveProfileAssembly(
       id: bundle.id,
       layer: bundle.layer,
       ...(bundle.source === undefined ? {} : { source: bundle.source }),
-      digest: bundle.digest ?? computeContentDigest(bundle.id),
+      digest: bundleDigests.get(`${bundle.layer}:${bundle.id}`) ?? computeContentDigest(bundle.id),
       serviceCount: bundle.services?.length ?? 0,
       pluginCount: bundle.plugins?.length ?? 0,
     })),

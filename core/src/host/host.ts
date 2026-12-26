@@ -21,7 +21,7 @@ import {
   type CreateDelegationGrantInput, type DelegationGrant, type DelegationPolicy,
 } from './agent-control.js';
 import { mcpTrustKey } from './mcp-trust.js';
-import { createPermissionContext, DEFAULT_PERMISSION_CONTEXT, permissionDenial, type PermissionContext, type PermissionContextOptions, type PermissionNetwork, type PermissionProfile } from '../kernel/permission.js';
+import { DEFAULT_PERMISSION_CONTEXT, permissionDenial, type PermissionContext, type PermissionContextOptions, type PermissionNetwork, type PermissionProfile } from '../kernel/permission.js';
 import { createKernel, type Kernel } from '../kernel/kernel.js';
 import { createFileWriteQueue } from '../kernel/file-write-queue.js';
 import type { Plugin } from '../kernel/assembly.js';
@@ -38,7 +38,7 @@ import { modelServices, modelSelection, resolveModel, type ModelSelection } from
 import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyMode, type PolicyState } from '../kernel/policy.js';
 import { createPromptAssembly } from '../kernel/prompt.js';
 import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
-import { createSessionLog, type SessionLog } from '../session/session.js';
+import type { SessionLog } from '../session/session.js';
 import { publishRunResult, type RunAcceptance } from '../session/run.js';
 import type { SessionEvent } from '../session/format.js';
 import { chooseResumeMode } from '../session/list.js';
@@ -423,18 +423,19 @@ export function createHost({
   void runtime.resolve(MEMORY_SERVICE);
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
+  const buildProfileInspection = (env: ProjectEnvironment) => {
+    const mapped = buildProfileFromLegacyEnvironment({
+      config: env.config,
+      modeName: env.modeName,
+      extensionPaths: env.extensions.paths,
+      extensionDiagnostics: env.extensions.ignored,
+      projectLayerConfig: env.layers.project,
+    });
+    return resolveProfileAssembly(mapped.profile, mapped.diagnostics).inspect();
+  };
   const profileReloader = createRuntimeReloader({
     initial: {
-      value: () => {
-        const mapped = buildProfileFromLegacyEnvironment({
-          config: defaultEnvironment.config,
-          modeName: defaultEnvironment.modeName,
-          extensionPaths: defaultEnvironment.extensions.paths,
-          extensionDiagnostics: defaultEnvironment.extensions.ignored,
-          projectLayerConfig: defaultEnvironment.layers.project,
-        });
-        return resolveProfileAssembly(mapped.profile, mapped.diagnostics).inspect();
-      },
+      value: () => buildProfileInspection(defaultEnvironment),
       dispose() {},
     },
     isTurnActive: () => [...sessions.values()].some((state) => state.running !== undefined),
@@ -717,7 +718,7 @@ export function createHost({
         throw new KernelError('permission_partial_sandbox_confirmation_required');
       }
       initialPermission = {
-        context: createPermissionContext(profile, network, permission.capabilities, permissionOptionsOf(
+        context: sandboxService.createPermissionContext(profile, network, permission.capabilities, permissionOptionsOf(
           permission, confirmedPartialWorkspaceWrite,
         )),
         confirmedFullAccess,
@@ -736,10 +737,10 @@ export function createHost({
     const persistGeneration = selection !== undefined || Object.keys(options).length > 0;
     // 未显式选择模型时沿用 Host 默认生成设置；Grant 有预算上限时仍需重新派生 Provider。
     const provider = persistGeneration
-      ? deriveProvider({ ...env.config, model }, generationOptions)
+      ? resolveHostProvider({ ...env.config, model }, generationOptions)
       : ceiling === undefined
         ? env.generation?.provider ?? env.provider
-        : deriveProvider({ ...env.config, model }, withOutputCeiling(env.generation?.options ?? {}, ceiling));
+        : resolveHostProvider({ ...env.config, model }, withOutputCeiling(env.generation?.options ?? {}, ceiling));
     const mode = params.initialMode === undefined
       ? undefined
       : params.initialMode === 'default' ? env.modeName ?? DEFAULT_MODE : requiredString(params.initialMode, 'initialMode');
@@ -924,7 +925,7 @@ export function createHost({
     const model: Record<string, unknown> = { ...base.model, [key]: effective };
     let provider: HostProvider;
     try {
-      provider = deriveProvider({ ...env.config, model }, {});
+      provider = resolveHostProvider({ ...env.config, model }, {});
     } catch (error) {
       env.pendingModel = model;
       return { applies: [], failure: { code: errorCode(error) ?? 'provider_rebuild_failed', detail: errorMessage(error) } };
@@ -949,7 +950,7 @@ export function createHost({
           ? { ...ownGeneration.model, services: effective }
           : { ...ownGeneration.model, outputTokens: effective };
         let ownProvider: HostProvider;
-        try { ownProvider = deriveProvider({ ...env.config, model: ownModel }, ownGeneration.options); }
+        try { ownProvider = resolveHostProvider({ ...env.config, model: ownModel }, ownGeneration.options); }
         catch (error) { sessionFailure = { code: errorCode(error) ?? 'provider_rebuild_failed' }; continue; }
         const previous = resolveModel(ownGeneration.model);
         const next = resolveModel(ownModel);
@@ -965,13 +966,13 @@ export function createHost({
         continue;
       }
       if (state.running === undefined) {
-        const ownProvider = deriveProvider({ ...env.config, model }, state.generation.options);
+        const ownProvider = resolveHostProvider({ ...env.config, model }, state.generation.options);
         state.generation = { provider: ownProvider, model, options: state.generation.options };
         state.pendingGeneration = undefined;
         state.compaction = state.rebuildCompaction(model);
         applies.push({ sessionId: id, when: 'now' });
       } else {
-        const ownProvider = deriveProvider({ ...env.config, model }, state.generation.options);
+        const ownProvider = resolveHostProvider({ ...env.config, model }, state.generation.options);
         state.pendingGeneration = { provider: ownProvider, model, options: state.generation.options };
         applies.push({ sessionId: id, when: 'round' });
       }
@@ -1570,7 +1571,10 @@ export function createHost({
       }
       const savedPermission = events.filter((event) => event.kind === 'sessionPermission').at(-1);
       if (savedPermission !== undefined) {
-        state.permission = createPermissionContext(savedPermission.profile, savedPermission.network, permission.capabilities,
+        state.permission = sandboxService.createPermissionContext(
+          savedPermission.profile as PermissionProfile,
+          savedPermission.network as PermissionNetwork,
+          permission.capabilities,
           permissionOptionsOf(permission, savedPermission.confirmedPartialWorkspaceWrite === true, workspaceTrusted));
       }
       const savedPolicy = events.filter((event) => event.kind === 'sessionPolicy').at(-1);
@@ -1603,19 +1607,19 @@ export function createHost({
         const model = selection === undefined ? baseModel : { ...baseModel, selection };
         // 续开记录只持久化显式输出预算；上限由当前 Grant 重新派生，避免旧记录绕过新上限。
         const options = withOutputCeiling(generationOptionsOf(saved), grant?.maxOutputTokens);
-        state.generation = { provider: deriveProvider({ ...config, model }, options), model, explicit: selection !== undefined, options };
+        state.generation = { provider: resolveHostProvider({ ...config, model }, options), model, explicit: selection !== undefined, options };
       } else {
         const previous = events.filter((event) => event.kind === 'modelSelection').at(-1);
         if (previous !== undefined) {
           const selection = modelSelection({ provider: previous.provider, model: previous.model });
           const model = { ...(env.generation?.model ?? modelConfigOf(config)), selection };
           const options = withOutputCeiling({}, grant?.maxOutputTokens);
-          state.generation = { provider: deriveProvider({ ...config, model }, options), model, explicit: true, options };
+          state.generation = { provider: resolveHostProvider({ ...config, model }, options), model, explicit: true, options };
         } else if (grant?.maxOutputTokens !== undefined && env.generation !== undefined) {
           // 续开记录没有显式选择时沿用 Host 的默认生成设置，但仍需套上当前 Grant 的预算上限。
           const model = env.generation.model;
           const options = withOutputCeiling(env.generation.options, grant.maxOutputTokens);
-          state.generation = { provider: deriveProvider({ ...config, model }, options), model, options };
+          state.generation = { provider: resolveHostProvider({ ...config, model }, options), model, options };
         }
       }
     } else {
@@ -2493,7 +2497,7 @@ export function createHost({
     }
     const ceiling = (await activeDelegation())?.maxOutputTokens;
     const generationOptions = withOutputCeiling(options, ceiling);
-    const provider = deriveProvider({ ...state.environment.config, model }, generationOptions);
+    const provider = resolveHostProvider({ ...state.environment.config, model }, generationOptions);
     const generation: SessionGeneration = { provider, model, ...(explicit ? { explicit: true } : {}), options: generationOptions };
     const before = JSON.stringify({ model: previous.model, explicit: previous.explicit === true, options: previous.options });
     const after = JSON.stringify({ model, explicit, options: generationOptions });
@@ -2563,7 +2567,7 @@ export function createHost({
     if (confirmWorkspaceTrust === true && !state.permission.workspaceTrusted) {
       await setTrusted(state.environment.projectRoot, true);
     }
-    const next = createPermissionContext(profileValue, network, state.permission.capabilities,
+    const next = sandboxService.createPermissionContext(profileValue, network, state.permission.capabilities,
       permissionOptionsOf(state.permission, confirmedPartialWorkspaceWrite,
         state.permission.workspaceTrusted || confirmWorkspaceTrust === true));
     if (next.profile === state.permission.profile && next.network === state.permission.network) {
@@ -2809,7 +2813,7 @@ export function createHost({
           const identity = workspaceIdentity(environment.projectRoot);
           const affectedSessions = [...sessions.values()].filter((state) => workspaceIdentity(state.environment.projectRoot) === identity);
           for (const state of affectedSessions) {
-            state.permission = createPermissionContext(state.permission.profile, state.permission.network, state.permission.capabilities,
+            state.permission = sandboxService.createPermissionContext(state.permission.profile, state.permission.network, state.permission.capabilities,
               permissionOptionsOf(state.permission, state.permission.partialWorkspaceWriteConfirmed, message.params.trusted));
           }
           if (!message.params.trusted) await processOwnership.stopAfterTrustChange(identity, affectedSessions);
@@ -2856,7 +2860,7 @@ export function createHost({
           }
 
           const sideSessionId = randomUUID();
-          const sidePermission = createPermissionContext('read-only', 'disabled', {
+          const sidePermission = sandboxService.createPermissionContext('read-only', 'disabled', {
             filesystemRead: source.permission.capabilities.filesystemRead,
             filesystemWrite: 'unavailable', network: 'unavailable', process: 'unavailable',
           }, permissionOptionsOf(source.permission, false, source.permission.workspaceTrusted));
@@ -3036,7 +3040,7 @@ export function createHost({
           const scope: ArtifactScope = {
             sessionId, env, recordPath: recordPathOf(sessionId, env),
             openedRoot: opened?.environment.projectRoot,
-            log: opened?.session ?? createSessionLog({ directory: env.directory, id: sessionId }),
+            log: opened?.session ?? sessionStoreService.openLog({ directory: env.directory, id: sessionId }),
             runScopes, fillSpills,
           };
           if (message.method === 'artifact.list') {
@@ -3306,7 +3310,7 @@ export function createHost({
           const projectIdentity = workspaceIdentity(project.projectRoot);
           for (const state of sessions.values()) {
             if (workspaceIdentity(state.environment.projectRoot) !== projectIdentity) continue;
-            state.permission = createPermissionContext(state.permission.profile, state.permission.network, state.permission.capabilities,
+            state.permission = sandboxService.createPermissionContext(state.permission.profile, state.permission.network, state.permission.capabilities,
               permissionOptionsOf(state.permission, state.permission.partialWorkspaceWriteConfirmed, true));
           }
           const input: CreateDelegationGrantInput = {
@@ -3452,32 +3456,20 @@ export function createHost({
         }
         case 'runtime.profile.inspect': {
           const env = await environmentFor(message.params.projectRoot);
-          const mapped = buildProfileFromLegacyEnvironment({
-            config: env.config,
-            modeName: env.modeName,
-            extensionPaths: env.extensions.paths,
-            extensionDiagnostics: env.extensions.ignored,
-            projectLayerConfig: env.layers.project,
-          });
-          return resolveProfileAssembly(mapped.profile, mapped.diagnostics).inspect();
+          return buildProfileInspection(env);
         }
         case 'runtime.reload': {
           const env = await environmentFor(message.params.projectRoot);
           const timeoutMs = typeof message.params.timeoutMs === 'number' ? message.params.timeoutMs : undefined;
           const result = await profileReloader.reload(() => {
-            const mapped = buildProfileFromLegacyEnvironment({
-              config: env.config,
-              modeName: env.modeName,
-              extensionPaths: env.extensions.paths,
-              extensionDiagnostics: env.extensions.ignored,
-              projectLayerConfig: env.layers.project,
-            });
-            const resolved = resolveProfileAssembly(mapped.profile, mapped.diagnostics);
-            const inspection = resolved.inspect();
+            const inspection = buildProfileInspection(env);
+            const refreshedProvider = resolveHostProvider(env.config, env.generation?.options);
             return {
               value: () => inspection,
               digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
-              dispose() {},
+              dispose() {
+                void refreshedProvider;
+              },
             };
           }, timeoutMs === undefined ? undefined : { timeoutMs });
           return {
