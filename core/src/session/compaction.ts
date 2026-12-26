@@ -532,7 +532,7 @@ export function createCompaction({
     const overlapping = active.find((block) => start <= block.toSeq && end >= block.fromSeq);
     if (overlapping !== undefined) {
       throw new KernelError('compact_range_invalid', {
-        detail: `events ${start}..${end} overlap active block ${overlapping.blockId} (${overlapping.fromSeq}..${overlapping.toSeq})`,
+        detail: `events ${start}..${end} are already covered by active block ${overlapping.blockId} (${overlapping.fromSeq}..${overlapping.toSeq})`,
       });
     }
     const covered = events.filter((event) => Number(event.seq) >= start && Number(event.seq) <= end);

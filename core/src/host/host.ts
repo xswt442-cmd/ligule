@@ -1983,6 +1983,14 @@ export function createHost({
       ask: interactive === false ? undefined : interactions.askQuestion,
       supportsImages: () => live.imageInput === true,
       compaction: () => state.compaction ?? null,
+      ...(sqlite === undefined ? {} : { sqlite }),
+      cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
+        totalRequests: 0,
+        totalInputTokens: 0,
+        totalHitInputTokens: 0,
+        averageHitRate: null,
+        attributions: { initial: 0, healthy: 0, model_changed: 0, prefix_changed: 0, tools_changed: 0, history_rewritten: 0, upstream_miss: 0, unreported: 0 },
+      },
     });
     cleanup.push(() => assembly.dispose());
     await installSessionPrompt(prompt, env.projectRoot, config.instructions, skills);

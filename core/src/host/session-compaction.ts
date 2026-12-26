@@ -131,8 +131,15 @@ export function createSessionCompaction({
     recover: (error, request, signal, collectDiagnostics) => state.compaction?.recover(error, request, signal, collectDiagnostics) ?? Promise.resolve(null),
     observe: async (request, events) => {
       const current = state.compaction;
-      if (current !== undefined && current !== null) await current.observe(request, events);
-      else {
+      if (current !== undefined && current !== null) {
+        await current.observe(request, events);
+        if (typeof current.advanceSurvival === 'function') {
+          await current.advanceSurvival();
+        }
+        if (typeof current.mergeOldBlocks === 'function') {
+          await current.mergeOldBlocks();
+        }
+      } else {
         const usage = usageEvent(request, events, 'agent', { unknownWhenUnreported: true });
         if (usage !== null) await session.append(usage);
       }

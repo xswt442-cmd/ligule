@@ -22,6 +22,8 @@ import { createReadDocumentPlugin } from '../tools/read-document.js';
 import { createReadImagePlugin } from '../tools/read-image.js';
 import { createScreenshotPlugin } from '../tools/screenshot.js';
 import { createTodoWritePlugin } from '../tools/todo-write.js';
+import type { CacheHealthSummary } from '../session/cache-ledger.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { HostConfigSnapshot, HostSessionBase, ProjectEnvironment } from './types.js';
 
 export interface ExtensionPromptFragment {
@@ -47,11 +49,13 @@ interface SessionPluginContext {
   supportsImages(): boolean;
   authorizeScreenCapture(): Promise<AbortSignal>;
   compaction(): NonNullable<HostSessionBase['compaction']> | null;
+  readonly sqlite?: SqliteDatabase;
+  readonly cacheHealth?: () => CacheHealthSummary;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth,
 }: SessionPluginContext) {
   return loadAssembly(kernel, [
     ...base, mcp, createTodoWritePlugin({ session }),
@@ -60,7 +64,14 @@ export function assembleSessionPlugins({
     createScreenshotPlugin({ media, supportsImages, authorize: authorizeScreenCapture }),
     managedProcessPlugin(managedProcesses),
     ...(ask === undefined ? [] : [createAskUserPlugin({ ask })]),
-    createCompactPlugin({ compaction, session, directory, id }),
+    createCompactPlugin({
+      compaction,
+      session,
+      directory,
+      id,
+      ...(sqlite === undefined ? {} : { sqlite }),
+      ...(cacheHealth === undefined ? {} : { cacheHealth }),
+    }),
     ...(customTool === undefined ? [] : [customTool]),
     subagents,
   ]);
