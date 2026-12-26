@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { createDurableEngine } from '../dist/durable/index.js';
+import { createDurableEngine, reconcileUnknownOutcomesToSessionLogs } from '../dist/durable/index.js';
+import { createSessionLog } from '../dist/session/session.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
 
 function withTempDb(fn: (dbPath: string) => Promise<void>): Promise<void> {
@@ -49,6 +50,7 @@ test('resume recovers pure/idempotent tasks and NEVER replays dispatched externa
         kind: 'tool',
         sideEffectClass: 'external_side_effect',
         maxAttempts: 3,
+        checkpoint: { callId: 'call-crashed-1', tool: 'exec' },
       });
       engine.start(externalDispatched.taskId);
       engine.markDispatched(externalDispatched.taskId);
@@ -130,34 +132,51 @@ test('resume recovers pure/idempotent tasks and NEVER replays dispatched externa
       child.once('exit', () => resolveExit());
     });
 
-    // Process 2: reopen database and run resume().
+    // Process 2: reopen database and run resume() + JSONL reconciliation.
+    const sessDir = join(dbPath, '..', 'sessions');
+    const sessionLog = createSessionLog({ directory: sessDir, id: 's-1' });
+    await sessionLog.acquire();
+    await sessionLog.append({ kind: 'user', text: 'run external tool' });
+    await sessionLog.close();
+
     const db2 = openSqliteDatabase({ path: dbPath });
     const engine2 = createDurableEngine({ db: db2 });
+    try {
+      const retrySubmit = engine2.submit({
+        requestId: 'pure-1',
+        sessionId: 's-1',
+        kind: 'turn',
+      });
+      assert.equal(retrySubmit.deduplicated, true);
+      assert.equal(retrySubmit.taskId, ids.pureId);
 
-    const retrySubmit = engine2.submit({
-      requestId: 'pure-1',
-      sessionId: 's-1',
-      kind: 'turn',
-    });
-    assert.equal(retrySubmit.deduplicated, true);
-    assert.equal(retrySubmit.taskId, ids.pureId);
+      const summary = engine2.resume();
+      assert.deepEqual(summary.requeuedTaskIds, [ids.pureId, ids.extNotDispatchedId]);
+      assert.deepEqual(summary.unknownOutcomeTaskIds, [ids.extDispatchedId]);
+      assert.deepEqual(summary.failedMaxAttemptTaskIds, [ids.exhaustedId]);
 
-    const summary = engine2.resume();
-    assert.deepEqual(summary.requeuedTaskIds, [ids.pureId, ids.extNotDispatchedId]);
-    assert.deepEqual(summary.unknownOutcomeTaskIds, [ids.extDispatchedId]);
-    assert.deepEqual(summary.failedMaxAttemptTaskIds, [ids.exhaustedId]);
+      const extRecord = engine2.get(ids.extDispatchedId);
+      assert.equal(extRecord?.status, 'failed');
+      assert.equal(extRecord?.outcome?.unknown, true);
+      assert.equal(extRecord?.outcome?.code, 'tool_outcome_unknown');
 
-    const extRecord = engine2.get(ids.extDispatchedId);
-    assert.equal(extRecord?.status, 'failed');
-    assert.equal(extRecord?.outcome?.unknown, true);
-    assert.equal(extRecord?.outcome?.code, 'tool_outcome_unknown');
+      const reconciled = await reconcileUnknownOutcomesToSessionLogs({
+        engine: engine2,
+        resumeReport: summary,
+        resolveSessionDirectory: () => sessDir,
+      });
+      assert.equal(reconciled.length, 1);
+      assert.equal(reconciled[0]?.written, true);
+      const events = await createSessionLog({ directory: sessDir, id: 's-1' }).read();
+      assert.ok(events.some((e) => e.kind === 'tool' && e.callId === 'call-crashed-1' && (e.result as { code?: string })?.code === 'tool_outcome_unknown'));
 
-    const delivered = engine2.deliverSignal('approval:restart', { approved: true });
-    assert.equal(delivered.length, 1);
-    assert.equal(delivered[0].status, 'pending');
-    assert.deepEqual(delivered[0].signalPayload, { approved: true });
-
-    engine2.close();
-    db2.close();
+      const delivered = engine2.deliverSignal('approval:restart', { approved: true });
+      assert.equal(delivered.length, 1);
+      assert.equal(delivered[0].status, 'pending');
+      assert.deepEqual(delivered[0].signalPayload, { approved: true });
+    } finally {
+      engine2.close();
+      db2.close();
+    }
   });
 });

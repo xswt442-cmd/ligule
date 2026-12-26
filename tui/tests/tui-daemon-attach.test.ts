@@ -4,15 +4,39 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createDaemonServer } from '@ligule/core/daemon.js';
-import { attachTuiToDaemon } from '../dist/tui/daemon-attach.js';
+import { createHost } from '@ligule/core';
+import { attachTuiToDaemon, connectTuiClientToDaemon } from '../dist/tui/daemon-attach.js';
 
 test('attachTuiToDaemon attaches to a running daemon and replays missed frames after reconnect', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ligule-tui-daemon-attach-'));
   const previousHome = process.env.LIGULE_HOME;
   process.env.LIGULE_HOME = home;
+  const provider = {
+    name: 'mock',
+    model: 'mock',
+    withModel: () => provider,
+    withGeneration: () => provider,
+    async *stream() {
+      yield { type: 'text' as const, text: 'via daemon' };
+      yield { type: 'finish' as const, reason: 'stop' as const };
+    },
+  };
   const server = createDaemonServer({
     instanceId: `tui-attach-${process.pid}-${Date.now()}`,
+    sqlitePath: join(home, 'state.sqlite'),
     endpoint: process.platform === 'win32' ? undefined : join(home, 'daemon.sock'),
+    hostFactory: (workspaceRoot, container, shared) => createHost({
+      config: Object.freeze({
+        boundary: workspaceRoot,
+        workspaceRoot,
+        model: { api: 'messages', baseURL: 'http://127.0.0.1:1', model: 'mock' },
+      }),
+      provider,
+      permissionControl: true,
+      runtime: container,
+      sqlite: shared.sqlite,
+      durable: shared.durable,
+    }),
   });
   await server.start();
   try {
@@ -27,6 +51,17 @@ test('attachTuiToDaemon attaches to a running daemon and replays missed frames a
     assert.ok(reconnected);
     assert.equal(reconnected.lastCursor(), c2);
     reconnected.close();
+
+    // Full TuiClient bridge routes session.create + session.attach through the resident Daemon.
+    const bridge = await connectTuiClientToDaemon(home);
+    try {
+      const created = await bridge.client.request('session.create', {}) as { sessionId: string };
+      assert.ok(typeof created.sessionId === 'string' && created.sessionId.length > 0);
+      const attached = await bridge.attachSession(created.sessionId, 0);
+      assert.equal(typeof attached.latestCursor, 'number');
+    } finally {
+      bridge.close();
+    }
   } finally {
     await server.stop();
     if (previousHome === undefined) delete process.env.LIGULE_HOME;

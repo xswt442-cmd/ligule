@@ -158,8 +158,13 @@ test('G01–G04: isolated Node project, defect repair, repository README, design
     assert.equal(providerRequests.length, requestsBeforeClose, 'opening a completed session must not ask the model to replay work');
     assert.deepEqual(afterOpen.events, beforeClose.events, 'opening a completed session must not append recovery events');
     assert.equal((await readFile(join(projectDirectory, 'run-count.txt'), 'utf8')), 'ran\n', 'the exec side effect happened once');
-    assert.ok(afterOpen.events.every((event) => (event as { kind?: unknown }).kind !== 'tool_outcome_unknown'),
-      'the completed session has no unresolved tool outcome to repair');
+    assert.ok(
+      afterOpen.events.every((event) => {
+        const entry = event as { kind?: unknown; result?: { code?: unknown } };
+        return !(entry.kind === 'tool' && entry.result?.code === 'tool_outcome_unknown');
+      }),
+      'the completed session has no unresolved tool outcome to repair',
+    );
   }, {
     setup: stageReferences,
     config: { policy: { mode: 'auto' } },

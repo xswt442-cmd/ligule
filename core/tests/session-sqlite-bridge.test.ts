@@ -88,6 +88,21 @@ test('sqlite session bridge reads v0.1.4 JSONL records without mutating them', a
     // Verify original v0.1.4 JSONL bytes are completely untouched.
     assert.equal(readFileSync(legacyPath, 'utf8'), originalContent);
 
+    // Corrupted JSONL record belonging to this project must fail explicitly rather than being indexed as empty.
+    writeFileSync(
+      join(sessionsDir, 'corrupt.jsonl'),
+      [
+        JSON.stringify({ kind: 'session', formatVersion: 4, sessionId: 'corrupt', projectRoot: dir, createdAt: '2026-12-01T00:00:00.000Z' }),
+        '{broken json line',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await assert.rejects(
+      () => bridge.rebuildFromDirectory(sessionsDir, dir),
+      (error: unknown) => (error as { code?: string }).code === 'session_index_rebuild_failed',
+    );
+
     db.close();
   });
 });
