@@ -637,6 +637,8 @@ export function createLoop({
           await session.append({ kind: 'turnContext', ignorable: true, userSeq, ...(turnContext?.() ?? {}), ...(runTurnContext ?? {}) });
           await runOptions.onContextPersisted?.(userSeq);
         }
+        let turnPreviousResponseId: string | undefined;
+        let turnPreviousResponseScope: { readonly baseUrl: string; readonly model: string } | undefined;
         runLoop: for (let iteration = 1; iteration <= limits.iterations; iteration += 1) {
           if (controller.signal.aborted) throw cancelled();
           reportPhase('preparing');
@@ -754,8 +756,6 @@ export function createLoop({
             return prepared;
           };
           let messages = await prepareMessages();
-          let turnPreviousResponseId: string | undefined;
-          let turnPreviousResponseScope: { readonly baseUrl: string; readonly model: string } | undefined;
           // 在流式接收期间逐步组装模型发起的工具调用。
           const events = [];
           for (let attempt = 0; ; attempt += 1) {
