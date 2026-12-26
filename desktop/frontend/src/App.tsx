@@ -273,7 +273,7 @@ export function App({ transport }: { transport: Transport }) {
   const newParameters = useRef<ReturnType<typeof createCallOf>>({});
   const booted = useRef(false);
   const active = useRef<string | null>(null);
-  const { rows, setRows, live, setLive, openRequest, receiveDelta, applyProvisionalOutput, lastCursorOf, receiveRecord, settleStream, clearStream,
+  const { rows, setRows, live, setLive, openRequest, receiveDelta, applyProvisionalOutput, liveGenerationOf, lastCursorOf, receiveRecord, settleStream, clearStream,
     beginOpen, invalidateOpen, abandonOpen, readPage, readInitial, readThrough, finishOpen } = useHostSession(client, active);
   const acceptExternalDelta = useCallback((kind: 'text' | 'reasoning', text: string) => {
     if (sessionId !== null) receiveDelta(sessionId, kind, text);
@@ -1034,6 +1034,7 @@ export function App({ transport }: { transport: Transport }) {
     const savedAnchor = anchors.current.get(id);
     opening.current = id;
     const request = beginOpen(id);
+    const liveGenerationAtOpen = liveGenerationOf(id);
     // 同步更新前台会话和打开状态，再读取会话状态，避免渲染提交后将有效响应误判为过期。
     active.current = id;
     setSessionId(id);
@@ -1087,7 +1088,7 @@ export function App({ transport }: { transport: Transport }) {
         ...kept.map((line) => metaRow('meta', line.zh, line.en)),
       ]);
       if (newest.provisionalOutput !== undefined && newest.provisionalOutput !== null) {
-        applyProvisionalOutput(id, newest.provisionalOutput, lastCursorOf(id));
+        applyProvisionalOutput(id, newest.provisionalOutput, lastCursorOf(id), liveGenerationAtOpen);
       }
       connectionLost.current = false;
       setLink(null);
@@ -1117,7 +1118,7 @@ export function App({ transport }: { transport: Transport }) {
     if (openRequest.current !== request) return;
     if (!observing) void refreshStatus(id);
     return true;
-  }, [abandonOpen, applyProvisionalOutput, beginOpen, finishOpen, lastCursorOf, projectRoot, readInitial, readThrough, refreshStatus, restoreInputs, takeEchoes]);
+  }, [abandonOpen, applyProvisionalOutput, beginOpen, finishOpen, lastCursorOf, liveGenerationOf, projectRoot, readInitial, readThrough, refreshStatus, restoreInputs, takeEchoes]);
 
   // Side chat 的选区捕获、确认框与创建流程由 use-side-chat 持有；App 只传入当前会话与打开方式。
   const sideChat = useSideChat({

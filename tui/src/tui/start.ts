@@ -64,12 +64,9 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
     // 内存连接与此处创建的 Host 配对；`TuiClient` 定义协议方法在本进程中的响应结构。
     client = createConnection(pair.client) as TuiClient;
   }
-    const created = await client.request('session.create', {});
+    const created = await client.request('session.create', daemonBridge !== undefined && modeName !== undefined ? { initialMode: modeName } : {});
     if (!isRecord(created) || typeof created.sessionId !== 'string') throw new Error('tui_session_create_invalid');
     const { sessionId } = created;
-    if (daemonBridge !== undefined) {
-      await daemonBridge.attachSession(sessionId, 0);
-    }
     // 启动时读取输入历史并交给界面；之后的浏览由界面处理，写入也由界面发起。
     const history = {
       entries: await loadHistory(historyFile),

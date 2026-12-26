@@ -13,9 +13,19 @@ const EMPTY_STREAM: SessionStream = { text: '', reasoning: '' };
 export class SessionStreamBuffer {
   private readonly sessions = new Map<string, SessionStream>();
   private readonly cursors = new Map<string, number>();
+  private readonly generations = new Map<string, number>();
+
+  private bumpGeneration(sessionId: string): void {
+    this.generations.set(sessionId, (this.generations.get(sessionId) ?? 0) + 1);
+  }
+
+  generation(sessionId: string): number {
+    return this.generations.get(sessionId) ?? 0;
+  }
 
   append(sessionId: string, kind: string, text: string): SessionStream | null {
     if (kind !== 'text' && kind !== 'reasoning') return null;
+    this.bumpGeneration(sessionId);
     const stream = this.sessions.get(sessionId) ?? { ...EMPTY_STREAM };
     stream[kind] += text;
     this.sessions.set(sessionId, stream);
@@ -43,6 +53,7 @@ export class SessionStreamBuffer {
   }
 
   settle(sessionId: string, recordKind: string): SessionStream {
+    this.bumpGeneration(sessionId);
     const stream = this.sessions.get(sessionId) ?? { ...EMPTY_STREAM };
     if (recordKind === 'assistant') stream.text = '';
     else if (recordKind === 'reasoning') stream.reasoning = '';
