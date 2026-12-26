@@ -44,7 +44,12 @@ import { isTrusted, setTrusted } from '../kernel/workspace-trust.js';
 import { credentialStatus, deleteCredential, storeCredential } from '../kernel/credentials.js';
 import { hasRoleRoute, modelServices, modelSelection, resolveModel, resolveRoleSelection, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
 import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyMode, type PolicyState } from '../kernel/policy.js';
-import { createPromptAssembly } from '../kernel/prompt.js';
+import {
+  historyHeadHashOf,
+  recordCacheLedgerEntry,
+} from '../session/cache-ledger.js';
+import { createPromptAssembly, prefixDigestOf, staticSystemPrefixOf } from '../kernel/prompt.js';
+import { usageEvent } from '../session/usage.js';
 import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
 import type { SessionLog } from '../session/session.js';
 import { publishRunResult, type RunAcceptance } from '../session/run.js';
@@ -165,6 +170,7 @@ interface HostSessionRetirement {
   mcpClosed: boolean;
   extensionsDisposed: boolean;
   assemblyDisposed: boolean;
+  providersClosed: boolean;
   sessionClosed: boolean;
 }
 
@@ -314,6 +320,7 @@ function observedProvider(provider: HostProvider, onDelta: (event: ProviderEvent
   return {
     get name() { return provider.name; },
     get model() { return provider.model; },
+    get baseUrl() { return provider.baseUrl; },
     get pending() { return provider.pending; },
     get capabilities() { return provider.capabilities; },
     get requiresCompletion() { return provider.requiresCompletion; },
@@ -322,6 +329,7 @@ function observedProvider(provider: HostProvider, onDelta: (event: ProviderEvent
     get contextTokens() { return provider.contextTokens; },
     get thinkingCapability() { return provider.thinkingCapability; },
     get thinkingEffort() { return provider.thinkingEffort; },
+    close() { provider.close?.(); },
     withModel(model) { return observedProvider(provider.withModel(model), onDelta); },
     withGeneration(options) { return observedProvider(provider.withGeneration(options), onDelta); },
     async *stream(request: ModelRequest, options?: { readonly signal?: AbortSignal }) {
@@ -339,6 +347,7 @@ function currentProvider(read: () => HostProvider, authorize: () => void, task?:
   return {
     get name() { return read().name; },
     get model() { return read().model; },
+    get baseUrl() { return read().baseUrl; },
     get pending() { return read().pending; },
     get capabilities() { return read().capabilities; },
     get requiresCompletion() { return read().requiresCompletion; },
@@ -347,6 +356,7 @@ function currentProvider(read: () => HostProvider, authorize: () => void, task?:
     get contextTokens() { return read().contextTokens; },
     get thinkingCapability() { return read().thinkingCapability; },
     get thinkingEffort() { return read().thinkingEffort; },
+    close() { read().close?.(); },
     withModel(model) {
       const provider = read().withModel(model);
       return currentProvider(() => provider, authorize, task);
@@ -1048,8 +1058,10 @@ export function createHost({
         if (['api', 'baseURL', 'apiKeyEnv', 'model', 'outputTokens', 'serviceOutputLimit', 'serviceContextTokens', 'serviceImageInput'].every((field) => previous[field] === next[field])) continue;
         const generation: SessionGeneration = { provider: ownProvider, model: ownModel, explicit: true, options: ownGeneration.options };
         if (state.running === undefined) {
+          const previousProvider = state.generation.provider;
           state.generation = generation;
           state.pendingGeneration = undefined;
+          previousProvider.close?.();
           state.compaction = state.rebuildCompaction(generation.model);
           applies.push({ sessionId: id, when: 'now' });
         }
@@ -1058,13 +1070,17 @@ export function createHost({
       }
       if (state.running === undefined) {
         const ownProvider = resolveHostRoleProvider({ ...env.config, model }, 'primary', state.generation.options);
+        const previousProvider = state.generation.provider;
         state.generation = { provider: ownProvider, model, options: state.generation.options };
         state.pendingGeneration = undefined;
+        previousProvider.close?.();
         state.compaction = state.rebuildCompaction(model);
         applies.push({ sessionId: id, when: 'now' });
       } else {
         const ownProvider = resolveHostRoleProvider({ ...env.config, model }, 'primary', state.generation.options);
+        const previousPending = state.pendingGeneration?.provider;
         state.pendingGeneration = { provider: ownProvider, model, options: state.generation.options };
+        previousPending?.close?.();
         applies.push({ sessionId: id, when: 'round' });
       }
     }
@@ -1218,6 +1234,7 @@ export function createHost({
         mcpClosed: false,
         extensionsDisposed: false,
         assemblyDisposed: false,
+        providersClosed: false,
         sessionClosed: false,
       };
       retirementProgress.set(state.id, progress);
@@ -1237,6 +1254,10 @@ export function createHost({
         ['mcpClosed', async () => { await state.mcp.close(); await state.browser.closeSession(state.id); }],
         ['extensionsDisposed', () => state.extensions.dispose()],
         ['assemblyDisposed', async () => { try { await state.subagents.close(); } finally { await state.assembly.dispose(); } }],
+        ['providersClosed', () => {
+          state.generation.provider.close?.();
+          state.pendingGeneration?.provider.close?.();
+        }],
       ] as const;
       for (const [field, release] of resources) {
         if (progress![field]) continue;
@@ -1948,6 +1969,29 @@ export function createHost({
       provider: live,
       modelConfig: () => state.generation.model ?? modelConfigOf(config),
       resolveRoleProvider: (role, gen) => guardedRoleProvider(role, gen),
+      ...(sqlite === undefined ? {} : {
+        onModelUsage: (request, events, meta) => {
+          const usage = usageEvent({ system: request.system, tools: Array.isArray(request.tools) ? request.tools : [], messages: [...request.messages] }, [...events], meta.purpose, { unknownWhenUnreported: true });
+          if (usage === null) return;
+          const { prefixHash, toolsHash } = prefixDigestOf(staticSystemPrefixOf(request.system), Array.isArray(request.tools) ? request.tools : []);
+          recordCacheLedgerEntry(sqlite, {
+            sessionId: meta.sessionId ?? id,
+            ...(meta.runId === undefined ? {} : { runId: meta.runId }),
+            ...(meta.seq === undefined ? {} : { seq: meta.seq }),
+            purpose: usage.purpose,
+            provider: state.generation.provider.name ?? 'unknown',
+            model: state.generation.provider.model ?? 'unknown',
+            prefixHash,
+            toolsHash,
+            historyHeadHash: historyHeadHashOf(request.messages),
+            inputTokens: usage.input,
+            hitInputTokens: usage.cache?.hitInputTokens ?? null,
+            missInputTokens: usage.cache?.missInputTokens ?? null,
+            creationInputTokens: usage.cache?.creationInputTokens ?? null,
+            outputTokens: usage.output,
+          });
+        },
+      }),
       chain,
       prompt,
       directory,
@@ -2078,6 +2122,7 @@ export function createHost({
         totalInputTokens: 0,
         totalHitInputTokens: 0,
         averageHitRate: null,
+        latestAttribution: null,
         attributions: { initial: 0, healthy: 0, model_changed: 0, prefix_changed: 0, tools_changed: 0, history_rewritten: 0, upstream_miss: 0, unreported: 0 },
       },
     });

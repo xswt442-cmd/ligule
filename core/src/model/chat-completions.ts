@@ -1,7 +1,6 @@
 // OpenAI Chat Completions 接口使用 `POST <base>/chat/completions` 和 Bearer 鉴权。
 // HTTP 地址、重试、SSE 解析和凭据处理由 `model/http.ts` 共用。
 // 此适配器负责请求体结构、流式工具参数组装，以及独立 `role:"tool"` 结果消息。
-import { createHash } from 'node:crypto';
 import { KernelError } from '../kernel/error.js';
 import { outputTokenCeiling, resolveOutputTokens } from './output-budget.js';
 import { checkedThinkingEffort, thinkingCapabilityOf, type DeepSeekThinkingEffort } from './thinking.js';
@@ -12,7 +11,7 @@ import {
 import type { ModelMessage, ModelRequest, ProviderEvent } from '../kernel/loop.js';
 import { imageInputOf, resolveRequestImages } from './images.js';
 import { isRecord } from '../shared/guards.js';
-import { asRecord, booleanCapability, numberCapability, parseArgs, tokenCount, type JsonRecord, type ModelProvider as BaseModelProvider } from './common.js';
+import { asRecord, booleanCapability, numberCapability, parseArgs, tokenCount, toolNameMapping, type JsonRecord, type ModelProvider as BaseModelProvider, type ToolNameMapping } from './common.js';
 import type { ImageReference } from '../media.js';
 
 interface ChatCompletionsCapabilities extends ProviderCapabilities {
@@ -58,14 +57,6 @@ interface StreamToolCall {
   id?: string;
   name: string;
   json: string;
-}
-
-const WIRE_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/u;
-const WIRE_TOOL_ALIAS_PREFIX = 'ligule_';
-
-interface ToolNameMapping {
-  encode(name: string): string;
-  decode(name: string): string;
 }
 
 function chatUsageEvent(usage: JsonRecord): ProviderEvent | undefined {
@@ -125,51 +116,6 @@ export function chatCompletionsCapabilities(requested: Readonly<Record<string, u
     maxOutputTokens: numberCapability(resolved.maxOutputTokens, 'maxOutputTokens'),
     streamUsage: booleanCapability(resolved.streamUsage, 'streamUsage'),
   });
-}
-
-function toolNameMapping(request: ModelRequest): ToolNameMapping {
-  const names = new Set<string>();
-  for (const tool of request.tools ?? []) names.add(tool.name);
-  for (const message of request.messages ?? []) {
-    if (message.role === 'assistant') {
-      for (const call of message.toolCalls ?? []) names.add(call.name);
-    }
-  }
-
-  const encoded = new Set([...names].filter((name) => !WIRE_TOOL_NAME.test(name)));
-  const aliasOf = (name: string) => `${WIRE_TOOL_ALIAS_PREFIX}${createHash('sha256').update(name).digest('hex').slice(0, 48)}`;
-  // 无效工具名的别名可能与另一个有效名称冲突；持续编码冲突名称，直到别名不再重叠。
-  while (true) {
-    const aliases = new Map<string, string>();
-    for (const name of encoded) {
-      const alias = aliasOf(name);
-      const previous = aliases.get(alias);
-      if (previous !== undefined && previous !== name) {
-        throw new KernelError('provider_tool_name_collision', { detail: `${previous} and ${name} share a wire alias` });
-      }
-      aliases.set(alias, name);
-    }
-    const collisions = [...names].filter((name) => !encoded.has(name) && aliases.has(name));
-    if (collisions.length === 0) break;
-    for (const name of collisions) encoded.add(name);
-  }
-
-  const toWire = new Map<string, string>();
-  const fromWire = new Map<string, string>();
-  for (const name of names) {
-    const wireName = encoded.has(name) ? aliasOf(name) : name;
-    const previous = fromWire.get(wireName);
-    if (previous !== undefined && previous !== name) {
-      throw new KernelError('provider_tool_name_collision', { detail: `${previous} and ${name} share wire name ${wireName}` });
-    }
-    toWire.set(name, wireName);
-    fromWire.set(wireName, name);
-  }
-  return {
-    encode: (name) => toWire.get(name) ?? name,
-    // 保留未知工具名称，由 Host Kernel 按原名称拒绝调用。
-    decode: (name) => fromWire.get(name) ?? name,
-  };
 }
 
 function toWireMessages(view: readonly ModelMessage[], system: string, toolNames: ToolNameMapping, preserveReasoning: boolean, images: ReadonlyMap<ImageReference, string>): ChatWireMessage[] {

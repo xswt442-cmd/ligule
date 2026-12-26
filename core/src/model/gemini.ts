@@ -9,8 +9,10 @@ import {
   booleanCapability,
   numberCapability,
   tokenCount,
+  toolNameMapping,
   type JsonRecord,
   type ModelProvider,
+  type ToolNameMapping,
 } from './common.js';
 import {
   apiRoot,
@@ -80,6 +82,7 @@ interface GeminiContent {
 function toGeminiContents(
   view: readonly ModelMessage[],
   images: ReadonlyMap<ImageReference, string>,
+  toolNames: ToolNameMapping,
 ): GeminiContent[] {
   assertAllAnswered(view);
   const contents: GeminiContent[] = [];
@@ -93,11 +96,12 @@ function toGeminiContents(
       const parts: GeminiPart[] = [];
       if (entry.text !== '') parts.push({ text: entry.text });
       for (const call of entry.toolCalls ?? []) {
-        callNames.set(call.id, call.name);
+        const wireName = toolNames.encode(call.name);
+        callNames.set(call.id, wireName);
         parts.push({
           functionCall: {
             ...(call.id === '' ? {} : { id: call.id }),
-            name: call.name,
+            name: wireName,
             args: call.args ?? {},
           },
         });
@@ -105,7 +109,7 @@ function toGeminiContents(
       if (parts.length > 0) contents.push({ role: 'model', parts });
       continue;
     }
-    const name = (entry.id !== undefined ? callNames.get(entry.id) : undefined) ?? entry.tool ?? 'tool';
+    const name = (entry.id !== undefined ? callNames.get(entry.id) : undefined) ?? toolNames.encode(entry.tool ?? 'tool');
     const raw = resultText(entry.content) ?? '';
     let responsePayload: Record<string, unknown>;
     try {
@@ -236,6 +240,7 @@ function finalizeGeminiEvents(
   finishReason: string | undefined,
   toolCalls: readonly { readonly id: string; readonly name: string; readonly args: unknown }[],
   usage: JsonRecord | undefined,
+  toolNames: ToolNameMapping,
 ): ProviderEvent[] {
   if (finishReason === undefined) throw new KernelError('provider_stream_incomplete');
   const events: ProviderEvent[] = [];
@@ -251,7 +256,7 @@ function finalizeGeminiEvents(
     throw new KernelError('provider_finish_reason_invalid', { detail: finishReason });
   }
   for (const call of toolCalls) {
-    events.push({ type: 'tool-call', id: call.id, name: call.name, args: call.args });
+    events.push({ type: 'tool-call', id: call.id, name: toolNames.decode(call.name), args: call.args });
   }
   if (usage !== undefined) {
     const event = geminiUsageEvent(usage);
@@ -288,14 +293,15 @@ export function createGeminiProvider({
   async function* stream(request: ModelRequest, { signal }: { readonly signal?: AbortSignal | null } = {}): AsyncGenerator<ProviderEvent> {
     assertAllAnswered(request.messages ?? []);
     const images = await resolveRequestImages(request, imageInput, signal);
+    const toolNames = toolNameMapping(request);
     const body: Record<string, unknown> = {
-      contents: toGeminiContents(request.messages ?? [], images),
+      contents: toGeminiContents(request.messages ?? [], images, toolNames),
       generationConfig: { maxOutputTokens: budget },
       ...(request.system ? { systemInstruction: { parts: [{ text: request.system }] } } : {}),
       ...(request.tools === undefined || request.tools.length === 0 ? {} : {
         tools: [{
           functionDeclarations: request.tools.map((tool) => ({
-            name: tool.name,
+            name: toolNames.encode(tool.name),
             description: tool.description,
             parameters: tool.parameters,
           })),
@@ -324,7 +330,7 @@ export function createGeminiProvider({
     if (!effective.streaming) {
       const parsed = parseGeminiPayload(await readJson(response, signal), callCounter, seenCallIds);
       for (const event of parsed.events) yield event;
-      for (const event of finalizeGeminiEvents(parsed.finishReason, parsed.toolCalls, parsed.usage)) yield event;
+      for (const event of finalizeGeminiEvents(parsed.finishReason, parsed.toolCalls, parsed.usage, toolNames)) yield event;
       return;
     }
 
@@ -338,7 +344,7 @@ export function createGeminiProvider({
       if (parsed.usage !== undefined) usage = parsed.usage;
       if (parsed.finishReason !== undefined) finishReason = parsed.finishReason;
     }
-    for (const event of finalizeGeminiEvents(finishReason, toolCalls, usage)) yield event;
+    for (const event of finalizeGeminiEvents(finishReason, toolCalls, usage, toolNames)) yield event;
   }
 
   const provider = {

@@ -109,6 +109,7 @@ export interface SubagentDeps {
   extensionHooks?: () => ExtensionHookRegistry | undefined;
   /** Optional durable task engine binding subrun lifecycles as child tasks of the parent turn. */
   readonly durable?: DurableEngine;
+  readonly onModelUsage?: import('../kernel/loop.js').LoopOptions['onModelUsage'];
 }
 
 export interface SubagentRuntime {
@@ -866,6 +867,7 @@ const { session, acceptance, steering } = beginChildRun({
                 onRequestDiagnostic: deps.onRequestDiagnostic,
                 sessionId: id,
                 usagePurpose: 'subagent',
+                ...(deps.onModelUsage === undefined ? {} : { onModelUsage: deps.onModelUsage }),
                 onProgress: lifecycle?.onProgress,
                 ...(runId === undefined ? {} : { parentRunId: runId }),
                 ...(executionId === undefined ? {} : { parentExecutionId: executionId }),

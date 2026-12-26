@@ -151,7 +151,8 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
         const cacheLine = health === undefined
           ? ''
           : `\ncache health: requests=${health.totalRequests}, input=${health.totalInputTokens}, hit=${health.totalHitInputTokens}, `
-            + `avgHitRate=${health.averageHitRate === null ? 'unknown' : `${Math.round(health.averageHitRate * 10000) / 100}%`}`;
+            + `avgHitRate=${health.averageHitRate === null ? 'unknown' : `${Math.round(health.averageHitRate * 10000) / 100}%`}, `
+            + `latestAttribution=${health.latestAttribution ?? 'none'}`;
         return {
           text: `window ${usage.window} tokens, threshold ${usage.threshold}${usage.reserved > 0 ? ` (output reserved ${usage.reserved})` : ''}, `
             + `soft reminder at ${usage.soft}, estimated ${usage.estimated} (calibration factor ${usage.factor})\n`

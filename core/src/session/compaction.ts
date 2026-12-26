@@ -103,10 +103,67 @@ export interface ContextSearchHit {
   readonly excerpt: string;
 }
 
+const MAX_SEARCH_TEXT_CHARS = 32_768;
+const MAX_SEARCH_TOTAL_CHARS = 512_000;
+
 function isSafeRegexPattern(pattern: string): boolean {
   if (pattern.length === 0 || pattern.length > 256) return false;
-  // Reject nested quantifier structures prone to catastrophic backtracking.
-  return !/\((?:[^()]*[+*])[^()]*\)[+*{]|\(\?[^)]*\)[+*{]/u.test(pattern);
+  // Reject backreferences which enable exponential backtracking.
+  if (/\\[1-9]/u.test(pattern)) return false;
+  // Parse parenthesized groups and reject any group containing quantifiers or alternation
+  // that is itself quantified (catches ((a+))+, (a|a)+, (a{1,5})+, etc.).
+  const stack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      if (pattern[i + 1] === '?') {
+        const mode = pattern[i + 2];
+        if (mode === '=' || mode === '!' || mode === '<') return false;
+      }
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.pop();
+      if (frame === undefined) return false;
+      const next = pattern[i + 1];
+      const quantified = next === '+' || next === '*' || next === '{';
+      if (quantified && (frame.hasQuantifier || frame.hasAlternation)) return false;
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        if (quantified || frame.hasQuantifier) parent.hasQuantifier = true;
+        if (frame.hasAlternation) parent.hasAlternation = true;
+      }
+      continue;
+    }
+    if (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (ch === '+' || ch === '*' || ch === '{') top.hasQuantifier = true;
+      if (ch === '|') top.hasAlternation = true;
+    }
+  }
+  return !inClass && stack.length === 0;
+}
+
+function hasNoProjectedEventsBetween(events: readonly SessionEvent[], prevToSeq: number, nextFromSeq: number): boolean {
+  if (nextFromSeq <= prevToSeq + 1) return true;
+  return !events.some((event) => {
+    const seq = Number(event.seq);
+    return seq > prevToSeq && seq < nextFromSeq && PROJECTED_KINDS.includes(String(event.kind));
+  });
 }
 
 function excerptAround(text: string, index: number, matchLength: number, radius = 80): string {
@@ -196,6 +253,7 @@ export function createCompaction({
   logger,
   requestPrefix = () => ({ system: '', tools: [] }),
   usagePurpose = 'agent',
+  onSummaryUsage,
   promotionThreshold = DEFAULT_PROMOTION_THRESHOLD,
   minOldGenBlocks = DEFAULT_MIN_OLD_GEN_BLOCKS,
   maxSummaryLength = DEFAULT_MAX_SUMMARY_LENGTH,
@@ -213,6 +271,11 @@ export function createCompaction({
   logger?: { log?: (message: string, fields?: Record<string, unknown>) => void };
   requestPrefix?: () => { system: string; tools: readonly ModelTool[] };
   usagePurpose?: UsagePurpose;
+  onSummaryUsage?: (
+    request: { readonly system: string; readonly tools: readonly ModelTool[]; readonly messages: readonly { readonly role: string; readonly text: string }[] },
+    events: readonly ProviderEvent[],
+    seq: number | null,
+  ) => void;
   promotionThreshold?: number;
   minOldGenBlocks?: number;
   maxSummaryLength?: number;
@@ -348,7 +411,12 @@ export function createCompaction({
     const usage = usageEvent({ system: request.system, tools: request.tools, messages: [...request.messages] }, [...events], usagePurpose, { unknownWhenUnreported: true, source: 'summary' });
     if (usage === null) return;
     noteDiagnosticSummaryUsage(usage);
-    if (typeof session.append === 'function') await session.append(usage);
+    let storedSeq: number | null = null;
+    if (typeof session.append === 'function') {
+      const stored = await session.append(usage) as { seq?: unknown } | undefined;
+      if (typeof stored?.seq === 'number') storedSeq = stored.seq;
+    }
+    onSummaryUsage?.(request, events, storedSeq);
   }
 
   async function summarise(events: SessionEvent[], previous: string | undefined, signal?: AbortSignal): Promise<string> {
@@ -600,15 +668,19 @@ export function createCompaction({
       for (let i = 1; i < targets.length; i += 1) {
         const prevIndex = active.indexOf(targets[i - 1]);
         const nextIndex = active.indexOf(targets[i]);
-        if (nextIndex !== prevIndex + 1 || targets[i].fromSeq !== targets[i - 1].toSeq + 1) {
-          throw new KernelError('compact_range_invalid', { detail: 'merged old blocks must be contiguous with no intervening events' });
+        if (nextIndex !== prevIndex + 1 || !hasNoProjectedEventsBetween(events, targets[i - 1].toSeq, targets[i].fromSeq)) {
+          throw new KernelError('compact_range_invalid', { detail: 'merged old blocks must be contiguous with no intervening projected events' });
         }
       }
     } else {
+      if (summaryFailure !== null && summaryFailures >= SUMMARY_FAILURE_LIMIT) {
+        logger?.log?.('compaction old-block merge skipped due to summary failure limit', { sessionId: id, code: summaryFailure });
+        return null;
+      }
       let run: CompactionBlock[] = [];
       targets = [];
       for (const block of active) {
-        if (block.generation === 'old' && (run.length === 0 || block.fromSeq === run[run.length - 1].toSeq + 1)) {
+        if (block.generation === 'old' && (run.length === 0 || hasNoProjectedEventsBetween(events, run[run.length - 1].toSeq, block.fromSeq))) {
           run.push(block);
           if (run.length >= minOldGenBlocks) targets = [...run];
         } else if (block.generation === 'old') {
@@ -634,7 +706,17 @@ export function createCompaction({
       summaryText = options.summary.trim();
     } else {
       const combined = targets.map((block) => `[block ${block.blockId} ${formatMessageRef(block.fromSeq)}..${formatMessageRef(block.toSeq)}]\n${block.text}`).join('\n\n');
-      summaryText = await summarise(covered, combined, options.signal);
+      try {
+        summaryText = await summarise(covered, combined, options.signal);
+        summaryFailure = null;
+        summaryFailures = 0;
+      } catch (error) {
+        if (options.signal?.aborted) throw new KernelError('loop_cancelled', { cause: error });
+        const code = (error as { code?: string }).code;
+        summaryFailure = code ?? 'summary_failed';
+        summaryFailures += 1;
+        throw error;
+      }
     }
     if (summaryText.length > maxSummaryLength) {
       summaryText = `${summaryText.slice(0, Math.max(0, maxSummaryLength - 16))}\n...[truncated]`;
@@ -732,10 +814,13 @@ export function createCompaction({
     const { blocks } = await loadCheckpointFile({ directory, id, events });
     const active = activeBlocksOf(blocks);
     const hits: ContextSearchHit[] = [];
+    let totalScanned = 0;
 
     for (const block of blocks) {
-      if (hits.length >= maxHits) break;
-      const found = matcher(block.text);
+      if (hits.length >= maxHits || totalScanned >= MAX_SEARCH_TOTAL_CHARS) break;
+      const sample = block.text.length > MAX_SEARCH_TEXT_CHARS ? block.text.slice(0, MAX_SEARCH_TEXT_CHARS) : block.text;
+      totalScanned += sample.length;
+      const found = matcher(sample);
       if (found !== null) {
         hits.push({
           source: 'block',
@@ -744,15 +829,17 @@ export function createCompaction({
           blockId: block.blockId,
           fromSeq: block.fromSeq,
           toSeq: block.toSeq,
-          excerpt: excerptAround(block.text, found.index, found.length),
+          excerpt: excerptAround(sample, found.index, found.length),
         });
       }
     }
 
     for (const event of events) {
-      if (hits.length >= maxHits) break;
+      if (hits.length >= maxHits || totalScanned >= MAX_SEARCH_TOTAL_CHARS) break;
       if (!PROJECTED_KINDS.includes(String(event.kind))) continue;
-      const text = eventTextOf(event);
+      const rawText = eventTextOf(event);
+      const text = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
+      totalScanned += text.length;
       const found = matcher(text);
       if (found !== null) {
         const seq = Number(event.seq);

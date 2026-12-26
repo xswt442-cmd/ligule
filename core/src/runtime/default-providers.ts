@@ -151,6 +151,7 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
     ...(thinkingCapability === undefined ? {} : { thinkingCapability }),
     ...(generation.thinkingEffort === undefined ? {} : { thinkingEffort: generation.thinkingEffort }),
     ...(responsesProvider === undefined ? {} : {
+      baseUrl: responsesProvider.baseUrl,
       responsesWebSocket,
       close() {
         responsesProvider.close();

@@ -1,7 +1,6 @@
 // OpenAI Responses API 适配器：支持 `POST <base>/responses`（HTTP SSE / JSON）
 // 以及 `responsesWebSocket === true` 时的 Node.js 24 原生 WebSocket（`<ws-base>/responses`）。
 // 地址校验、重试策略、SSE 解析与凭据读取统一复用 `model/http.ts`。
-import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { KernelError } from '../kernel/error.js';
 import type { ModelMessage, ModelRequest, ProviderEvent } from '../kernel/loop.js';
@@ -13,8 +12,10 @@ import {
   numberCapability,
   parseArgs,
   tokenCount,
+  toolNameMapping,
   type JsonRecord,
   type ModelProvider as BaseModelProvider,
+  type ToolNameMapping,
 } from './common.js';
 import {
   apiRoot,
@@ -60,6 +61,7 @@ export interface ResponsesStreamOptions {
 }
 
 export interface ResponsesModelProvider extends BaseModelProvider<ResponsesCapabilities> {
+  readonly baseUrl: string;
   readonly maxOutputTokens: number;
   readonly lastResponseId: string | undefined;
   readonly responsesWebSocket: boolean;
@@ -83,55 +85,6 @@ export function responsesCapabilities(requested: Readonly<Record<string, unknown
     maxOutputTokens: numberCapability(resolved.maxOutputTokens, 'maxOutputTokens'),
     webSocket: booleanCapability(resolved.webSocket, 'webSocket'),
   });
-}
-
-const WIRE_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/u;
-const WIRE_TOOL_ALIAS_PREFIX = 'ligule_';
-
-interface ToolNameMapping {
-  encode(name: string): string;
-  decode(name: string): string;
-}
-
-function toolNameMapping(request: ModelRequest): ToolNameMapping {
-  const names = new Set<string>();
-  for (const tool of request.tools ?? []) names.add(tool.name);
-  for (const message of request.messages ?? []) {
-    if (message.role === 'assistant') {
-      for (const call of message.toolCalls ?? []) names.add(call.name);
-    }
-  }
-  const encoded = new Set([...names].filter((name) => !WIRE_TOOL_NAME.test(name)));
-  const aliasOf = (name: string) => `${WIRE_TOOL_ALIAS_PREFIX}${createHash('sha256').update(name).digest('hex').slice(0, 48)}`;
-  while (true) {
-    const aliases = new Map<string, string>();
-    for (const name of encoded) {
-      const alias = aliasOf(name);
-      const previous = aliases.get(alias);
-      if (previous !== undefined && previous !== name) {
-        throw new KernelError('provider_tool_name_collision', { detail: `${previous} and ${name} share a wire alias` });
-      }
-      aliases.set(alias, name);
-    }
-    const collisions = [...names].filter((name) => !encoded.has(name) && aliases.has(name));
-    if (collisions.length === 0) break;
-    for (const name of collisions) encoded.add(name);
-  }
-  const toWire = new Map<string, string>();
-  const fromWire = new Map<string, string>();
-  for (const name of names) {
-    const wireName = encoded.has(name) ? aliasOf(name) : name;
-    const previous = fromWire.get(wireName);
-    if (previous !== undefined && previous !== name) {
-      throw new KernelError('provider_tool_name_collision', { detail: `${previous} and ${name} share wire name ${wireName}` });
-    }
-    toWire.set(name, wireName);
-    fromWire.set(wireName, name);
-  }
-  return {
-    encode: (name) => toWire.get(name) ?? name,
-    decode: (name) => fromWire.get(name) ?? name,
-  };
 }
 
 type ResponsesContentPart =
@@ -555,8 +508,11 @@ export function createResponsesProvider({
     if (typeof candidate !== 'string' || candidate === '') return undefined;
     const scopeBase = options?.previousResponseBaseUrl ?? request.previousResponseScope?.baseUrl;
     const scopeModel = options?.previousResponseModel ?? request.previousResponseScope?.model;
-    if (scopeBase !== undefined && apiRoot(scopeBase) !== root) return undefined;
-    if (scopeModel !== undefined && scopeModel !== model) return undefined;
+    if (typeof scopeBase !== 'string' || scopeBase === '' || typeof scopeModel !== 'string' || scopeModel === '') {
+      return undefined;
+    }
+    if (apiRoot(scopeBase) !== root) return undefined;
+    if (scopeModel !== model) return undefined;
     return candidate;
   }
 
@@ -766,6 +722,7 @@ export function createResponsesProvider({
   const provider: ResponsesModelProvider = {
     imageInput,
     name: 'responses',
+    baseUrl: root,
     requiresCompletion: true as const,
     model,
     capabilities: effective,

@@ -66,6 +66,7 @@ export interface CacheHealthSummary {
   readonly totalInputTokens: number;
   readonly totalHitInputTokens: number;
   readonly averageHitRate: number | null;
+  readonly latestAttribution: CacheAttribution | null;
   readonly attributions: Readonly<Record<CacheAttribution, number>>;
 }
 
@@ -92,10 +93,15 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value ?? null);
 }
 
-/** Hash the leading conversation element so tail appends remain stable while head rewrites change the hash. */
-export function historyHeadHashOf(messages: readonly unknown[]): string {
-  const head = messages.length === 0 ? null : messages[0];
-  return createHash('sha256').update(canonicalJson(head)).digest('hex');
+/** Hash the projected history prefix (optionally with compaction block signature) so non-leading folds or decompressions change the hash. */
+export function historyHeadHashOf(messages: readonly unknown[], blockSignature?: string): string {
+  const payload = blockSignature === undefined ? messages : { blockSignature, messages };
+  return createHash('sha256').update(canonicalJson(payload)).digest('hex');
+}
+
+/** Hash each individual projected message for prefix-preservation checks across tail appends. */
+export function historyMessageHashesOf(messages: readonly unknown[]): string[] {
+  return messages.map((message) => createHash('sha256').update(canonicalJson(message)).digest('hex'));
 }
 
 function computeHitRate(inputTokens: number | null, hitInputTokens: number | null): number | null {
@@ -259,7 +265,8 @@ export function summarizeCacheHealth(db: SqliteDatabase, sessionId: string): Cac
   const rows = db.prepare(`
     SELECT input_tokens, hit_input_tokens, hit_rate, attribution
     FROM cache_ledger
-    WHERE session_id = ?;
+    WHERE session_id = ?
+    ORDER BY created_at ASC, rowid ASC;
   `).all(sessionId) as unknown as {
     input_tokens: number | null;
     hit_input_tokens: number | null;
@@ -296,6 +303,7 @@ export function summarizeCacheRows(
     totalInputTokens,
     totalHitInputTokens,
     averageHitRate: hitRateCount === 0 ? null : Math.round((hitRateSum / hitRateCount) * 10000) / 10000,
+    latestAttribution: rows.length === 0 ? null : rows[rows.length - 1].attribution,
     attributions,
   };
 }

@@ -61,6 +61,9 @@ export interface ModelProvider {
   readonly imageInput?: boolean;
   readonly requiresCompletion?: true;
   readonly maxOutputTokens?: number;
+  readonly baseUrl?: string;
+  readonly model?: string | null;
+  close?(): void;
   stream(request: ModelRequest, options?: { readonly signal?: AbortSignal }): AsyncIterable<ProviderEvent>;
 }
 
@@ -81,7 +84,11 @@ export interface LoopLimits {
 export interface LoopCompaction {
   prepare(request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean): Promise<unknown[]>;
   recover(error: unknown, request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean): Promise<unknown[] | null>;
-  observe(request: LoopCompactionRequest, events: ProviderEvent[]): Promise<void>;
+  observe(
+    request: LoopCompactionRequest,
+    events: ProviderEvent[],
+    meta?: { readonly runId?: string; readonly seq?: number; readonly signal?: AbortSignal },
+  ): Promise<void>;
   diagnostics?(): RequestDiagnostic['compaction'] | undefined;
   seedDiagnostics?(diagnostics: RequestDiagnostic['compaction']): void;
   resetDiagnostics?(): void;
@@ -113,6 +120,11 @@ export interface LoopOptions {
   readonly telemetryModel?: () => { readonly provider?: string; readonly model?: string };
   readonly requestDiagnosticsEnabled?: () => boolean;
   readonly onRequestDiagnostic?: (diagnostic: RequestDiagnostic) => void;
+  readonly onModelUsage?: (
+    request: LoopCompactionRequest,
+    events: ProviderEvent[],
+    meta: { readonly sessionId?: string; readonly runId?: string; readonly seq?: number; readonly purpose: UsagePurpose },
+  ) => void | Promise<void>;
   /** Optional durable task engine binding Turn phases and tool batches to SQLite checkpoints (experimental, v0.1.5). */
   readonly durable?: {
     readonly engine: DurableEngine;
@@ -366,7 +378,7 @@ function restOf(groups: readonly CallGroup[], groupIndex: number, index = -1): T
 
 export function createLoop({
   kernel, provider, prompt, session, limits = DEFAULT_LOOP_LIMITS, completesRun = [], compaction = null, turnContext = null, onProgress, resolveImage,
-  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, durable, usagePurpose = 'agent',
+  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, onModelUsage, durable, usagePurpose = 'agent',
 }: LoopOptions) {
   if (typeof provider?.stream !== 'function') throw new KernelError('loop_provider_required');
   const maxParallelTools = limits.maxParallelTools ?? DEFAULT_LOOP_LIMITS.maxParallelTools;
@@ -742,6 +754,8 @@ export function createLoop({
             return prepared;
           };
           let messages = await prepareMessages();
+          let turnPreviousResponseId: string | undefined;
+          let turnPreviousResponseScope: { readonly baseUrl: string; readonly model: string } | undefined;
           // 在流式接收期间逐步组装模型发起的工具调用。
           const events = [];
           for (let attempt = 0; ; attempt += 1) {
@@ -775,11 +789,23 @@ export function createLoop({
                   && sessionId !== undefined && runOptions.runId !== undefined;
                 const diagnosticRequestId = observing || diagnosticEnabled ? randomUUID() : undefined;
                 const resolvedImages = { count: 0, bytes: 0 };
+                const matchingScope = turnPreviousResponseId !== undefined
+                  && turnPreviousResponseScope !== undefined
+                  && provider.baseUrl === turnPreviousResponseScope.baseUrl
+                  && provider.model === turnPreviousResponseScope.model;
+                if (!matchingScope) {
+                  turnPreviousResponseId = undefined;
+                  turnPreviousResponseScope = undefined;
+                }
                 const request: ModelRequest = {
                   system,
                   tools,
                   messages: modelMessages,
                   ...(sessionId === undefined || sessionId === '' ? {} : { cacheAffinityKey: sessionId }),
+                  ...(matchingScope ? {
+                    previousResponseId: turnPreviousResponseId,
+                    previousResponseScope: turnPreviousResponseScope,
+                  } : {}),
                   ...(resolveImage === undefined ? {} : {
                     resolveImage: !diagnosticEnabled ? resolveImage : async (reference, signal) => {
                       const bytes = await resolveImage(reference, signal);
@@ -920,11 +946,38 @@ export function createLoop({
               messages = await prepareMessages(retried);
             }
           }
+          const finish = events.findLast((event) => event.type === 'finish');
+          if (finish?.type === 'finish' && typeof finish.responseId === 'string' && finish.responseId !== ''
+            && typeof provider.baseUrl === 'string' && provider.baseUrl !== ''
+            && typeof provider.model === 'string' && provider.model !== '') {
+            turnPreviousResponseId = finish.responseId;
+            turnPreviousResponseScope = { baseUrl: provider.baseUrl, model: provider.model };
+          } else {
+            turnPreviousResponseId = undefined;
+            turnPreviousResponseScope = undefined;
+          }
           // 使用服务端报告的真实用量校准本地估算，并将用量事件写入记录供界面和恢复读取。
-          if (compaction !== null) await compaction.observe({ system, tools, messages }, events);
-          else if (session !== undefined) {
+          if (compaction !== null) {
+            await compaction.observe({ system, tools, messages }, events, {
+              ...(runOptions.runId === undefined ? {} : { runId: runOptions.runId }),
+              ...(userSeq === undefined ? {} : { seq: userSeq }),
+              signal: controller.signal,
+            });
+          } else if (session !== undefined) {
             const usage = usageEvent({ system, tools, messages }, events, usagePurpose);
-            if (usage !== null) await session.append(usage);
+            let storedSeq = userSeq;
+            if (usage !== null) {
+              const stored = await session.append(usage) as { seq?: unknown } | undefined;
+              if (typeof stored?.seq === 'number') storedSeq = stored.seq;
+            }
+            if (onModelUsage !== undefined) {
+              await onModelUsage({ system, tools, messages }, events, {
+                ...(sessionId === undefined ? {} : { sessionId }),
+                ...(runOptions.runId === undefined ? {} : { runId: runOptions.runId }),
+                ...(storedSeq === undefined ? {} : { seq: storedSeq }),
+                purpose: usagePurpose,
+              });
+            }
           }
 
           text = events.flatMap((event) => event.type === 'text' ? [event.text] : []).join('');
@@ -938,7 +991,6 @@ export function createLoop({
             ...(draft === undefined ? {} : { responseId: draft.responseId }), ...(reasoning === '' ? {} : { reasoning }) });
           const cleanup = await draft?.discard();
           if (cleanup !== undefined && session !== undefined) await session.append({ kind: 'streamDiagnostic', ignorable: true, code: cleanup.code });
-          const finish = events.findLast((event) => event.type === 'finish');
           if (provider.requiresCompletion === true && finish === undefined) {
             await answerRemaining(toolCalls, 'the provider response ended without a completion signal');
             throw new KernelError('provider_stream_incomplete');
