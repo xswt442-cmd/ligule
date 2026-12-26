@@ -69,8 +69,9 @@ function cacheUsage(value: unknown): ProviderCacheUsage | undefined {
     providerInputIncludesCache: item.providerInputIncludesCache, consistent: item.consistent as boolean | null };
 }
 
-// 用量事件按用途分开记账：主 Agent 的模型调用与可选复审（Reviewer）不能混在一起统计。
-export type UsagePurpose = 'agent' | 'reviewer';
+// 用量事件按用途分开记账：主 Agent、复审、压缩、记忆与子任务各自分账统计。
+export const USAGE_PURPOSES = ['agent', 'reviewer', 'compaction', 'memory', 'subagent'] as const;
+export type UsagePurpose = typeof USAGE_PURPOSES[number];
 
 // 同一本主 Agent 账里还要区分「正常对话轮次」与「压缩时单独发出的摘要请求」：
 // 两者都算请求与费用，但只有对话轮的读数能用来校准上下文窗口。

@@ -5,6 +5,7 @@
  */
 import { access, realpath } from 'node:fs/promises';
 import type { ConfigSnapshot } from '../kernel/config.js';
+import type { ModelRole } from '../kernel/model-services.js';
 import type { ModelProvider } from '../kernel/loop.js';
 import type { PermissionContext, PermissionProfile, PermissionNetwork, PermissionCapabilities, PermissionContextOptions } from '../kernel/permission.js';
 import type { createFiniteCommandRegistry } from '../capability/finite-command.js';
@@ -64,6 +65,7 @@ export interface RuntimeModelProvider extends ModelProvider {
  */
 export interface ModelService {
   resolveProvider(config: ConfigSnapshot, generation?: RuntimeGenerationOptions): RuntimeModelProvider;
+  resolveRoleProvider(config: ConfigSnapshot, role: ModelRole, generation?: RuntimeGenerationOptions): RuntimeModelProvider;
   discoverModels: typeof discoverModels;
 }
 

@@ -605,7 +605,8 @@ export function parseSessionEvents(objects: SessionEvent[]): SessionRecord {
       }
     }
     if (kind === 'usage' && event.purpose !== undefined
-      && event.purpose !== 'agent' && event.purpose !== 'reviewer') {
+      && event.purpose !== 'agent' && event.purpose !== 'reviewer'
+      && event.purpose !== 'compaction' && event.purpose !== 'memory' && event.purpose !== 'subagent') {
       // 用途决定这条用量记在主 Agent 还是复审账上；无法解释的用途必须拒绝，不能猜。
       throw new KernelRuntimeError('session_usage_event_invalid');
     }

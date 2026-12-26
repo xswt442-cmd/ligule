@@ -5,7 +5,7 @@ import {
   type RuntimeGenerationOptions,
   type RuntimeModelProvider,
 } from '../runtime/index.js';
-import { resolveModel, type ModelSelection } from '../kernel/model-services.js';
+import { resolveModel, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
 
 export type HostGenerationOptions = RuntimeGenerationOptions;
 export type HostProvider = RuntimeModelProvider;
@@ -28,6 +28,17 @@ export function providerFromConfig(config: ConfigSnapshot, generation: HostGener
   // Validate selection upfront so callers receive the canonical error shape.
   resolveModel(config.model);
   return defaultModelService.resolveProvider(config, generation);
+}
+
+/** 按角色解析配置声明的模型服务与模型；未配置角色继承 primary 或默认模型。 */
+export function roleProviderFromConfig(
+  config: ConfigSnapshot,
+  role: ModelRole,
+  generation: HostGenerationOptions = {},
+): HostProvider {
+  if (!isRecord(config.model)) throw new KernelError('host_model_config_missing', { detail: 'config.model.baseURL and config.model.model' });
+  resolveModel(config.model);
+  return defaultModelService.resolveRoleProvider(config, role, generation);
 }
 
 function pendingProvider(error: KernelError): HostProvider {

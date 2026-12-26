@@ -8,7 +8,7 @@ import { getStaticTOMLValue, parseTOML, traverseNodes, VisitorKeys, type AST } f
 import { isDeepStrictEqual } from 'node:util';
 import { KernelError, KernelRuntimeError } from './error.js';
 import { isPolicyRule, POLICY_MODES, POLICY_SEMANTICS, type PolicyRule } from './policy.js';
-import { modelSelection, modelServices, selectionLiteral, servicesLiteral } from './model-services.js';
+import { MODEL_ROLES, modelSelection, modelServices, routingLiteral, selectionLiteral, servicesLiteral, type ModelRouting } from './model-services.js';
 import { errorCode, isPortableAbsolutePath } from '../shared/guards.js';
 import { withLockedAtomicFile } from '../storage/locked-file.js';
 
@@ -28,7 +28,7 @@ export type WriteRequest = {
 /** 可写配置字段及其文件路径和允许的值类型。 */
 export type EditableField = {
   readonly path: readonly [string, string];
-  readonly kind: 'string' | 'enum' | 'url' | 'envName' | 'rules' | 'services' | 'selection' | 'positiveInteger' | 'boolean' | 'mcpServer';
+  readonly kind: 'string' | 'enum' | 'url' | 'envName' | 'rules' | 'services' | 'selection' | 'routing' | 'positiveInteger' | 'boolean' | 'mcpServer';
   readonly oneOf?: readonly string[];
 };
 
@@ -40,6 +40,7 @@ export const EDITABLE: Readonly<Record<string, EditableField>> = {
   'model.apiKeyEnv': { path: ['model', 'apiKeyEnv'], kind: 'envName' },
   'model.services': { path: ['model', 'services'], kind: 'services' },
   'model.selection': { path: ['model', 'selection'], kind: 'selection' },
+  'model.routing': { path: ['model', 'routing'], kind: 'routing' },
   'model.outputTokens': { path: ['model', 'outputTokens'], kind: 'positiveInteger' },
   'policy.mode': { path: ['policy', 'mode'], kind: 'enum', oneOf: POLICY_MODES },
   'policy.rules': { path: ['policy', 'rules'], kind: 'rules' },
@@ -82,6 +83,19 @@ export function encodeValue(field: EditableField, value: unknown): { literal: st
   if (field.kind === 'selection') {
     const selection = modelSelection(value);
     return { literal: selectionLiteral(selection), value: selection };
+  }
+  if (field.kind === 'routing') {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new KernelError('config_field_value', { detail: 'takes a table mapping roles to { provider, model }' });
+    }
+    const allowed = new Set<string>(MODEL_ROLES);
+    const routing: ModelRouting = {};
+    for (const [role, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (!allowed.has(role)) throw new KernelError('config_field_value', { detail: `unsupported routing role: ${role}` });
+      if (entry === undefined) continue;
+      routing[role as keyof ModelRouting] = modelSelection(entry);
+    }
+    return { literal: routingLiteral(routing), value: routing };
   }
   if (field.kind === 'enum') {
     if (typeof value !== 'string' || !field.oneOf!.includes(value)) {

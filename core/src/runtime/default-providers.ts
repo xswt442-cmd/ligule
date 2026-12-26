@@ -6,7 +6,7 @@
 import { access, realpath } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
-import { resolveModel } from '../kernel/model-services.js';
+import { resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { createPermissionContext } from '../kernel/permission.js';
 import { runManagedExec } from '../capability/exec.js';
 import { createFiniteCommandRegistry } from '../capability/finite-command.js';
@@ -196,9 +196,23 @@ export function createDisabledMemoryService(): MemoryService {
   });
 }
 
+function defaultResolveRoleProvider(
+  config: ConfigSnapshot,
+  role: ModelRole,
+  generation: RuntimeGenerationOptions = {},
+): RuntimeModelProvider {
+  if (!isRecord(config.model)) {
+    throw new KernelError('host_model_config_missing', { detail: 'config.model.baseURL and config.model.model' });
+  }
+  const selection = resolveRoleSelection(config.model, role);
+  if (selection === undefined) return defaultResolveProvider(config, generation);
+  return defaultResolveProvider({ ...config, model: { ...config.model, selection } }, generation);
+}
+
 export function createDefaultModelService(): ModelService {
   return Object.freeze({
     resolveProvider: defaultResolveProvider,
+    resolveRoleProvider: defaultResolveRoleProvider,
     discoverModels,
   });
 }

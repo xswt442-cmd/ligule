@@ -1,18 +1,19 @@
 import type { LoopCompaction, LoopProgressEvent } from '../kernel/loop.js';
-import { resolveModel } from '../kernel/model-services.js';
+import { hasRoleRoute, resolveModel, type ModelRole } from '../kernel/model-services.js';
 import { createCompaction } from '../session/compaction.js';
 import type { SessionLog } from '../session/session.js';
 import { usageEvent } from '../session/usage.js';
-import type { HostProvider } from './provider.js';
+import type { HostGenerationOptions, HostProvider } from './provider.js';
 import { compactionLimitsOf } from './runtime-limits.js';
 import type { HostSessionBase } from './types.js';
 
 type CompactionContext = Pick<Parameters<typeof createCompaction>[0], 'directory' | 'id' | 'logger' | 'requestPrefix'> & {
-  readonly config: Parameters<typeof compactionLimitsOf>[0];
+  readonly config: Parameters<typeof compactionLimitsOf>[0] & { readonly model?: unknown };
   readonly provider: HostProvider;
   readonly session: SessionLog;
   readonly state: Pick<HostSessionBase, 'compaction' | 'generation'>;
   readonly createCompactionImpl?: typeof createCompaction;
+  readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
   reportProgress(event: LoopProgressEvent): void;
 };
 
@@ -41,13 +42,17 @@ function progressProvider(provider: HostProvider, onProgress: (event: LoopProgre
   };
 }
 
-export function createSessionCompaction({ config, provider, state, session, reportProgress, createCompactionImpl = createCompaction, ...options }: CompactionContext) {
+export function createSessionCompaction({ config, provider, state, session, reportProgress, createCompactionImpl = createCompaction, resolveRoleProvider, ...options }: CompactionContext) {
   function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options) {
     const selectedModel = resolveModel(model);
     const outputTokens = generationOptions.outputTokens ?? selectedModel.outputTokens;
     const limits = compactionLimitsOf(config, selectedModel.serviceContextTokens, outputTokens);
+    const compactionProvider = resolveRoleProvider !== undefined && hasRoleRoute(model, 'compaction')
+      ? resolveRoleProvider('compaction', generationOptions, model)
+      : provider;
     return limits === undefined ? null : createCompactionImpl({
-      ...options, provider: progressProvider(provider, reportProgress), session, limits,
+      ...options, provider: progressProvider(compactionProvider, reportProgress), session, limits,
+      usagePurpose: 'compaction',
     });
   }
   const loop: LoopCompaction = {

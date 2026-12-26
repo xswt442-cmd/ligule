@@ -34,7 +34,7 @@ import { agentPresetDirectories } from '../kernel/agent-presets.js';
 import { registerWorkspace, workspaceIdentity } from '../kernel/workspace.js';
 import { isTrusted, setTrusted } from '../kernel/workspace-trust.js';
 import { credentialStatus, deleteCredential, storeCredential } from '../kernel/credentials.js';
-import { modelServices, modelSelection, resolveModel, type ModelSelection } from '../kernel/model-services.js';
+import { modelServices, modelSelection, resolveModel, resolveRoleSelection, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
 import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyMode, type PolicyState } from '../kernel/policy.js';
 import { createPromptAssembly } from '../kernel/prompt.js';
 import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
@@ -400,6 +400,12 @@ export function createHost({
     skipExisting: true,
     model: {
       resolveProvider: (cfg, gen) => deriveProvider(cfg, gen) as RuntimeModelProvider,
+      resolveRoleProvider: (cfg, role, gen) => {
+        const model = isRecord(cfg.model) ? cfg.model : undefined;
+        const selected = model === undefined ? undefined : resolveRoleSelection(model, role);
+        const nextCfg = selected === undefined || model === undefined ? cfg : { ...cfg, model: { ...model, selection: selected } };
+        return deriveProvider(nextCfg, gen) as RuntimeModelProvider;
+      },
       discoverModels,
     },
     ...(sqlite === undefined ? {} : { sqlite }),
@@ -414,6 +420,11 @@ export function createHost({
   void runtime.resolve(MEMORY_SERVICE);
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
+  const resolveHostRoleProvider = (
+    cfg: Parameters<typeof providerFromConfig>[0],
+    role: ModelRole,
+    gen?: HostGenerationOptions,
+  ): HostProvider => modelService.resolveRoleProvider(cfg, role, gen as RuntimeGenerationOptions) as HostProvider;
   const buildProfileInspection = (env: ProjectEnvironment) => {
     const mapped = buildProfileFromLegacyEnvironment({
       config: env.config,
@@ -741,12 +752,14 @@ export function createHost({
     const ceiling = grant?.maxOutputTokens;
     const generationOptions = withOutputCeiling(options, ceiling);
     const persistGeneration = selection !== undefined || Object.keys(options).length > 0;
-    // 未显式选择模型时沿用 Host 默认生成设置；Grant 有预算上限时仍需重新派生 Provider。
-    const provider = persistGeneration
+    // 未显式选择模型时沿用 primary 角色路由或 Host 默认生成设置；Grant 有预算上限时仍需重新派生 Provider。
+    const provider = selection !== undefined
       ? resolveHostProvider({ ...env.config, model }, generationOptions)
-      : ceiling === undefined
-        ? env.generation?.provider ?? env.provider
-        : resolveHostProvider({ ...env.config, model }, withOutputCeiling(env.generation?.options ?? {}, ceiling));
+      : persistGeneration
+        ? resolveHostRoleProvider({ ...env.config, model }, 'primary', generationOptions)
+        : ceiling === undefined && !('routing' in model && model.routing !== undefined)
+          ? env.generation?.provider ?? env.provider
+          : resolveHostRoleProvider({ ...env.config, model }, 'primary', withOutputCeiling(env.generation?.options ?? {}, ceiling));
     const mode = params.initialMode === undefined
       ? undefined
       : params.initialMode === 'default' ? env.modeName ?? DEFAULT_MODE : requiredString(params.initialMode, 'initialMode');
@@ -1663,6 +1676,8 @@ export function createHost({
     const review = createSessionReview({
       id, projectRoot: env.projectRoot, config, trustedConfig: trustedReviewConfig, configuredRules: policy?.rules,
       session, state, workspaceTrusted, logger, initialGrant: captureGrant,
+      resolveRoleProvider: (role, gen, model) =>
+        resolveHostRoleProvider({ ...config, ...(model === undefined ? {} : { model }) }, role, gen),
       refreshGrant: agentControl === undefined ? undefined : activeDelegation,
     });
     if (review !== undefined) state.reviewer = review.reviewer;
@@ -1841,6 +1856,10 @@ export function createHost({
       config,
       fileWriteQueue,
       provider: live,
+      resolveRoleProvider: (role, gen) => {
+        const model = state.generation.model ?? modelConfigOf(config);
+        return resolveHostRoleProvider({ ...config, model }, role, gen);
+      },
       chain,
       prompt,
       directory,
@@ -2016,6 +2035,8 @@ export function createHost({
     const { rebuild: rebuildCompaction, loop: loopCompaction } = createSessionCompaction({
       config, provider: live, state, session, directory, id, logger,
       createCompactionImpl: compactionService.createCompaction,
+      resolveRoleProvider: (role, gen, model) =>
+        resolveHostRoleProvider({ ...config, ...(model === undefined ? {} : { model }) }, role, gen),
       requestPrefix: () => ({ system: prompt.render(), tools: kernel.manifest() }),
       reportProgress(event) {
         if (state.progressId !== undefined) observeLoopProgress(state as HostSessionState, connection, state.progressId, event);
@@ -3580,6 +3601,7 @@ export function createHost({
               const inspection = buildProfileInspection(nextEnv);
               stagedScope.register(MODEL_SERVICE, {
                 resolveProvider: (cfg, gen) => resolveHostProvider(cfg, gen as HostGenerationOptions) as RuntimeModelProvider,
+                resolveRoleProvider: (cfg, role, gen) => resolveHostRoleProvider(cfg, role, gen as HostGenerationOptions) as RuntimeModelProvider,
                 discoverModels,
               });
               return {

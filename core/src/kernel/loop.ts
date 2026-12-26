@@ -3,7 +3,7 @@
 // 提供方通过统一接口接入，服务地址来自配置，凭据通过环境变量解析。
 import { KernelError, KernelRuntimeError } from './error.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, type KernelExecutionContext } from './execution-context.js';
-import { estimateRequest, usageEvent, type ProviderUsageEvent } from '../session/usage.js';
+import { estimateRequest, usageEvent, type ProviderUsageEvent, type UsagePurpose } from '../session/usage.js';
 import { emptyRequestCompactionDiagnostics, type RequestDiagnostic } from './request-diagnostics.js';
 import { failureOf } from './result.js';
 import { rememberRunSummary, type RunSummary } from './run-summary.js';
@@ -105,6 +105,7 @@ export interface LoopOptions {
   readonly resolveImage?: ModelRequest['resolveImage'];
   readonly telemetry?: Telemetry;
   readonly sessionId?: string;
+  readonly usagePurpose?: UsagePurpose;
   readonly parentRunId?: string;
   readonly parentExecutionId?: string;
   readonly parentCallId?: string;
@@ -364,7 +365,7 @@ function restOf(groups: readonly CallGroup[], groupIndex: number, index = -1): T
 
 export function createLoop({
   kernel, provider, prompt, session, limits = DEFAULT_LOOP_LIMITS, completesRun = [], compaction = null, turnContext = null, onProgress, resolveImage,
-  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, durable,
+  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, durable, usagePurpose = 'agent',
 }: LoopOptions) {
   if (typeof provider?.stream !== 'function') throw new KernelError('loop_provider_required');
   const maxParallelTools = limits.maxParallelTools ?? DEFAULT_LOOP_LIMITS.maxParallelTools;
@@ -920,7 +921,7 @@ export function createLoop({
           // 使用服务端报告的真实用量校准本地估算，并将用量事件写入记录供界面和恢复读取。
           if (compaction !== null) await compaction.observe({ system, tools, messages }, events);
           else if (session !== undefined) {
-            const usage = usageEvent({ system, tools, messages }, events);
+            const usage = usageEvent({ system, tools, messages }, events, usagePurpose);
             if (usage !== null) await session.append(usage);
           }
 

@@ -42,6 +42,7 @@ import {
   type ModeDirectories, type ModeFile, type ModePromptFragment,
 } from '../kernel/modes.js';
 import { createConfig } from '../kernel/config.js';
+import { hasRoleRoute, type ModelRole } from '../kernel/model-services.js';
 import { createDecisionChain } from '../kernel/policy.js';
 import { createLogger } from '../kernel/log.js';
 import { loadAssembly, type Plugin } from '../kernel/assembly.js';
@@ -81,6 +82,7 @@ export interface SubagentDeps {
   readonly authorizeScreenCapture?: () => Promise<AbortSignal>;
   config: ReturnType<typeof createConfig>;
   provider: SubagentProvider;
+  readonly resolveRoleProvider?: (role: ModelRole, generation?: { readonly outputTokensCeiling?: number }) => SubagentProvider;
   chain: ReturnType<typeof createDecisionChain>;
   prompt: { staticPrefix: string };
   directory: string;
@@ -682,7 +684,12 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           }
           const outputContract = prepared.outputContract;
           const limits = prepared.limits;
-          const provider = prepared.provider;
+          const modelConfig = typeof deps.config.model === 'object' && deps.config.model !== null && !Array.isArray(deps.config.model)
+            ? deps.config.model as Record<string, unknown>
+            : undefined;
+          const provider = deps.resolveRoleProvider !== undefined && modelConfig !== undefined && hasRoleRoute(modelConfig, 'subagent')
+            ? deps.resolveRoleProvider('subagent', prepared.provider.outputTokens === undefined ? undefined : { outputTokensCeiling: prepared.provider.outputTokens })
+            : prepared.provider;
           const childPermission = prepared.permission;
           const parentTools = new Set(kernel.manifest().map(({ name }) => name));
           if (lifecycle === undefined) releaseLocal();
@@ -848,6 +855,7 @@ const { session, acceptance, steering } = beginChildRun({
                 requestDiagnosticsEnabled: deps.requestDiagnosticsEnabled,
                 onRequestDiagnostic: deps.onRequestDiagnostic,
                 sessionId: id,
+                usagePurpose: 'subagent',
                 onProgress: lifecycle?.onProgress,
                 ...(runId === undefined ? {} : { parentRunId: runId }),
                 ...(executionId === undefined ? {} : { parentExecutionId: executionId }),

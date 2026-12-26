@@ -6,7 +6,7 @@ import { createBlock, createCheckpointFile, loadCheckpointFile, PROJECTED_KINDS,
 import { spillContent } from './spill.js';
 import { KernelError } from '../errors.js';
 import type { SessionEvent } from './format.js';
-import { estimateRequest, estimateTokens, usageEvent, type ProviderCacheUsage } from './usage.js';
+import { estimateRequest, estimateTokens, usageEvent, type ProviderCacheUsage, type UsagePurpose } from './usage.js';
 import type { LoopCompactionRequest, ModelProvider, ModelTool, ProviderEvent } from '../kernel/loop.js';
 import { emptyRequestCompactionDiagnostics, REQUEST_DIAGNOSTIC_COMPACTION_BLOCK_LIMIT, requestCompactionDiagnostics, type RequestDiagnostic } from '../kernel/request-diagnostics.js';
 import { projectModelView } from './session.js';
@@ -132,7 +132,7 @@ function fitExcerpt(text: string, budgetTokens: number): string {
   return `[earlier turns dropped from this excerpt]\n${bytes.subarray(bytes.length - limit).toString('utf8')}`;
 }
 
-export function createCompaction({ provider, session, directory, id, limits, logger, requestPrefix = () => ({ system: '', tools: [] }) }: {
+export function createCompaction({ provider, session, directory, id, limits, logger, requestPrefix = () => ({ system: '', tools: [] }), usagePurpose = 'agent' }: {
   provider: ModelProvider;
   session: {
     read: () => Promise<SessionEvent[]>;
@@ -145,6 +145,7 @@ export function createCompaction({ provider, session, directory, id, limits, log
   limits: { contextTokens: number; compactThresholdRatio: number; compactRetainRatio: number; outputTokens?: number; resultBytes: number };
   logger?: { log?: (message: string, fields?: Record<string, unknown>) => void };
   requestPrefix?: () => { system: string; tools: readonly ModelTool[] };
+  usagePurpose?: UsagePurpose;
 }) {
   if (!(limits.compactRetainRatio < limits.compactThresholdRatio)) {
     throw new Error('compaction_retain_must_be_below_threshold');
@@ -274,7 +275,7 @@ export function createCompaction({ provider, session, directory, id, limits, log
   async function recordSummaryUsage(request: { readonly system: string; readonly tools: readonly ModelTool[]; readonly messages: readonly { readonly role: string; readonly text: string }[] }, events: readonly ProviderEvent[]): Promise<void> {
     // 摘要请求记在主 Agent 账上（它确实是一次主 Agent 的调用），但标成 `source: 'summary'`：
     // 用量汇总照常计数，窗口校准不拿它当对话读数。
-    const usage = usageEvent({ system: request.system, tools: request.tools, messages: [...request.messages] }, [...events], 'agent', { unknownWhenUnreported: true, source: 'summary' });
+    const usage = usageEvent({ system: request.system, tools: request.tools, messages: [...request.messages] }, [...events], usagePurpose, { unknownWhenUnreported: true, source: 'summary' });
     if (usage === null) return;
     noteDiagnosticSummaryUsage(usage);
     if (typeof session.append === 'function') await session.append(usage);

@@ -1,6 +1,10 @@
 import { KernelError } from './error.js';
 import { trimTrailingSeparators } from './workspace.js';
 
+export const MODEL_ROLES = ['primary', 'compaction', 'memory', 'subagent', 'reviewer'] as const;
+export type ModelRole = typeof MODEL_ROLES[number];
+export type ModelRouting = Partial<Record<ModelRole, ModelSelection>>;
+
 export type ModelServiceApi = 'messages' | 'chat-completions' | 'responses' | 'gemini';
 
 export type ModelService = {
@@ -18,7 +22,14 @@ export type ModelSelection = { provider: string; model: string };
 
 const SERVICE_FIELDS = ['id', 'name', 'api', 'baseURL', 'apiKeyEnv', 'models', 'responsesWebSocket', 'modelSettings'];
 const MODEL_SETTINGS_FIELDS = ['id', 'name', 'contextTokens', 'outputTokens', 'imageInput'];
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const serviceError = (detail: string): never => { throw new KernelError('model_service_invalid', { detail }); };
+
+function assertNoUnsafeKeys(value: Record<string, unknown>): void {
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (UNSAFE_KEYS.has(key)) serviceError(`unsafe key ${key}`);
+  }
+}
 
 function objectOf(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return serviceError('a service must be an object');
@@ -100,8 +111,42 @@ export function modelServices(value: unknown): ModelService[] {
 
 export function modelSelection(value: unknown): ModelSelection {
   const given = objectOf(value);
+  assertNoUnsafeKeys(given);
   if (Object.keys(given).some((key) => key !== 'provider' && key !== 'model')) return serviceError('selection contains unsupported fields');
   return { provider: textOf(given.provider, 'provider', 64), model: textOf(given.model, 'model', 256) };
+}
+
+export function modelRouting(value: unknown, services: readonly ModelService[]): ModelRouting {
+  if (value === undefined) return {};
+  const given = objectOf(value);
+  assertNoUnsafeKeys(given);
+  const allowedRoles = new Set<string>(MODEL_ROLES);
+  const routing: ModelRouting = {};
+  for (const [role, entry] of Object.entries(given)) {
+    if (!allowedRoles.has(role)) return serviceError(`unsupported model routing role: ${role}`);
+    if (entry === undefined) continue;
+    const selection = modelSelection(entry);
+    const service = services.find((candidate) => candidate.id === selection.provider);
+    if (service === undefined) throw new KernelError('model_service_not_found', { detail: selection.provider });
+    if (!service.models.includes(selection.model)) {
+      throw new KernelError('model_not_available', { detail: `model ${selection.model} is not listed for service ${selection.provider}` });
+    }
+    routing[role as ModelRole] = selection;
+  }
+  return routing;
+}
+
+export function hasRoleRoute(model: Record<string, unknown>, role: ModelRole): boolean {
+  const routing = model.routing;
+  if (typeof routing !== 'object' || routing === null || Array.isArray(routing)) return false;
+  return Object.hasOwn(routing, role) && (routing as Record<string, unknown>)[role] !== undefined;
+}
+
+export function resolveRoleSelection(model: Record<string, unknown>, role: ModelRole): ModelSelection | undefined {
+  if (model.routing === undefined) return undefined;
+  const services = modelServices(model.services);
+  const routing = modelRouting(model.routing, services);
+  return routing[role] ?? routing.primary;
 }
 
 export function resolveModel(model: Record<string, unknown>, selection?: ModelSelection): Record<string, unknown> {
@@ -111,6 +156,7 @@ export function resolveModel(model: Record<string, unknown>, selection?: ModelSe
   delete baseModel.serviceImageInput;
   if (selection !== undefined) delete baseModel.responsesWebSocket;
   const services = modelServices(model.services);
+  if (model.routing !== undefined) modelRouting(model.routing, services);
   const chosen = selection ?? (model.selection === undefined ? undefined : modelSelection(model.selection));
   const legacyReady = typeof model.api === 'string' && typeof model.baseURL === 'string' && typeof model.model === 'string';
   const selected = chosen ?? (!legacyReady && services.length > 0 ? { provider: services[0].id, model: services[0].models[0] } : undefined);
@@ -146,4 +192,12 @@ export function servicesLiteral(services: ModelService[]): string {
 
 export function selectionLiteral(selection: ModelSelection): string {
   return `{ provider = ${JSON.stringify(selection.provider)}, model = ${JSON.stringify(selection.model)} }`;
+}
+
+export function routingLiteral(routing: ModelRouting): string {
+  const entries = MODEL_ROLES.flatMap((role) => {
+    const selection = routing[role];
+    return selection === undefined ? [] : [`${role} = ${selectionLiteral(selection)}`];
+  });
+  return `{ ${entries.join(', ')} }`;
 }
