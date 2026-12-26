@@ -82,7 +82,11 @@ export interface SubagentDeps {
   readonly authorizeScreenCapture?: () => Promise<AbortSignal>;
   config: ReturnType<typeof createConfig>;
   provider: SubagentProvider;
-  readonly resolveRoleProvider?: (role: ModelRole, generation?: { readonly outputTokensCeiling?: number }) => SubagentProvider;
+  readonly modelConfig?: () => Record<string, unknown>;
+  readonly resolveRoleProvider?: (
+    role: ModelRole,
+    generation?: { readonly outputTokensCeiling?: number; readonly thinkingEffort?: SubagentProvider['thinkingEffort'] },
+  ) => SubagentProvider;
   chain: ReturnType<typeof createDecisionChain>;
   prompt: { staticPrefix: string };
   directory: string;
@@ -684,11 +688,17 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           }
           const outputContract = prepared.outputContract;
           const limits = prepared.limits;
-          const modelConfig = typeof deps.config.model === 'object' && deps.config.model !== null && !Array.isArray(deps.config.model)
-            ? deps.config.model as Record<string, unknown>
-            : undefined;
+          const modelConfig = deps.modelConfig !== undefined
+            ? deps.modelConfig()
+            : typeof deps.config.model === 'object' && deps.config.model !== null && !Array.isArray(deps.config.model)
+              ? deps.config.model as Record<string, unknown>
+              : undefined;
+          const roleGeneration = {
+            ...(prepared.provider.outputTokens === undefined ? {} : { outputTokensCeiling: prepared.provider.outputTokens }),
+            ...(prepared.provider.thinkingEffort === undefined ? {} : { thinkingEffort: prepared.provider.thinkingEffort }),
+          };
           const provider = deps.resolveRoleProvider !== undefined && modelConfig !== undefined && hasRoleRoute(modelConfig, 'subagent')
-            ? deps.resolveRoleProvider('subagent', prepared.provider.outputTokens === undefined ? undefined : { outputTokensCeiling: prepared.provider.outputTokens })
+            ? deps.resolveRoleProvider('subagent', Object.keys(roleGeneration).length === 0 ? undefined : roleGeneration)
             : prepared.provider;
           const childPermission = prepared.permission;
           const parentTools = new Set(kernel.manifest().map(({ name }) => name));

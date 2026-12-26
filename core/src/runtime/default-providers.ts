@@ -6,7 +6,7 @@
 import { access, realpath } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
-import { resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
+import { modelSelection, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { createPermissionContext } from '../kernel/permission.js';
 import { runManagedExec } from '../capability/exec.js';
 import { createFiniteCommandRegistry } from '../capability/finite-command.js';
@@ -85,7 +85,8 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
     throw new KernelError('host_model_config_missing', { detail: 'config.model.baseURL and config.model.model' });
   }
   const configuredModel = config.model;
-  const model = resolveModel(configuredModel);
+  const explicitSelection = configuredModel.selection === undefined ? undefined : modelSelection(configuredModel.selection);
+  const model = resolveModel(configuredModel, explicitSelection);
   const api = model.api;
   if (api !== 'messages' && api !== 'chat-completions' && api !== 'responses' && api !== 'gemini') {
     throw new KernelError('provider_api_form_required', { detail: 'model.api must be "messages", "chat-completions", "responses", or "gemini"' });

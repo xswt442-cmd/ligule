@@ -154,10 +154,10 @@ export function resolveModel(model: Record<string, unknown>, selection?: ModelSe
   delete baseModel.serviceOutputLimit;
   delete baseModel.serviceContextTokens;
   delete baseModel.serviceImageInput;
-  if (selection !== undefined) delete baseModel.responsesWebSocket;
+  const chosen = selection ?? (model.selection === undefined ? undefined : modelSelection(model.selection));
+  if (chosen !== undefined) delete baseModel.responsesWebSocket;
   const services = modelServices(model.services);
   if (model.routing !== undefined) modelRouting(model.routing, services);
-  const chosen = selection ?? (model.selection === undefined ? undefined : modelSelection(model.selection));
   const legacyReady = typeof model.api === 'string' && typeof model.baseURL === 'string' && typeof model.model === 'string';
   const selected = chosen ?? (!legacyReady && services.length > 0 ? { provider: services[0].id, model: services[0].models[0] } : undefined);
   if (selected === undefined || selected.provider === 'legacy') return { ...baseModel, ...(selected === undefined ? {} : { model: selected.model }), serviceId: 'legacy' };

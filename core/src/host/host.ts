@@ -42,7 +42,7 @@ import { agentPresetDirectories } from '../kernel/agent-presets.js';
 import { registerWorkspace, workspaceIdentity } from '../kernel/workspace.js';
 import { isTrusted, setTrusted } from '../kernel/workspace-trust.js';
 import { credentialStatus, deleteCredential, storeCredential } from '../kernel/credentials.js';
-import { modelServices, modelSelection, resolveModel, resolveRoleSelection, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
+import { hasRoleRoute, modelServices, modelSelection, resolveModel, resolveRoleSelection, type ModelRole, type ModelSelection } from '../kernel/model-services.js';
 import { POLICY_SEMANTICS, createDecisionChain, isPolicyMode, isPolicyRule, policyArgsHash, readPersistedPolicyMode, readPolicyMode, type DecisionChain, type PolicyMode, type PolicyState } from '../kernel/policy.js';
 import { createPromptAssembly } from '../kernel/prompt.js';
 import { BASE_SYSTEM_PROMPT } from '../kernel/base-prompt.js';
@@ -1016,7 +1016,7 @@ export function createHost({
     const model: Record<string, unknown> = { ...base.model, [key]: effective };
     let provider: HostProvider;
     try {
-      provider = resolveHostProvider({ ...env.config, model }, {});
+      provider = resolveHostRoleProvider({ ...env.config, model }, 'primary', {});
     } catch (error) {
       env.pendingModel = model;
       return { applies: [], failure: { code: errorCode(error) ?? 'provider_rebuild_failed', detail: errorMessage(error) } };
@@ -1057,13 +1057,13 @@ export function createHost({
         continue;
       }
       if (state.running === undefined) {
-        const ownProvider = resolveHostProvider({ ...env.config, model }, state.generation.options);
+        const ownProvider = resolveHostRoleProvider({ ...env.config, model }, 'primary', state.generation.options);
         state.generation = { provider: ownProvider, model, options: state.generation.options };
         state.pendingGeneration = undefined;
         state.compaction = state.rebuildCompaction(model);
         applies.push({ sessionId: id, when: 'now' });
       } else {
-        const ownProvider = resolveHostProvider({ ...env.config, model }, state.generation.options);
+        const ownProvider = resolveHostRoleProvider({ ...env.config, model }, 'primary', state.generation.options);
         state.pendingGeneration = { provider: ownProvider, model, options: state.generation.options };
         applies.push({ sessionId: id, when: 'round' });
       }
@@ -1616,20 +1616,39 @@ export function createHost({
       loopIterations: initial?.loopIterations ?? configuredLoopLimits.iterations,
       loopModelCalls: configuredLoopLimits.modelCalls,
       loopMaxParallelTools: configuredLoopLimits.maxParallelTools,
-      generation: initial?.generation ?? env.generation ?? { provider, model: modelConfigOf(config), options: {} },
+      generation: initial?.generation ?? env.generation ?? (() => {
+        const baseModel = modelConfigOf(config);
+        const resolvedPrimary = hasRoleRoute(baseModel, 'primary')
+          ? resolveHostRoleProvider({ ...env.config, model: baseModel }, 'primary', {})
+          : provider;
+        return { provider: resolvedPrimary, model: baseModel, options: {} };
+      })(),
       adopt: async () => {},
     };
-    // 调用时解析生成设置，让循环、压缩和派生执行都能读取会话的最新配置。
-    const live = currentProvider(() => state.generation.provider, () => {
+    const authorizeRoleModel = (configuredModel: Record<string, unknown>, role: ModelRole): void => {
       const bindings = state.modelCredentialBindings;
       if (bindings === undefined) return;
-      const configuredModel = state.generation.model ?? {};
       // 没有模型配置时，提供方由进程内调用者注入，不使用配置中的 HTTP 凭据。
       if (Object.keys(configuredModel).length === 0) return;
-      const model = resolveModel(configuredModel);
+      const selected = configuredModel.selection !== undefined
+        ? modelSelection(configuredModel.selection)
+        : resolveRoleSelection(configuredModel, role);
+      const model = resolveModel(configuredModel, selected);
       if (!hasModelCredentialBinding(bindings, model.api, model.baseURL, model.apiKeyEnv ?? 'LIGULE_API_KEY')) {
         throw new KernelError('provider_credential_unbound', { detail: 'the selected model endpoint and credential reference must be bound in user configuration or command-line flags' });
       }
+    };
+    const guardedRoleProvider = (role: ModelRole, gen?: HostGenerationOptions, modelOverride?: Record<string, unknown>): HostProvider => {
+      const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(config);
+      return currentProvider(
+        () => resolveHostRoleProvider({ ...config, model: configuredModel }, role, gen),
+        () => authorizeRoleModel(configuredModel, role),
+        () => state.taskBudget,
+      );
+    };
+    // 调用时解析生成设置，让循环、压缩和派生执行都能读取会话的最新配置。
+    const live = currentProvider(() => state.generation.provider, () => {
+      authorizeRoleModel(state.generation.model ?? {}, 'primary');
     }, () => state.taskBudget);
     let recoveredPolicyState: PolicyState | undefined;
     await session.acquire();
@@ -1748,8 +1767,7 @@ export function createHost({
     const review = createSessionReview({
       id, projectRoot: env.projectRoot, config, trustedConfig: trustedReviewConfig, configuredRules: policy?.rules,
       session, state, workspaceTrusted, logger, initialGrant: captureGrant,
-      resolveRoleProvider: (role, gen, model) =>
-        resolveHostRoleProvider({ ...config, ...(model === undefined ? {} : { model }) }, role, gen),
+      resolveRoleProvider: (role, gen, model) => guardedRoleProvider(role, gen, model),
       refreshGrant: agentControl === undefined ? undefined : activeDelegation,
     });
     if (review !== undefined) state.reviewer = review.reviewer;
@@ -1928,10 +1946,8 @@ export function createHost({
       config,
       fileWriteQueue,
       provider: live,
-      resolveRoleProvider: (role, gen) => {
-        const model = state.generation.model ?? modelConfigOf(config);
-        return resolveHostRoleProvider({ ...config, model }, role, gen);
-      },
+      modelConfig: () => state.generation.model ?? modelConfigOf(config),
+      resolveRoleProvider: (role, gen) => guardedRoleProvider(role, gen),
       chain,
       prompt,
       directory,
@@ -2120,8 +2136,7 @@ export function createHost({
     const { rebuild: rebuildCompaction, loop: loopCompaction, cacheHealth } = createSessionCompaction({
       config, provider: live, state, session, directory, id, logger,
       createCompactionImpl: compactionService.createCompaction,
-      resolveRoleProvider: (role, gen, model) =>
-        resolveHostRoleProvider({ ...config, ...(model === undefined ? {} : { model }) }, role, gen),
+      resolveRoleProvider: (role, gen, model) => guardedRoleProvider(role, gen, model),
       ...(sqlite === undefined ? {} : { sqlite }),
       telemetryModel: () => ({ provider: state.generation.provider.name,
         ...(state.generation.provider.model === null ? {} : { model: state.generation.provider.model }) }),

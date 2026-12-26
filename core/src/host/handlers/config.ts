@@ -1,6 +1,6 @@
 import { createConfig, type ConfigSnapshot } from '../../kernel/config.js';
 import { KernelError } from '../../kernel/error.js';
-import { modelSelection, modelServices, resolveModel } from '../../kernel/model-services.js';
+import { MODEL_ROLES, modelRouting, modelSelection, modelServices, resolveModel } from '../../kernel/model-services.js';
 import { readPersistedPolicyMode } from '../../kernel/policy.js';
 import { isRecord } from '../../shared/guards.js';
 import { requiredString, type HostMethodParams } from '../protocol.js';
@@ -87,15 +87,35 @@ export async function writeConfig<Environment extends ConfigEnvironment>(
   if (env.store === undefined) throw new KernelError('config_write_unsupported');
   const { key, table, shadowed, shadowedBy, changed, effective, layers, ...saved } = await env.store.write({ layer, field, value, version, op, index, rule, server }, async (candidate, editedLayer) => {
     if (!field.startsWith('model.')) return;
-    if (layer === 'user') hostProviderFromConfig(createConfig({ user: editedLayer }));
+    if (layer === 'user') {
+      const userConfig = createConfig({ user: editedLayer });
+      hostProviderFromConfig(userConfig);
+      if (isRecord(userConfig.model) && userConfig.model.routing !== undefined) {
+        modelRouting(userConfig.model.routing, modelServices(userConfig.model.services));
+      }
+    }
     for (const target of layer === 'user' ? [...context.environments()] : [env]) {
       if (target.store === undefined) continue;
       const own = target === env ? candidate : await target.store.preview(layer, editedLayer);
       const config = { ...target.config, ...own };
       hostProviderFromConfig(config);
       if (field === 'model.selection') context.deriveProvider(config);
+      if (field === 'model.routing' && isRecord(config.model) && config.model.routing !== undefined) {
+        const routing = modelRouting(config.model.routing, modelServices(config.model.services));
+        for (const role of MODEL_ROLES) {
+          const selection = routing[role];
+          if (selection !== undefined) context.deriveProvider({ ...config, model: { ...config.model, selection } });
+        }
+      }
       if (field === 'model.services' && isRecord(config.model)) {
         if (config.model.selection !== undefined) resolveModel(config.model);
+        if (config.model.routing !== undefined) {
+          const routing = modelRouting(config.model.routing, modelServices(config.model.services));
+          for (const role of MODEL_ROLES) {
+            const selection = routing[role];
+            if (selection !== undefined) context.deriveProvider({ ...config, model: { ...config.model, selection } });
+          }
+        }
         for (const service of modelServices(config.model.services)) {
           for (const setting of service.modelSettings ?? []) {
             context.deriveProvider({

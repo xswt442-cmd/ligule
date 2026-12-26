@@ -402,7 +402,7 @@ export async function writeConfigField(
         ? definition.kind === 'mcpServer'
           ? editMcpServerTable(current, op as McpOp, server as McpServerWrite)
           : editRuleTable(current, op as RuleOp, index, rule)
-        : editTomlValue(current, definition.path, scalar.literal, definition.kind === 'services' || definition.kind === 'selection');
+        : editTomlValue(current, definition.path, scalar.literal, definition.kind === 'services' || definition.kind === 'selection' || definition.kind === 'routing');
       // 审批档位写入时同时标记语义版本，读取方据此区分新四档与历史的 none/never 字面值。
       if (definition.path[0] === 'policy' && definition.path[1] === 'mode') {
         edited = editTomlValue(edited.text, ['policy', 'semantics'], String(POLICY_SEMANTICS), false);
