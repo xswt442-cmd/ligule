@@ -432,7 +432,7 @@ test('the block file carries no disclosure state and the log keeps every event',
 
     const raw = JSON.parse(await readFile(join(directory, `${id}.checkpoint.json`), 'utf8'));
     assert.deepEqual(Object.keys(raw).sort(), ['blocks', 'formatVersion', 'inputVersion', 'sessionId']);
-    assert.deepEqual(Object.keys(raw.blocks[0]).sort(), ['blockId', 'digest', 'fromSeq', 'text', 'toSeq']);
+    assert.deepEqual(Object.keys(raw.blocks[0]).sort(), ['active', 'blockId', 'digest', 'fromSeq', 'generation', 'survivedCount', 'text', 'tier', 'toSeq']);
     const events = await session.read();
     assert.equal(events.filter((event) => event.kind === 'mode').length, 1, 'a mode event is not anything the summary swallows');
     assert.ok(events.length > (await loadCheckpointFile({ directory, id, events })).blocks[0].toSeq, 'no event left the log');

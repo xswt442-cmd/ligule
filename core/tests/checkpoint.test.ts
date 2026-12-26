@@ -113,7 +113,17 @@ test('a version 1 file still works as a single block', async () => {
 
     const read = await loadCheckpointFile({ directory, id, events });
     assert.equal(read.reason, '');
-    assert.deepEqual(read.blocks, [{ blockId: 1, fromSeq: 0, toSeq: 2, digest: legacy.digest, text: '旧版那一份摘要' }]);
+    assert.deepEqual(read.blocks, [{
+      blockId: 1,
+      fromSeq: 0,
+      toSeq: 2,
+      digest: legacy.digest,
+      text: '旧版那一份摘要',
+      tier: 1,
+      generation: 'young',
+      survivedCount: 0,
+      active: true,
+    }]);
     assert.equal((await session.modelView() as { text?: string }[])[0].text, '旧版那一份摘要');
   });
 });

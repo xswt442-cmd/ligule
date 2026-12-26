@@ -53,8 +53,9 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
     `).run('me-1', 's-legacy', 'ws-legacy', 'succeeded_no_output', 'ws-legacy', 7, 2000, 2000);
 
+    const activeDb = db;
     assert.throws(() => {
-      db.prepare(`
+      activeDb.prepare(`
         INSERT INTO memory_extractions (
           id, session_id, workspace_identity, status, scope, source_last_seq, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
@@ -68,7 +69,7 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     `).run('mi-1', 'global', 'coding-style', 'Style', 'Concise', 'Keep it concise', '["me-1"]', 2000, 2000);
 
     assert.throws(() => {
-      db.prepare(`
+      activeDb.prepare(`
         INSERT INTO memory_items (
           id, scope, slug, title, summary, body, source_extraction_ids_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
