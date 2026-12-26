@@ -50,6 +50,15 @@ export function useApprovalsAndQuestions(
   }, []);
   const outstandingApprovals = useCallback((id: string) => asksLeft.current.filter(ask => ask.sessionId === id).length, []);
   const dropAsksOf = useCallback((id: string) => setAsks(current => current.filter(ask => ask.sessionId !== id)), []);
+  const settleInteraction = useCallback((kind: 'approval' | 'question', owner: string, requestId: string) => {
+    if (requestId === '') return;
+    if (kind === 'approval') {
+      setAsks(current => current.filter(ask => !(ask.id === requestId && (owner === '' || ask.sessionId === owner || ask.displaySessionId === owner))));
+      return;
+    }
+    questionDrafts.current.delete(requestId);
+    setQueries(current => current.filter(one => !(one.id === requestId && (owner === '' || one.sessionId === owner))));
+  }, []);
   const dropQueriesOf = useCallback((id: string, reason: string) => {
     const left = queriesLeft.current.filter(one => one.sessionId === id);
     if (left.length === 0) return;
@@ -115,7 +124,7 @@ export function useApprovalsAndQuestions(
   }, [client, focusComposer, queries, sessionId, setRows]);
 
   return {
-    asks, queries, questionDrafts, receive, keepQuestionDraft, takeEchoes, outstandingApprovals,
+    asks, queries, questionDrafts, receive, settleInteraction, keepQuestionDraft, takeEchoes, outstandingApprovals,
     dropAsksOf, dropQueriesOf, resetInteractions, loadApprovalDetails, answer, answerQuestion,
   };
 }

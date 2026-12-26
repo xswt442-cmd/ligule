@@ -284,7 +284,7 @@ export function App({ transport }: { transport: Transport }) {
   const terminalBySession = useRef(new Map<string, number>());
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const {
-    asks, queries, questionDrafts, receive: receiveInteraction, keepQuestionDraft, takeEchoes, outstandingApprovals,
+    asks, queries, questionDrafts, receive: receiveInteraction, settleInteraction, keepQuestionDraft, takeEchoes, outstandingApprovals,
     dropAsksOf, dropQueriesOf, resetInteractions, loadApprovalDetails, answer, answerQuestion,
   } = useApprovalsAndQuestions(client, sessionId, active, composerRef, setRows);
   const externalQuestionDrafts = useRef(new Map<string, Map<string, QuestionDrafts>>());
@@ -942,6 +942,17 @@ export function App({ transport }: { transport: Transport }) {
         }
         return;
       }
+      if (message.notify === 'approval.settled' || message.notify === 'question.settled') {
+        const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+        settleInteraction(message.notify === 'question.settled' ? 'question' : 'approval', owner, requestId);
+        return;
+      }
+      if (message.notify === 'interaction.cancelled') {
+        const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+        const kind = (message as { kind?: unknown }).kind === 'question' ? 'question' : 'approval';
+        settleInteraction(kind, owner, requestId);
+        return;
+      }
       if (message.notify === 'delta') {
         const event = message.event as { type?: string; text?: string } | undefined;
         const cursor = typeof message.cursor === 'number' ? message.cursor : undefined;
@@ -1005,7 +1016,7 @@ export function App({ transport }: { transport: Transport }) {
       stopRequests();
       stopLogs();
     };
-  }, [client, notify, receiveDelta, receiveInteraction, receiveRecord, transport]);
+  }, [client, notify, receiveDelta, receiveInteraction, receiveRecord, settleInteraction, transport]);
 
   const refreshStatus = useCallback(async (id: string) => {
     const request: RequestIdentity = { scope: id, generation: openRequest.current };

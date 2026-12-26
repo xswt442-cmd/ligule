@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type RefObject } from 'react';
 import { code, type Client } from './protocol';
 import { projectRecord, type Record_, type Row } from './rows';
-import { SessionStreamBuffer } from './session-stream';
+import { SessionStreamBuffer, type StreamSettleWatermarks } from './session-stream';
 import { olderRecoveryPage, SessionWindow } from './session-window';
 
 export const RENDER_WINDOW = 400;
@@ -53,13 +53,12 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     const held = liveBySession.append(owner, kind, text);
     if (held !== null && active.current === owner) setLive(held);
   }, [active, liveBySession]);
-  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly truncated: boolean } | null | undefined, cursor?: number, expectedGeneration?: number) => {
+  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly truncated: boolean } | null | undefined, cursor?: number, expectedWatermarks?: StreamSettleWatermarks) => {
     if (cursor !== undefined) liveBySession.rememberCursor(owner, cursor);
-    if (expectedGeneration !== undefined && liveBySession.generation(owner) !== expectedGeneration) return;
-    const held = liveBySession.applyProvisional(owner, provisional);
+    const held = liveBySession.applyProvisional(owner, provisional, expectedWatermarks);
     if (active.current === owner) setLive(held);
   }, [active, liveBySession]);
-  const liveGenerationOf = useCallback((owner: string) => liveBySession.generation(owner), [liveBySession]);
+  const liveGenerationOf = useCallback((owner: string) => liveBySession.settleWatermarks(owner), [liveBySession]);
   const lastCursorOf = useCallback((owner: string) => liveBySession.cursor(owner), [liveBySession]);
   const settleStream = useCallback((owner: string, kind: string) => {
     const held = liveBySession.settle(owner, kind);
