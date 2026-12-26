@@ -46,12 +46,31 @@ export interface DaemonDescriptor {
   readonly startedAt: string;
 }
 
+/**
+ * Low-privilege descriptor written separately for external control clients.
+ * Intentionally omits the privileged local UI `token`.
+ *
+ * @experimental
+ */
+export interface DaemonControlDescriptor {
+  readonly pid: number;
+  readonly endpoint: string;
+  readonly instanceId: string;
+  readonly controlToken: string;
+  readonly protocolVersion: number;
+  readonly startedAt: string;
+}
+
 export function daemonDirectory(): string {
   return join(dataRoot(), 'daemon');
 }
 
 export function daemonDescriptorPath(): string {
   return join(daemonDirectory(), 'runtime.json');
+}
+
+export function daemonControlDescriptorPath(descriptorPath = daemonDescriptorPath()): string {
+  return join(dirname(descriptorPath), 'control-runtime.json');
 }
 
 export function generateDaemonToken(): string {

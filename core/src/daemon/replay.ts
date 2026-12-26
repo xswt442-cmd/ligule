@@ -70,7 +70,7 @@ export function createSessionReplayBuffer(options: SessionReplayBufferOptions = 
       const latestCursor = cursors.get(sessionId) ?? 0;
       const list = buffers.get(sessionId) ?? [];
       const earliest = list.length > 0 ? list[0].cursor : latestCursor + 1;
-      const truncated = afterCursor > 0 && afterCursor + 1 < earliest;
+      const truncated = list.length > 0 ? afterCursor + 1 < earliest : latestCursor > afterCursor;
       const matching = list.filter((frame) => frame.cursor > afterCursor).slice(0, Math.max(1, limit));
       return {
         sessionId,

@@ -11,6 +11,7 @@ export {
 export {
   claimDaemonDescriptor,
   isProcessAlive,
+  readDaemonControlDescriptor,
   readDaemonDescriptor,
   releaseDaemonDescriptor,
 } from './lifecycle.js';
@@ -31,6 +32,7 @@ export {
   cleanupSocketEndpoint,
   DAEMON_HANDSHAKE_TIMEOUT_MS,
   DAEMON_PROTOCOL_VERSION,
+  daemonControlDescriptorPath,
   daemonDescriptorPath,
   daemonDirectory,
   generateDaemonToken,
@@ -41,6 +43,7 @@ export {
   validateDaemonHandshake,
   verifyDaemonToken,
   type DaemonClientKind,
+  type DaemonControlDescriptor,
   type DaemonDescriptor,
   type DaemonHandshakeRequest,
   type DaemonHandshakeResponse,

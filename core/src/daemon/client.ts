@@ -33,7 +33,10 @@ export interface DaemonClient {
  * @experimental
  */
 export async function connectDaemonClient(
-  descriptor: Pick<DaemonDescriptor, 'endpoint' | 'instanceId' | 'token' | 'protocolVersion'>,
+  descriptor: Pick<DaemonDescriptor, 'endpoint' | 'instanceId' | 'protocolVersion'> & {
+    readonly token?: string;
+    readonly controlToken?: string;
+  },
   clientKind: DaemonClientKind = 'cli',
   options?: { readonly protocolVersion?: number; readonly token?: string; readonly timeoutMs?: number },
 ): Promise<DaemonClient> {
@@ -195,11 +198,15 @@ export async function connectDaemonClient(
     socket.on('data', onData);
     socket.once('error', onError);
     socket.once('close', onClose);
+    const resolvedToken = options?.token
+      ?? ((clientKind === 'control' || clientKind === 'cli') && descriptor.controlToken !== undefined
+        ? descriptor.controlToken
+        : descriptor.token ?? descriptor.controlToken);
     socket.write(`${JSON.stringify({
       kind: 'handshake',
       protocolVersion: options?.protocolVersion ?? descriptor.protocolVersion ?? DAEMON_PROTOCOL_VERSION,
       instanceId: descriptor.instanceId,
-      token: options?.token ?? descriptor.token,
+      token: resolvedToken,
       client: clientKind,
     })}\n`, (err) => {
       if (err && !settled) {
