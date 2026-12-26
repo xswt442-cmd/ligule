@@ -5,21 +5,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createDurableEngine, parkInteraction, settleInteraction } from '../dist/durable/index.js';
+import { reconcileUnknownOutcomesToSessionLogs } from '../dist/durable/recovery-bridge.js';
 import { connectDaemonClient, createDaemonServer } from '../dist/daemon/index.js';
 import { createConfig } from '../dist/config.js';
 import { createHost, hostProviderFromConfig } from '../dist/host/host.js';
+import { HOST_CONNECTION_TRUST } from '../dist/host/types.js';
 import { editTomlValue } from '../dist/kernel/config-edit.js';
 import { resolveModel } from '../dist/kernel/model-services.js';
 import { createPromptAssembly } from '../dist/kernel/prompt.js';
 import { consolidateMemories, forgetMemoryItem, listMemoryItems } from '../dist/memory/consolidate.js';
+import { runMemoryExtractionTask } from '../dist/memory/extract.js';
 import { mountMemoryIndexFragment } from '../dist/memory/prompt-index.js';
 import { redactMemoryText } from '../dist/memory/redact.js';
+import { createMemoryService } from '../dist/memory/service.js';
 import { createGeminiProvider } from '../dist/model/gemini.js';
 import { createResponsesProvider } from '../dist/model/responses.js';
 import { createCompaction } from '../dist/session/compaction.js';
 import { createSessionLog } from '../dist/session/session.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { createCompactTool } from '../dist/tools/compact.js';
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -301,5 +306,264 @@ test('P11 daemon & host: controlToken cannot spoof cli for daemon.stop/workspace
   } finally {
     await server.stop();
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* NTFS */ }
+  }
+});
+
+test('P11 follow-up: controller session.create respects HOST_CONNECTION_TRUST and config-edit preserves trailing comments', async () => {
+  const dir = tempDir('ligule-p11-trust-');
+  const prevHome = process.env.LIGULE_HOME;
+  process.env.LIGULE_HOME = join(dir, 'home');
+  const cfg = createConfig({
+    user: {
+      boundary: dir,
+      workspaceRoot: dir,
+      model: { api: 'messages', baseURL: 'http://127.0.0.1:1', model: 'mock' },
+    },
+  });
+  const provider = hostProviderFromConfig(cfg);
+  const host = createHost({ config: cfg, provider, permissionControl: true });
+  try {
+    const controllerConn = {
+      notify() {},
+      request: async () => ({ decision: 'deny' }),
+      [HOST_CONNECTION_TRUST]: { permissionControl: false },
+    };
+    await assert.rejects(
+      () => host.handle({
+        method: 'session.create',
+        params: {
+          projectRoot: dir,
+          initialPermissionProfile: 'full-access',
+          confirmInitialFullAccess: true,
+        },
+      }, controllerConn),
+      { code: 'permission_control_unavailable' },
+    );
+    await assert.rejects(
+      () => host.handle({
+        method: 'session.create',
+        params: {
+          projectRoot: dir,
+          confirmInitialWorkspaceTrust: true,
+        },
+      }, controllerConn),
+      { code: 'workspace_trust_control_unavailable' },
+    );
+
+    const edited = editTomlValue(
+      '[model]\napi = "messages"\n\n[model.routing.primary]\nprovider = "a"\nmodel = "m1"\n\n[model.routing.memory]\nprovider = "b"\nmodel = "m2"\n\n# keep trailing comment\n',
+      ['model', 'routing'],
+      '{ primary = { provider = "a", model = "m1" } }',
+      true,
+    );
+    assert.match(edited.text, /# keep trailing comment/);
+    assert.equal(edited.text.includes('[model.routing.memory]'), false);
+  } finally {
+    await host.release();
+    if (prevHome === undefined) delete process.env.LIGULE_HOME;
+    else process.env.LIGULE_HOME = prevHome;
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* NTFS */ }
+  }
+});
+
+test('P11 follow-up: durable lease fencing rolls back stale extraction, contention skips running task, and tombstone excludes old source before synthesis', async () => {
+  const db = openSqliteDatabase({ path: ':memory:' });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  const engine1 = createDurableEngine({ db, migrate: false, ownerId: 'owner-1' });
+  const engine2 = createDurableEngine({ db, migrate: false, ownerId: 'owner-2' });
+  const memDir = tempDir('ligule-p11-tombstone-');
+  try {
+    // 1. Stale attempt complete with wrong fence throws durable_task_lease_lost.
+    const sub = engine1.submit({ requestId: 'fence-1', sessionId: 's-fence', kind: 'memory_extract', maxAttempts: 2 });
+    const started = engine1.start(sub.taskId);
+    assert.throws(
+      () => engine2.complete(sub.taskId, { value: 'stale' }, { ownerId: 'owner-other', attempt: started.attempt }),
+      { code: 'durable_task_lease_lost' },
+    );
+    assert.equal(engine1.get(sub.taskId)?.status, 'running');
+
+    // 2. Service contention when task is already running does NOT mutate or fail the winner's task.
+    const cfg = { enabled: true, idleDelayMs: 1000, maxUnusedDays: 30, maxIndexBytes: 4096, extractBatchLimit: 4 };
+    const svc = createMemoryService({ sqlite: db, durable: engine2, config: cfg });
+    const sub2 = engine1.submit({
+      requestId: 'contend-1',
+      sessionId: 's-contend',
+      kind: 'memory_extract',
+      checkpoint: { sessionId: 's-contend', workspaceIdentity: 'ws-c', sourceLastSeq: 1 },
+      maxAttempts: 1,
+    });
+    engine1.start(sub2.taskId);
+    const processed = await svc.runDueExtractions({
+      skipResume: true,
+      readEvents: async () => [{ seq: 0, kind: 'user', text: 'hi' }, { seq: 1, kind: 'turn', status: 'completed' }] as never,
+      isSessionActive: () => false,
+      resolveProvider: () => {
+        throw new Error('should not even be called for non-pending task');
+      },
+    });
+    assert.equal(processed, 0);
+    assert.equal(engine1.get(sub2.taskId)?.status, 'running');
+
+    // 3. Stale extraction attempt whose lease was reclaimed throws and rolls back its memory_extractions insert.
+    const sub3 = engine1.submit({
+      requestId: 'stale-ext-1',
+      sessionId: 's-stale',
+      kind: 'memory_extract',
+      checkpoint: { sessionId: 's-stale', workspaceIdentity: 'ws-c', sourceLastSeq: 1 },
+      maxAttempts: 2,
+    });
+    const staleProvider = {
+      name: 'mock',
+      model: 'mock',
+      withModel: () => staleProvider,
+      withGeneration: () => staleProvider,
+      async *stream() {
+        // Simulate another engine reclaiming and failing the task while this attempt is awaiting the model.
+        engine2.fail(sub3.taskId, { code: 'reclaimed_and_failed' });
+        yield { type: 'text' as const, text: JSON.stringify({ status: 'ok', scope: 'ws-c', slug: 'stale-slug', rawMemory: 'secret old', rolloutSummary: 'old' }) };
+        yield { type: 'finish' as const, reason: 'stop' as const };
+      },
+    };
+    await assert.rejects(
+      () => runMemoryExtractionTask({
+        task: sub3.task,
+        durable: engine1,
+        sqlite: db,
+        config: cfg,
+        provider: staleProvider,
+        events: [{ seq: 0, kind: 'user', text: 'hi' }, { seq: 1, kind: 'turn', status: 'completed' }] as never,
+        isSessionActive: () => false,
+      }),
+      { code: 'durable_task_lease_lost' },
+    );
+    const staleRows = db.prepare('SELECT id FROM memory_extractions WHERE task_id = ?;').all(sub3.taskId);
+    assert.equal(staleRows.length, 0);
+
+    // 4. Tombstone excludes old forgotten extraction BEFORE grouping so a fresh extraction on same scope/slug cannot resurrect it.
+    const t0 = Date.now() - 10_000;
+    db.prepare(`
+      INSERT INTO memory_extractions (id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope, source_last_seq, created_at, updated_at)
+      VALUES ('old-ext', 's1', 'ws-t', 'succeeded', 'OLD FORGOTTEN CONTENT', 'old sum', 'shared-slug', 'ws-t', 1, ?, ?);
+    `).run(t0, t0);
+    await consolidateMemories({ db, config: cfg, memoriesDir: memDir, now: t0 + 1000 });
+    assert.equal(listMemoryItems(db, { scope: 'ws-t' }).some((i) => i.body.includes('OLD FORGOTTEN CONTENT')), true);
+    await forgetMemoryItem({ db, memoriesDir: memDir, scope: 'ws-t', slug: 'shared-slug' });
+
+    const tNew = Date.now() + 5_000;
+    db.prepare(`
+      INSERT INTO memory_extractions (id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope, source_last_seq, created_at, updated_at)
+      VALUES ('new-ext', 's2', 'ws-t', 'succeeded', 'FRESH NEW CONTENT', 'new sum', 'shared-slug', 'ws-t', 1, ?, ?);
+    `).run(tNew, tNew);
+    await consolidateMemories({ db, config: cfg, memoriesDir: memDir, now: tNew });
+    const after = listMemoryItems(db, { scope: 'ws-t' }).find((i) => i.slug === 'shared-slug');
+    assert.ok(after);
+    assert.equal(after.body.includes('FRESH NEW CONTENT'), true);
+    assert.equal(after.body.includes('OLD FORGOTTEN CONTENT'), false);
+    assert.deepEqual(after.sourceExtractionIds, ['new-ext']);
+  } finally {
+    engine1.close();
+    engine2.close();
+    db.close();
+    rmSync(memDir, { recursive: true, force: true });
+  }
+});
+
+test('P11 follow-up: recovery-bridge isolates session_locked, compact search shows nextCursor on hit limit, and auto-merge suppresses non-shrinking retries', async () => {
+  const dir = tempDir('ligule-p11-misc-');
+  const db = openSqliteDatabase({ path: ':memory:' });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  const engine = createDurableEngine({ db, migrate: false });
+  try {
+    // 1. session_locked task is deferred without blocking other sessions.
+    const lockedLog = createSessionLog({ directory: dir, id: 's-locked' });
+    await lockedLog.acquire();
+    await lockedLog.append({ kind: 'user', text: 'locked' });
+    const freeLog = createSessionLog({ directory: dir, id: 's-free' });
+    await freeLog.acquire();
+    await freeLog.append({ kind: 'user', text: 'free' });
+    await freeLog.close();
+
+    const tLocked = engine.submit({ requestId: 'rec-l', sessionId: 's-locked', kind: 'subrun', sideEffectClass: 'external_side_effect', sessionDir: dir });
+    engine.start(tLocked.taskId);
+    engine.markDispatched(tLocked.taskId);
+    const tFree = engine.submit({ requestId: 'rec-f', sessionId: 's-free', kind: 'subrun', sideEffectClass: 'external_side_effect', sessionDir: dir });
+    engine.start(tFree.taskId);
+    engine.markDispatched(tFree.taskId);
+
+    const outcomes = await reconcileUnknownOutcomesToSessionLogs({
+      engine,
+      resumeReport: { requeuedTaskIds: [], unknownOutcomeTaskIds: [tLocked.taskId, tFree.taskId], failedMaxAttemptTaskIds: [], timedOutSignalTaskIds: [], wokenTaskIds: [] },
+      resolveSessionDirectory: () => dir,
+    });
+    assert.equal(outcomes.find((o) => o.taskId === tLocked.taskId)?.deferred, true);
+    assert.equal(outcomes.find((o) => o.taskId === tFree.taskId)?.written, true);
+    await lockedLog.close();
+
+    // 2. compact search shows nextCursor when hit limit is reached even with incomplete=false.
+    const sLog = createSessionLog({ directory: dir, id: 's-search' });
+    await sLog.acquire();
+    await sLog.append({ kind: 'user', text: 'needle one' });
+    await sLog.append({ kind: 'assistant', text: 'needle two', toolCalls: [] });
+    await sLog.close();
+    let mergeCalls = 0;
+    const provider = {
+      name: 'mock',
+      model: 'mock',
+      withModel: () => provider,
+      withGeneration: () => provider,
+      async *stream() {
+        mergeCalls += 1;
+        yield { type: 'text' as const, text: 'A much longer summary text that will never shrink the tiny blocks it tries to merge together '.repeat(4) };
+        yield { type: 'finish' as const, reason: 'stop' as const };
+      },
+    };
+    const comp = createCompaction({
+      directory: dir,
+      id: 's-search',
+      provider,
+      session: createSessionLog({ directory: dir, id: 's-search' }),
+      limits: { contextTokens: 4000, compactThresholdRatio: 0.75, compactRetainRatio: 0.25, resultBytes: 4096 },
+      minOldGenBlocks: 2,
+    });
+    const tool = createCompactTool({
+      compaction: () => comp,
+      session: createSessionLog({ directory: dir, id: 's-search' }),
+      directory: dir,
+      id: 's-search',
+    });
+    const searchOut = await tool.run({ action: 'search', query: 'needle', limit: 1 }, { config: {} });
+    assert.match(searchOut.text, /cursor=1/);
+
+    // 3. Auto-merge suppresses repeated calls when blocks do not shrink.
+    const mLog = createSessionLog({ directory: dir, id: 's-merge' });
+    await mLog.acquire();
+    await mLog.append({ kind: 'user', text: 'a' });
+    await mLog.append({ kind: 'assistant', text: 'b', toolCalls: [] });
+    await mLog.append({ kind: 'turn', status: 'completed' });
+    await mLog.append({ kind: 'user', text: 'c' });
+    await mLog.append({ kind: 'assistant', text: 'd', toolCalls: [] });
+    await mLog.append({ kind: 'turn', status: 'completed' });
+    await mLog.append({ kind: 'user', text: 'tail' });
+    await mLog.close();
+    const compMerge = createCompaction({
+      directory: dir,
+      id: 's-merge',
+      provider,
+      session: createSessionLog({ directory: dir, id: 's-merge' }),
+      limits: { contextTokens: 4000, compactThresholdRatio: 0.75, compactRetainRatio: 0.25, resultBytes: 4096 },
+      minOldGenBlocks: 2,
+      promotionThreshold: 1,
+    });
+    await compMerge.compactRange({ fromSeq: 0, toSeq: 1, summary: 's1' });
+    await compMerge.compactRange({ fromSeq: 3, toSeq: 4, summary: 's2' });
+    await compMerge.advanceSurvival();
+    assert.equal(await compMerge.mergeOldBlocks(), null);
+    assert.equal(mergeCalls, 1);
+    assert.equal(await compMerge.mergeOldBlocks(), null);
+    assert.equal(mergeCalls, 1);
+  } finally {
+    engine.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
