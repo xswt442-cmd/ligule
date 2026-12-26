@@ -23,7 +23,7 @@ function mergeProvisionalChannel(provisional: string, current: string): string {
       return provisional + current.slice(k);
     }
   }
-  return provisional;
+  return provisional + current;
 }
 
 const EMPTY_STREAM: SessionStream = { text: '', reasoning: '' };

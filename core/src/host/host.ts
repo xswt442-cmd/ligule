@@ -1871,43 +1871,37 @@ export function createHost({
         () => state.taskBudget,
       );
       if (role === 'reviewer') {
-        const wrapReviewerProvider = (activeGen?: HostGenerationOptions): HostProvider => {
-          const slotForGen = activeGen === undefined ? wrapped : guardedRoleProvider(role, activeGen, modelOverride);
-          return {
-            ...slotForGen,
-            withGeneration: (extraGen) => wrapReviewerProvider({ ...(gen ?? {}), ...(activeGen ?? {}), ...extraGen }),
-            async *stream(request, options) {
-              const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
-              authorizeRoleModel(configuredModel, role);
-              const entry = resolveCachedEntry();
-              if (entry.inFlight === 0) {
-                entry.inFlight += 1;
-                try {
-                  yield* entry.instance.stream(request, options);
-                } finally {
-                  entry.inFlight -= 1;
-                  if (entry.retired && entry.inFlight === 0) {
-                    entry.instance.close?.();
-                  }
-                }
-                return;
-              }
-              const overflow = resolveHostRoleProvider({ ...state.environment.config, model: configuredModel }, role, gen);
-              const closeOverflow = (): void => {
-                roleProviderClosers.delete(closeOverflow);
-                overflow.close?.();
-              };
-              roleProviderClosers.add(closeOverflow);
+        return {
+          ...wrapped,
+          withGeneration: (extraGen) => guardedRoleProvider(role, { ...(gen ?? {}), ...extraGen }, modelOverride),
+          async *stream(request, options) {
+            const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+            authorizeRoleModel(configuredModel, role);
+            const entry = resolveCachedEntry();
+            if (entry.inFlight === 0) {
+              entry.inFlight += 1;
               try {
-                yield* overflow.stream(request, options);
+                yield* entry.instance.stream(request, options);
               } finally {
-                closeOverflow();
+                entry.inFlight -= 1;
+                if (entry.retired && entry.inFlight === 0) entry.instance.close?.();
               }
-            },
-            close: activeGen === undefined ? closeCached : () => slotForGen.close?.(),
-          };
+              return;
+            }
+            const overflow = resolveHostRoleProvider({ ...state.environment.config, model: configuredModel }, role, gen);
+            const closeOverflow = (): void => {
+              roleProviderClosers.delete(closeOverflow);
+              overflow.close?.();
+            };
+            roleProviderClosers.add(closeOverflow);
+            try {
+              yield* overflow.stream(request, options);
+            } finally {
+              closeOverflow();
+            }
+          },
+          close: closeCached,
         };
-        return wrapReviewerProvider();
       }
       return { ...wrapped, close: closeCached };
     };
