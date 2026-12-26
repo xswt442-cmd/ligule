@@ -55,11 +55,12 @@ interface SessionPluginContext {
   readonly sqlite?: SqliteDatabase;
   readonly cacheHealth?: () => CacheHealthSummary;
   readonly memoryConfig?: MemoryConfig;
+  currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, currentPermission,
 }: SessionPluginContext) {
   return loadAssembly(kernel, [
     ...base, mcp, createTodoWritePlugin({ session }),
@@ -77,7 +78,17 @@ export function assembleSessionPlugins({
       ...(cacheHealth === undefined ? {} : { cacheHealth }),
     }),
     ...(memoryConfig?.enabled === true && sqlite !== undefined
-      ? [createMemoryPlugin({ config: memoryConfig, sqlite, workspaceIdentity: workspaceIdentity(projectRoot) })]
+      ? [createMemoryPlugin({
+          config: memoryConfig,
+          sqlite,
+          workspaceIdentity: workspaceIdentity(projectRoot),
+          currentPermission: () => {
+            if (currentPermission === undefined) {
+              throw new KernelError('permission_context_missing', { detail: 'memory tool requires active session permission' });
+            }
+            return currentPermission();
+          },
+        })]
       : []),
     ...(customTool === undefined ? [] : [customTool]),
     subagents,

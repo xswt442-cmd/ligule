@@ -6,6 +6,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { KernelError } from '../kernel/error.js';
+import { permissionDenial, type PermissionContext } from '../kernel/permission.js';
 import type { MemoryConfig } from '../memory/config.js';
 import {
   defaultMemoriesRoot,
@@ -23,6 +24,7 @@ export interface MemoryToolDeps {
   readonly sqlite?: SqliteDatabase;
   readonly workspaceIdentity: string;
   readonly memoriesDir?: string;
+  readonly currentPermission: () => PermissionContext;
 }
 
 export function createMemoryTool(deps: MemoryToolDeps) {
@@ -75,6 +77,11 @@ export function createMemoryTool(deps: MemoryToolDeps) {
       }
 
       const scope = typeof args.scope === 'string' && args.scope.trim() !== '' ? args.scope.trim() : deps.workspaceIdentity;
+      if (scope !== deps.workspaceIdentity && scope !== 'global') {
+        throw new KernelError('memory_scope_forbidden', {
+          detail: `scope "${scope}" is outside this session workspace and global scope`,
+        });
+      }
       const slug = typeof args.slug === 'string' ? args.slug.trim() : '';
       if (slug === '') {
         throw new KernelError('memory_slug_required', { detail: `action "${action}" requires slug` });
@@ -86,6 +93,11 @@ export function createMemoryTool(deps: MemoryToolDeps) {
         return {
           text: `# ${item.title} (${item.scope}/${item.slug})\npinned: ${item.pinned}\nusage_count: ${item.usageCount}\n\n${item.body}`,
         };
+      }
+
+      const writeDenial = permissionDenial(deps.currentPermission(), 'write');
+      if (writeDenial !== undefined) {
+        throw new KernelError(writeDenial.code, { detail: writeDenial.reason });
       }
 
       if (action === 'pin') {

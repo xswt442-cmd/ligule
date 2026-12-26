@@ -4,6 +4,7 @@
  * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { KernelError } from '../errors.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 
 export const CACHE_ATTRIBUTIONS = [
@@ -139,10 +140,15 @@ interface RawLedgerRow {
   created_at: number;
 }
 
+function assertValidAttribution(value: string): CacheAttribution {
+  if (!(CACHE_ATTRIBUTIONS as readonly string[]).includes(value)) {
+    throw new KernelError('cache_ledger_invalid', { detail: `unknown cache attribution: ${value}` });
+  }
+  return value as CacheAttribution;
+}
+
 function toLedgerRow(raw: RawLedgerRow): CacheLedgerRow {
-  const attribution = (CACHE_ATTRIBUTIONS as readonly string[]).includes(raw.attribution)
-    ? raw.attribution as CacheAttribution
-    : 'unreported';
+  const attribution = assertValidAttribution(raw.attribution);
   return {
     id: raw.id,
     sessionId: raw.session_id,
@@ -264,9 +270,7 @@ export function summarizeCacheHealth(db: SqliteDatabase, sessionId: string): Cac
     inputTokens: row.input_tokens,
     hitInputTokens: row.hit_input_tokens,
     hitRate: row.hit_rate,
-    attribution: (CACHE_ATTRIBUTIONS as readonly string[]).includes(row.attribution)
-      ? row.attribution as CacheAttribution
-      : 'unreported',
+    attribution: assertValidAttribution(row.attribution),
   })));
 }
 

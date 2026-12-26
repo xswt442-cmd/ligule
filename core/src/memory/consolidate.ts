@@ -170,13 +170,21 @@ interface RawMemoryItemRow {
 }
 
 function toItemRecord(row: RawMemoryItemRow): MemoryItemRecord {
-  let sourceIds: string[] = [];
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(row.source_extraction_ids_json);
-    if (Array.isArray(parsed)) sourceIds = parsed.filter((id): id is string => typeof id === 'string');
-  } catch {
-    sourceIds = [];
+    parsed = JSON.parse(row.source_extraction_ids_json);
+  } catch (cause) {
+    throw new KernelError('memory_record_corrupt', {
+      cause,
+      detail: `memory item ${row.scope}/${row.slug} has invalid source_extraction_ids_json`,
+    });
   }
+  if (!Array.isArray(parsed) || !parsed.every((id): id is string => typeof id === 'string')) {
+    throw new KernelError('memory_record_corrupt', {
+      detail: `memory item ${row.scope}/${row.slug} source_extraction_ids_json must be a string array`,
+    });
+  }
+  const sourceIds = parsed;
   return {
     id: row.id,
     scope: row.scope,
@@ -389,40 +397,67 @@ export async function consolidateMemories(options: {
         };
         const collected = [];
         let output = '';
+        let finishReason: string | undefined;
         for await (const event of options.provider.stream(req)) {
           collected.push(event);
           if (event.type === 'text') output += event.text;
+          if (event.type === 'tool-call') {
+            throw new KernelError('provider_tool_call_invalid', { detail: 'memory consolidation cannot call tools' });
+          }
+          if (event.type === 'finish') finishReason = event.reason;
         }
         const usage = usageEvent(req, collected, 'memory', { unknownWhenUnreported: true, source: 'summary' });
         if (usage !== null && options.onUsage !== undefined) await options.onUsage(usage);
-        try {
-          const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(output.trim());
-          const parsed = JSON.parse((fenced?.[1] ?? output).trim()) as { items?: unknown };
-          if (Array.isArray(parsed.items)) {
-            const refined: CandidateDraft[] = [];
-            for (const entry of parsed.items) {
-              if (typeof entry !== 'object' || entry === null) continue;
-              const rec = entry as Record<string, unknown>;
-              if (typeof rec.scope !== 'string' || typeof rec.slug !== 'string' || typeof rec.body !== 'string') continue;
-              refined.push({
-                scope: rec.scope.trim() || 'global',
-                slug: safePathSegment(rec.slug).toLowerCase(),
-                title: redactMemoryText(typeof rec.title === 'string' && rec.title.trim() !== '' ? rec.title.trim() : rec.slug).text,
-                summary: redactMemoryText(typeof rec.summary === 'string' && rec.summary.trim() !== '' ? rec.summary.trim() : rec.body.slice(0, 160)).text,
-                body: redactMemoryText(rec.body).text,
-                sourceExtractionIds: Array.isArray(rec.sourceExtractionIds)
-                  ? rec.sourceExtractionIds.filter((id): id is string => typeof id === 'string')
-                  : [],
-              });
-            }
-            if (refined.length > 0) {
-              drafts.length = 0;
-              drafts.push(...refined);
-            }
-          }
-        } catch {
-          // If the optional consolidation refinement reply is malformed JSON, keep deterministic redacted drafts.
+        if (finishReason === undefined) {
+          throw new KernelError('provider_stream_incomplete', { detail: 'memory consolidation stream ended without finish' });
         }
+        if (finishReason === 'length' || finishReason === 'max_tokens') {
+          throw new KernelError('provider_output_exhausted', { detail: 'memory consolidation output was truncated' });
+        }
+        if (finishReason !== 'stop') {
+          throw new KernelError('provider_finish_reason_invalid', { detail: `unexpected finish reason: ${finishReason}` });
+        }
+        const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(output.trim());
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse((fenced?.[1] ?? output).trim());
+        } catch (cause) {
+          throw new KernelError('memory_consolidation_invalid', {
+            cause,
+            detail: 'memory consolidation output is not valid JSON',
+          });
+        }
+        if (typeof parsed !== 'object' || parsed === null || !Array.isArray((parsed as { items?: unknown }).items)) {
+          throw new KernelError('memory_consolidation_invalid', {
+            detail: 'memory consolidation output must contain an items array',
+          });
+        }
+        const refined: CandidateDraft[] = [];
+        for (const entry of (parsed as { items: unknown[] }).items) {
+          if (typeof entry !== 'object' || entry === null) {
+            throw new KernelError('memory_consolidation_invalid', { detail: 'memory consolidation item must be an object' });
+          }
+          const rec = entry as Record<string, unknown>;
+          if (typeof rec.scope !== 'string' || rec.scope.trim() === ''
+            || typeof rec.slug !== 'string' || rec.slug.trim() === ''
+            || typeof rec.body !== 'string' || rec.body.trim() === '') {
+            throw new KernelError('memory_consolidation_invalid', {
+              detail: 'memory consolidation item requires non-empty scope, slug, and body',
+            });
+          }
+          refined.push({
+            scope: rec.scope.trim(),
+            slug: safePathSegment(rec.slug).toLowerCase(),
+            title: redactMemoryText(typeof rec.title === 'string' && rec.title.trim() !== '' ? rec.title.trim() : rec.slug).text,
+            summary: redactMemoryText(typeof rec.summary === 'string' && rec.summary.trim() !== '' ? rec.summary.trim() : rec.body.slice(0, 160)).text,
+            body: redactMemoryText(rec.body).text,
+            sourceExtractionIds: Array.isArray(rec.sourceExtractionIds)
+              ? rec.sourceExtractionIds.filter((id): id is string => typeof id === 'string')
+              : [],
+          });
+        }
+        drafts.length = 0;
+        drafts.push(...refined);
       }
 
       const prunedCount = options.db.transaction((tx) => {

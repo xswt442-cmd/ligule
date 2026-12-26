@@ -1995,6 +1995,7 @@ export function createHost({
       compaction: () => state.compaction ?? null,
       ...(sqlite === undefined ? {} : { sqlite }),
       memoryConfig: memoryConfigOf(config),
+      currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,
         totalInputTokens: 0,
@@ -2272,22 +2273,13 @@ export function createHost({
                   }, summary, evidenceOptions);
               const receipt = await publishRunResult(session.directory, workspaceIdentity(state.environment.projectRoot), state.id, runId, result);
               if (status === 'completed' && memoryService.enabled && typeof memoryService.scheduleExtraction === 'function') {
-                try {
-                  const events = await session.read();
-                  memoryService.scheduleExtraction({
-                    sessionId: state.id,
-                    workspaceIdentity: workspaceIdentity(state.environment.projectRoot),
-                    events,
-                    isOperationSession: state.operationOnly === true,
-                  });
-                } catch (memoryError) {
-                  try {
-                    logger?.log?.('failed to schedule memory extraction', {
-                      sessionId: state.id,
-                      error: memoryError instanceof Error ? memoryError.message : String(memoryError),
-                    });
-                  } catch { /* Logging failure must not mask the completed run result. */ }
-                }
+                const events = await session.read();
+                memoryService.scheduleExtraction({
+                  sessionId: state.id,
+                  workspaceIdentity: workspaceIdentity(state.environment.projectRoot),
+                  events,
+                  isOperationSession: state.operationOnly === true,
+                });
               }
               return receipt;
             },
@@ -3353,16 +3345,21 @@ export function createHost({
         case 'memory.consolidate': {
           const cfg = memoryConfigOf(config);
           if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
-          let providerForConsolidate: HostProvider | undefined;
-          try {
-            providerForConsolidate = resolveHostRoleProvider(config, 'memory');
-          } catch {
-            providerForConsolidate = undefined;
+          const providerForConsolidate = resolveHostRoleProvider(config, 'memory');
+          if (providerForConsolidate.pending) {
+            throw new KernelError('host_model_config_missing', { detail: 'memory consolidation model provider is pending' });
           }
           return await consolidateMemories({
             db: sqlite,
             config: cfg,
-            ...(providerForConsolidate === undefined || providerForConsolidate.pending ? {} : { provider: providerForConsolidate }),
+            provider: providerForConsolidate,
+            onUsage: async (usage) => {
+              logger?.log?.('memory consolidation usage', {
+                purpose: usage.purpose,
+                input: usage.input,
+                output: usage.output,
+              });
+            },
           });
         }
         case 'status.get': {

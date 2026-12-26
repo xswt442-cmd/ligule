@@ -255,14 +255,36 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
     messages: [{ role: 'user' as const, text: excerpt }],
   };
   const collected: ProviderEvent[] = [];
+  let finish: Extract<ProviderEvent, { type: 'finish' }> | undefined;
+  let usageToReport: ReturnType<typeof usageEvent> = null;
+  const emitUsageSafely = async (usage: ReturnType<typeof usageEvent>): Promise<void> => {
+    if (usage === null || input.onUsage === undefined) return;
+    try {
+      await input.onUsage(usage);
+    } catch {
+      // Usage reporting runs only after Durable state has settled so a sink error cannot stall the task in `running`.
+    }
+  };
   try {
     let text = '';
     for await (const event of input.provider.stream(request)) {
       collected.push(event);
       if (event.type === 'text') text += event.text;
+      if (event.type === 'tool-call') {
+        throw new KernelError('provider_tool_call_invalid', { detail: 'memory extraction cannot call tools' });
+      }
+      if (event.type === 'finish') finish = event;
     }
-    const usage = usageEvent(request, collected, 'memory', { unknownWhenUnreported: true, source: 'summary' });
-    if (usage !== null && input.onUsage !== undefined) await input.onUsage(usage);
+    usageToReport = usageEvent(request, collected, 'memory', { unknownWhenUnreported: true, source: 'summary' });
+    if (finish === undefined) {
+      throw new KernelError('provider_stream_incomplete', { detail: 'memory extraction stream ended without finish' });
+    }
+    if (finish.reason === 'length' || finish.reason === 'max_tokens') {
+      throw new KernelError('provider_output_exhausted', { detail: 'memory extraction output was truncated' });
+    }
+    if (finish.reason !== 'stop') {
+      throw new KernelError('provider_finish_reason_invalid', { detail: `unexpected finish reason: ${finish.reason}` });
+    }
 
     const parsed = parseExtractionJson(text);
     const extractionId = randomUUID();
@@ -275,6 +297,7 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
         ) VALUES (?, ?, ?, 'succeeded_no_output', NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?);
       `).run(extractionId, sessionId, workspaceIdentity, scope, started.attempt, sourceLastSeq, now, now);
       input.durable.complete(started.id, { value: { extractionId, status: 'succeeded_no_output' } });
+      await emitUsageSafely(usageToReport);
       return { status: 'succeeded_no_output', extractionId };
     }
 
@@ -288,12 +311,12 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
       ) VALUES (?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, NULL, ?, ?, ?);
     `).run(extractionId, sessionId, workspaceIdentity, safeRawMemory, safeRolloutSummary, safeSlug, scope, started.attempt, sourceLastSeq, now, now);
     input.durable.complete(started.id, { value: { extractionId, status: 'succeeded' } });
+    await emitUsageSafely(usageToReport);
     return { status: 'succeeded', extractionId };
   } catch (error) {
-    const usage = usageEvent(request, collected, 'memory', { unknownWhenUnreported: true, source: 'summary' });
-    if (usage !== null && input.onUsage !== undefined) await input.onUsage(usage);
-
-    const message = error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500);
+    usageToReport = usageEvent(request, collected, 'memory', { unknownWhenUnreported: true, source: 'summary' });
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = redactMemoryText(rawMessage).text.slice(0, 500);
     const failedId = randomUUID();
     input.sqlite.prepare(`
       INSERT INTO memory_extractions (
@@ -305,9 +328,11 @@ export async function runMemoryExtractionTask(input: RunMemoryExtractionInput): 
     if (started.attempt < started.maxAttempts) {
       const backoffMs = Math.min(300_000, 1_000 * 2 ** started.attempt);
       input.durable.sleepUntil(started.id, now + backoffMs, 'ready_to_extract', checkpoint);
+      await emitUsageSafely(usageToReport);
       return { status: 'retrying', error: message };
     }
     input.durable.fail(started.id, { code: 'memory_extract_failed', detail: message });
+    await emitUsageSafely(usageToReport);
     return { status: 'failed', error: message };
   }
 }
