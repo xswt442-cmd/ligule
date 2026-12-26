@@ -280,6 +280,13 @@ CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面�
 - Durable 任务状态机（`core/src/durable/`）：支持单事务阶段检查点、幂等提交、可注入时钟休眠与外部信号等待，以及父子任务级联取消。已派发且结果未知的外部副作用工具不会自动重放，重启后收敛为 `tool_outcome_unknown`。
 - 常驻 Daemon（`core/src/daemon/`）：支持 Windows 命名管道与 POSIX Unix Domain Socket，区分 `token` 与 `controlToken` 认证角色，提供 `session.attach`、`session.replay` 与 `session.detach` 游标回放与多端审批互斥收口。
 
+`v0.1.6` 在此基础上新增以下标注 `@experimental` 的功能：
+
+- 现代模型协议与角色路由（`core/src/model/responses.ts`、`core/src/model/gemini.ts`、`core/src/kernel/model-services.ts`）：`ModelService.api` 扩展为 `'messages' | 'chat-completions' | 'responses' | 'gemini'`，Responses 支持 HTTP SSE/JSON 与 Node.js 24 原生 `WebSocket`（`responsesWebSocket = true`），Gemini 调用 `v1beta` 并通过 `x-goog-api-key` 请求头鉴权而不把密钥写入 URL 查询参数。`[model.routing]` 支持五角色路由（`primary`、`compaction`、`memory`、`subagent`、`reviewer`），加载时严格校验，受 Grant `outputTokensCeiling` 封顶约束并按五类用途分账。
+- Prefix-Cache 守护与 SQLite v2 缓存账本（`core/src/storage/migrations.ts`、`core/src/session/cache-ledger.ts`）：迁移 `v016_cache_and_memory` 新增 `cache_ledger`、`memory_extractions`、`memory_items` 三张表，Messages 在 `PROMPT_BOUNDARY` 前的静态前缀与最后一个工具定义附加 `cache_control: { type: 'ephemeral' }` 断点，Chat Completions 与 Responses 透传会话级 `prompt_cache_key`。每次请求写入确定性失效归因（`initial`、`healthy`、`model_changed`、`prefix_changed`、`tools_changed`、`history_rewritten`、`upstream_miss`、`unreported`），并通过 `usage.diagnostics` 输出 `cacheHealth` 摘要。
+- 分代可逆压缩（`core/src/session/checkpoint.ts`、`core/src/session/compaction.ts`、`core/src/tools/compact.ts`）：Checkpoint 格式升至 v3（无损兼容 v1/v2），新增 `tier`、`generation`、`topic`、`survivedCount`、`active` 与 `parentBlockIds`。消息使用由 Session `seq` 派生的稳定短引用 `mNNNN`，支持任意不相邻已完成区间折叠、存活晋升 `young → old`、相邻 `old` 块批合并、按需解压及跨摘要/原文检索。
+- 两阶段跨会话记忆（`core/src/memory/`、`core/src/tools/memory.ts`）：默认关闭（`[memory].enabled = false`），不可信项目配置层无法启用；Phase 1 在根会话空闲后通过幂等 `memory_extract` Durable 任务抽取经验，经 fail-closed 脱敏后写入 `memory_extractions`。Phase 2 在 `dataRoot()/memories/.consolidate.lock` 锁保护下完成巩固与衰减清理（保留 `pinned` 条目），输出 Markdown 与独立本地 `.git` 基线（不触碰用户项目仓库），在 `PROMPT_BOUNDARY` 之后挂载有界动态索引，并提供 `memory` 工具、`memory.list`/`memory.forget`/`memory.consolidate` Host 方法与 `ligule memory` CLI 子命令。
+
 ## 相关文档
 
 [术语表](GLOSSARY.zh-CN.md)定义项目用语，[贡献指南](../../.github/CONTRIBUTING.md)与[测试说明](TESTING.zh-CN.md)列出开发命令和检查范围，[使用手册](../guide.zh-CN.md)说明 CLI、TUI 和 Desktop 的用户操作。
