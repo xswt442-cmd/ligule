@@ -28,6 +28,9 @@ import { listSessions, listWorkspaceSessions, sessionDirectory } from '../sessio
 import { readSessionRecord } from '../session/record.js';
 import { createSessionLog } from '../session/session.js';
 import { createSqliteSessionBridge } from '../session/sqlite-bridge.js';
+import { createMemoryService } from '../memory/service.js';
+import type { DurableEngine } from '../durable/engine.js';
+import type { MemoryConfig } from '../memory/config.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { RuntimeContainer } from './container.js';
 import {
@@ -283,6 +286,9 @@ export interface DefaultRuntimeServiceOverrides {
   readonly memory?: MemoryService;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
+  readonly durable?: DurableEngine;
+  readonly memoryConfig?: MemoryConfig;
+  readonly config?: ConfigSnapshot;
   /** Skip tokens already registered on the container or an ancestor scope. */
   readonly skipExisting?: boolean;
 }
@@ -311,7 +317,18 @@ export function registerDefaultRuntimeServices(
     register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService());
     register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite));
     register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService());
-    register(MEMORY_SERVICE, overrides.memory ?? createDisabledMemoryService());
+    const resolvedModelService = overrides.model ?? createDefaultModelService();
+    register(
+      MEMORY_SERVICE,
+      overrides.memory ?? createMemoryService({
+        ...(overrides.memoryConfig === undefined ? {} : { config: overrides.memoryConfig }),
+        ...(overrides.sqlite === undefined ? {} : { sqlite: overrides.sqlite }),
+        ...(overrides.durable === undefined ? {} : { durable: overrides.durable }),
+        ...(overrides.config === undefined ? {} : {
+          resolveProvider: () => resolvedModelService.resolveRoleProvider(overrides.config!, 'memory'),
+        }),
+      }),
+    );
   } catch (error) {
     const cleanupErrors: unknown[] = [];
     while (disposers.length > 0) {

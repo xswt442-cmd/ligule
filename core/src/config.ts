@@ -125,6 +125,17 @@ export function createConfig(layers: unknown): ConfigSnapshot {
     if (semantics === undefined) delete snapshot.policy.semantics;
     else snapshot.policy.semantics = semantics;
   }
+  // 不可信的项目配置层不得开启长期记忆抽取；只能维持关闭或收紧。
+  if (isPlainObject(snapshot.memory) && snapshot.memory.enabled === true) {
+    let trustedEnabled = false;
+    for (const name of ['user', 'flag', 'managed'] as const) {
+      const layer = layers[name];
+      if (isPlainObject(layer) && isPlainObject(layer.memory) && typeof layer.memory.enabled === 'boolean') {
+        trustedEnabled = layer.memory.enabled;
+      }
+    }
+    if (!trustedEnabled) snapshot.memory.enabled = false;
+  }
   deepFreeze(snapshot);
   return snapshot;
 }

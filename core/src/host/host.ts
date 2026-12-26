@@ -7,6 +7,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../kernel/error.js';
 import { SETTLE_GRACE_MS, settleWithin } from '../kernel/settle.js';
+import { memoryConfigOf, type ExtendedMemoryService } from '../memory/index.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
 import {
@@ -409,6 +410,9 @@ export function createHost({
       discoverModels,
     },
     ...(sqlite === undefined ? {} : { sqlite }),
+    ...(durable === undefined ? {} : { durable }),
+    config,
+    memoryConfig: memoryConfigOf(config),
   });
   const modelService = runtime.resolve(MODEL_SERVICE);
   const fsService = runtime.resolve(FS_SERVICE);
@@ -416,8 +420,7 @@ export function createHost({
   const sandboxService = runtime.resolve(SANDBOX_SERVICE);
   const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
-  // Reserved for cross-session memory pipeline (v0.1.6+).
-  void runtime.resolve(MEMORY_SERVICE);
+  const memoryService = runtime.resolve(MEMORY_SERVICE) as ExtendedMemoryService;
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
   const resolveHostRoleProvider = (
@@ -2256,7 +2259,26 @@ export function createHost({
                     status: 'invalid', schemaDigest: contract.digest,
                     errors: ['The run ended before a valid structured result was submitted.'],
                   }, summary, evidenceOptions);
-              return await publishRunResult(session.directory, workspaceIdentity(state.environment.projectRoot), state.id, runId, result);
+              const receipt = await publishRunResult(session.directory, workspaceIdentity(state.environment.projectRoot), state.id, runId, result);
+              if (status === 'completed' && memoryService.enabled && typeof memoryService.scheduleExtraction === 'function') {
+                try {
+                  const events = await session.read();
+                  memoryService.scheduleExtraction({
+                    sessionId: state.id,
+                    workspaceIdentity: workspaceIdentity(state.environment.projectRoot),
+                    events,
+                    isOperationSession: state.operationOnly === true,
+                  });
+                } catch (memoryError) {
+                  try {
+                    logger?.log?.('failed to schedule memory extraction', {
+                      sessionId: state.id,
+                      error: memoryError instanceof Error ? memoryError.message : String(memoryError),
+                    });
+                  } catch { /* Logging failure must not mask the completed run result. */ }
+                }
+              }
+              return receipt;
             },
           }),
           onProgress: options.onProgress,
