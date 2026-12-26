@@ -39,6 +39,8 @@ export interface SqliteSessionBridgeOptions {
   readonly db: SqliteDatabase;
   /** Run migrations automatically when writable. Defaults to true. */
   readonly migrate?: boolean;
+  /** Optional hook called when background summary-to-SQLite sync fails (e.g., write lock timeout). */
+  readonly onSyncError?: (error: unknown) => void;
 }
 
 /**
@@ -264,35 +266,44 @@ export function createSqliteSessionBridge(options: SqliteSessionBridgeOptions): 
   async function syncSummariesToSqlite(summaries: readonly SessionSummary[], fallbackProjectRoot?: string): Promise<void> {
     if (db.readOnly || summaries.length === 0) return;
     const now = new Date().toISOString();
-    db.transaction((tx) => {
-      for (const summary of summaries) {
-        if (summary.error !== undefined) continue;
-        const root = summary.projectRoot || fallbackProjectRoot || '';
-        const wsId = root === '' ? '' : workspaceIdentity(root);
-        const lastSeq = typeof summary.lastSeq === 'number' ? summary.lastSeq : Math.max(-1, (summary.events ?? 0) - 1);
-        tx.prepare(`
-          INSERT INTO sessions (
-            id, workspace_identity, project_root, title, format_version, created_at, updated_at, last_seq, active_run_state
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
-          ON CONFLICT(id) DO UPDATE SET
-            workspace_identity = CASE WHEN excluded.workspace_identity != '' THEN excluded.workspace_identity ELSE sessions.workspace_identity END,
-            project_root = CASE WHEN excluded.project_root != '' THEN excluded.project_root ELSE sessions.project_root END,
-            title = COALESCE(excluded.title, sessions.title),
-            format_version = MAX(sessions.format_version, excluded.format_version),
-            updated_at = excluded.updated_at,
-            last_seq = MAX(sessions.last_seq, excluded.last_seq);
-        `).run(
-          summary.id,
-          wsId,
-          root,
-          summary.name !== '' ? summary.name : null,
-          summary.formatVersion,
-          summary.createdAt ?? now,
-          summary.updatedAt ?? now,
-          lastSeq,
-        );
+    try {
+      db.transaction((tx) => {
+        for (const summary of summaries) {
+          if (summary.error !== undefined) continue;
+          const root = summary.projectRoot || fallbackProjectRoot || '';
+          const wsId = root === '' ? '' : workspaceIdentity(root);
+          const lastSeq = typeof summary.lastSeq === 'number' ? summary.lastSeq : Math.max(-1, (summary.events ?? 0) - 1);
+          tx.prepare(`
+            INSERT INTO sessions (
+              id, workspace_identity, project_root, title, format_version, created_at, updated_at, last_seq, active_run_state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(id) DO UPDATE SET
+              workspace_identity = CASE WHEN excluded.workspace_identity != '' THEN excluded.workspace_identity ELSE sessions.workspace_identity END,
+              project_root = CASE WHEN excluded.project_root != '' THEN excluded.project_root ELSE sessions.project_root END,
+              title = CASE WHEN excluded.last_seq >= sessions.last_seq THEN COALESCE(excluded.title, sessions.title) ELSE sessions.title END,
+              format_version = MAX(sessions.format_version, excluded.format_version),
+              updated_at = MAX(sessions.updated_at, excluded.updated_at),
+              last_seq = MAX(sessions.last_seq, excluded.last_seq);
+          `).run(
+            summary.id,
+            wsId,
+            root,
+            summary.name !== '' ? summary.name : null,
+            summary.formatVersion,
+            summary.createdAt ?? now,
+            summary.updatedAt ?? now,
+            lastSeq,
+          );
+        }
+      });
+    } catch (error) {
+      if (options.onSyncError !== undefined) {
+        options.onSyncError(error);
+      } else {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`sqlite session summary sync warning: ${message}\n`);
       }
-    });
+    }
   }
 
   return {

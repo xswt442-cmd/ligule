@@ -78,6 +78,11 @@ export interface DurableTaskRecord {
   readonly attempt: number;
   readonly maxAttempts: number;
   readonly outcome: DurableTaskOutcome | null;
+  readonly ownerId?: string | null;
+  readonly ownerPid?: number | null;
+  readonly leaseExpiresAt?: number | null;
+  readonly reconciledAt?: number | null;
+  readonly sessionDir?: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -98,6 +103,7 @@ export interface DurableSubmissionInput {
   readonly sideEffectClass?: SideEffectClass;
   readonly maxAttempts?: number;
   readonly payload?: unknown;
+  readonly sessionDir?: string | null;
 }
 
 /**

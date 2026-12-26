@@ -29,9 +29,14 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     `).run('t-legacy', 'turn', 's-legacy', 'completed', 'done', '{}', 'none', 1000, 1001);
 
     // Upgrade to v2.
-    const v2 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const v2 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS.slice(0, 2));
     assert.equal(v2.currentVersion, 2);
     assert.deepEqual(v2.appliedVersions, [2]);
+
+    // Upgrade to v3.
+    const v3 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    assert.equal(v3.currentVersion, 3);
+    assert.deepEqual(v3.appliedVersions, [3]);
 
     // Existing v1 rows survive untouched.
     const sessionRow = db.prepare('SELECT id, title, last_seq FROM sessions WHERE id = ?;').get('s-legacy') as { id: string; title: string; last_seq: number };

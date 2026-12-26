@@ -171,6 +171,29 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
         ON memory_items (scope, pinned DESC, usage_count DESC, last_used_at DESC);
     `,
   }),
+  Object.freeze({
+    version: 3,
+    name: 'v016_durability_hardening',
+    sql: `
+      ALTER TABLE durable_tasks ADD COLUMN owner_id TEXT;
+      ALTER TABLE durable_tasks ADD COLUMN owner_pid INTEGER;
+      ALTER TABLE durable_tasks ADD COLUMN lease_expires_at INTEGER;
+      ALTER TABLE durable_tasks ADD COLUMN reconciled_at INTEGER;
+      ALTER TABLE durable_tasks ADD COLUMN session_dir TEXT;
+      ALTER TABLE cache_ledger ADD COLUMN history_prefix_hashes_json TEXT;
+      ALTER TABLE memory_extractions ADD COLUMN task_id TEXT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_extractions_task_id
+        ON memory_extractions (task_id) WHERE task_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS memory_tombstones (
+        scope TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        forgotten_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, slug)
+      );
+    `,
+  }),
 ]);
 
 function validateMigrations(migrations: readonly SqliteMigration[]): void {

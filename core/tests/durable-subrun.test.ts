@@ -130,9 +130,14 @@ test('subagent plugin binds durable child tasks, cascades abort on host close wi
 
       const verifyLog = createSessionLog({ directory: sessDir, id: 's-parent' });
       const events = await verifyLog.read();
+      assert.equal(
+        events.some((e) => e.kind === 'tool' && e.callId === 'crashed-sub-1'),
+        false,
+        'recovery must not synthesize an orphan tool event for a subrun without a matching assistant tool call',
+      );
       assert.ok(
-        events.some((e) => e.kind === 'tool' && e.callId === 'crashed-sub-1' && (e.result as { code?: string })?.code === 'tool_outcome_unknown'),
-        'Session JSONL must record explicit tool_outcome_unknown for crashed dispatched subrun',
+        events.some((e) => e.kind === 'subrunRecovered' && (e as { subrunId?: string }).subrunId === 'crashed-sub-1' && (e as { reason?: string }).reason === 'tool_outcome_unknown'),
+        'Session JSONL must record explicit subrunRecovered lifecycle event for crashed dispatched subrun',
       );
     } finally {
       engine2.close();

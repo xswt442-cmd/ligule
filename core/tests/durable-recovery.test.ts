@@ -137,6 +137,7 @@ test('resume recovers pure/idempotent tasks and NEVER replays dispatched externa
     const sessionLog = createSessionLog({ directory: sessDir, id: 's-1' });
     await sessionLog.acquire();
     await sessionLog.append({ kind: 'user', text: 'run external tool' });
+    await sessionLog.append({ kind: 'assistant', text: '', toolCalls: [{ id: 'call-crashed-1', name: 'exec', args: {} }] });
     await sessionLog.close();
 
     const db2 = openSqliteDatabase({ path: dbPath });

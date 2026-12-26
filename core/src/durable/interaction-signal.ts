@@ -46,20 +46,20 @@ export interface SettleInteractionResult {
   readonly taskIds: readonly string[];
 }
 
-const PERMISSION_PROFILE_RANK: Readonly<Record<string, number>> = Object.freeze({
-  'read-only': 0,
-  'workspace-write': 1,
-  'full-access': 2,
-});
+const PERMISSION_PROFILE_RANK = new Map<string, number>([
+  ['read-only', 0],
+  ['workspace-write', 1],
+  ['full-access', 2],
+]);
 
 function exceedsGrantCeiling(ceiling: string | undefined, requestedProfile: unknown): boolean {
   if (ceiling === undefined) return false;
   // Fail-closed: whenever a ceiling is recorded, unknown ceiling or missing/unknown
   // requested profile MUST be rejected rather than silently allowed.
-  const ceilingRank = PERMISSION_PROFILE_RANK[ceiling];
+  const ceilingRank = PERMISSION_PROFILE_RANK.get(ceiling);
   if (ceilingRank === undefined) return true;
   if (typeof requestedProfile !== 'string') return true;
-  const requestedRank = PERMISSION_PROFILE_RANK[requestedProfile];
+  const requestedRank = PERMISSION_PROFILE_RANK.get(requestedProfile);
   if (requestedRank === undefined) return true;
   return requestedRank > ceilingRank;
 }

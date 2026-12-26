@@ -5,6 +5,8 @@
  *
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DurableEngine } from './engine.js';
 import type { DurableResumeSummary } from './types.js';
 import { createSessionLog } from '../session/session.js';
@@ -26,9 +28,10 @@ export interface ReconciledUnknownOutcome {
 }
 
 /**
- * Append explicit `tool_outcome_unknown` tool events into Session JSONL for any
- * `unknownOutcomeTaskIds` reported by `durable.resume()` whose `callId` does not
- * already have a recorded tool result event. Idempotent across repeated calls.
+ * Append explicit `tool_outcome_unknown` events into Session JSONL for any
+ * `unknownOutcomeTaskIds` reported by `durable.resume()` or previously persisted
+ * unreconciled `tool_outcome_unknown` tasks. Idempotent across repeated calls.
+ * Never synthesizes orphan `kind: 'tool'` events when no matching assistant tool call exists.
  *
  * @experimental
  */
@@ -36,9 +39,13 @@ export async function reconcileUnknownOutcomesToSessionLogs(
   options: ReconcileUnknownOutcomesOptions,
 ): Promise<ReconciledUnknownOutcome[]> {
   const results: ReconciledUnknownOutcome[] = [];
-  if (options.resumeReport.unknownOutcomeTaskIds.length === 0) return results;
+  const taskIdSet = new Set<string>(options.resumeReport.unknownOutcomeTaskIds);
+  for (const unreconciled of options.engine.store.listUnreconciledUnknownOutcomes()) {
+    taskIdSet.add(unreconciled.id);
+  }
+  if (taskIdSet.size === 0) return results;
 
-  for (const taskId of options.resumeReport.unknownOutcomeTaskIds) {
+  for (const taskId of taskIdSet) {
     const task = options.engine.get(taskId);
     if (task === undefined) continue;
     const checkpoint = (typeof task.checkpoint === 'object' && task.checkpoint !== null && !Array.isArray(task.checkpoint)
@@ -52,8 +59,9 @@ export async function reconcileUnknownOutcomesToSessionLogs(
     const tool = typeof checkpoint.tool === 'string' && checkpoint.tool !== ''
       ? checkpoint.tool
       : task.kind;
-    const directory = await options.resolveSessionDirectory(task.ownerSessionId);
-    if (directory === undefined) {
+    const persistedDir = typeof task.sessionDir === 'string' && task.sessionDir !== '' ? task.sessionDir : undefined;
+    const directory = persistedDir ?? await options.resolveSessionDirectory(task.ownerSessionId);
+    if (directory === undefined || !existsSync(join(directory, `${task.ownerSessionId}.jsonl`))) {
       results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false });
       continue;
     }
@@ -62,25 +70,56 @@ export async function reconcileUnknownOutcomesToSessionLogs(
     await log.acquire();
     try {
       const events = await log.read();
-      const alreadyRecorded = events.some((event) => event.kind === 'tool' && event.callId === callId);
-      if (alreadyRecorded) {
-        results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false });
-        continue;
+      const hasMatchingToolCall = task.kind !== 'subrun' && events.some((event) => (
+        event.kind === 'assistant'
+        && Array.isArray(event.toolCalls)
+        && event.toolCalls.some((call) => typeof call === 'object' && call !== null && (call as { id?: unknown }).id === callId)
+      ));
+
+      if (hasMatchingToolCall) {
+        const alreadyRecorded = events.some((event) => event.kind === 'tool' && event.callId === callId);
+        if (alreadyRecorded) {
+          options.engine.store.markReconciled(taskId, options.engine.clock.now());
+          results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false });
+          continue;
+        }
+        await log.append({
+          kind: 'tool',
+          tool,
+          callId,
+          args: {},
+          result: {
+            content: 'tool call was dispatched before a crash; its external effect is unknown and was not replayed',
+            failed: true,
+            code: OUTCOME_UNKNOWN,
+            reason: 'dispatched without a recorded result; its effect may have landed',
+          },
+          recovery: { safeToRedo: false, source: 'durable_resume', taskId },
+        });
+        options.engine.store.markReconciled(taskId, options.engine.clock.now());
+        results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: true });
+      } else {
+        const alreadyRecovered = events.some((event) => (
+          event.kind === 'subrunRecovered'
+          && (event as { taskId?: unknown }).taskId === taskId
+        ));
+        if (alreadyRecovered) {
+          options.engine.store.markReconciled(taskId, options.engine.clock.now());
+          results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false });
+          continue;
+        }
+        await log.append({
+          kind: 'subrunRecovered',
+          ignorable: true,
+          taskId,
+          subrunId: typeof checkpoint.subrunId === 'string' && checkpoint.subrunId !== '' ? checkpoint.subrunId : callId,
+          tool,
+          reason: OUTCOME_UNKNOWN,
+          detail: 'dispatched external task ended without a recorded result; no orphan tool event synthesized',
+        });
+        options.engine.store.markReconciled(taskId, options.engine.clock.now());
+        results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: true });
       }
-      await log.append({
-        kind: 'tool',
-        tool,
-        callId,
-        args: {},
-        result: {
-          content: 'tool call was dispatched before a crash; its external effect is unknown and was not replayed',
-          failed: true,
-          code: OUTCOME_UNKNOWN,
-          reason: 'dispatched without a recorded result; its effect may have landed',
-        },
-        recovery: { safeToRedo: false, source: 'durable_resume', taskId },
-      });
-      results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: true });
     } finally {
       await log.close();
     }

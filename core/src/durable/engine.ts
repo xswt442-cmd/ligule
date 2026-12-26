@@ -31,6 +31,9 @@ export interface DurableEngineOptions {
   readonly clock?: DurableClock;
   readonly onWake?: (tasks: readonly DurableTaskRecord[]) => void;
   readonly migrate?: boolean;
+  readonly ownerId?: string;
+  readonly ownerPid?: number;
+  readonly leaseMs?: number;
 }
 
 /**
@@ -86,6 +89,18 @@ export interface DurableEngine {
   registerWakeHandler(handler: (tasks: readonly DurableTaskRecord[]) => void): () => void;
 }
 
+const activeEngineOwners = new Set<string>();
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
 function requireTask(store: DurableTaskStore, taskId: string, tx?: SqliteDatabase): DurableTaskRecord {
   const task = store.getTask(taskId, tx);
   if (task === undefined) {
@@ -102,6 +117,35 @@ function requireTask(store: DurableTaskStore, taskId: string, tx?: SqliteDatabas
 export function createDurableEngine(options: DurableEngineOptions): DurableEngine {
   const clock = options.clock ?? SYSTEM_DURABLE_CLOCK;
   const store = createDurableTaskStore(options.db, { migrate: options.migrate });
+  const engineOwnerId = options.ownerId ?? randomUUID();
+  const ownerPid = options.ownerPid ?? process.pid;
+  const leaseMs = Math.max(100, options.leaseMs ?? 30_000);
+  activeEngineOwners.add(engineOwnerId);
+  let closed = false;
+  const heartbeatIntervalMs = Math.max(1000, Math.floor(leaseMs / 3));
+  const heartbeatTimer = options.db.readOnly ? undefined : setInterval(() => {
+    if (closed) return;
+    try {
+      const now = clock.now();
+      store.renewLeases(engineOwnerId, now + leaseMs, now);
+    } catch {
+      // Database may already be closing or locked briefly; next tick retries.
+    }
+  }, heartbeatIntervalMs);
+  heartbeatTimer?.unref?.();
+
+  const isOwnedByActiveProcess = (task: DurableTaskRecord, now: number): boolean => {
+    if (task.ownerId === null || task.ownerId === undefined) return false;
+    if (task.ownerId === engineOwnerId) return true;
+    if (task.ownerPid === process.pid) {
+      return activeEngineOwners.has(task.ownerId);
+    }
+    if (task.ownerPid !== null && task.ownerPid !== undefined) {
+      if (!isPidAlive(task.ownerPid)) return false;
+      return task.leaseExpiresAt === null || task.leaseExpiresAt === undefined || now < task.leaseExpiresAt;
+    }
+    return task.leaseExpiresAt !== null && task.leaseExpiresAt !== undefined && now < task.leaseExpiresAt;
+  };
 
   const processDueInTx = (tx: SqliteDatabase, now: number): {
     readonly woken: DurableTaskRecord[];
@@ -152,6 +196,11 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       for (const child of children) {
         queue.push(child.id);
         if (isTerminalStatus(child.status)) continue;
+        // Leave dispatched external side-effect children in `running` during recovery so
+        // `resume()` records `tool_outcome_unknown` instead of masking them as `parent_terminated`.
+        if (child.status === 'running' && child.sideEffectClass === 'external_side_effect' && child.dispatched) {
+          continue;
+        }
         const nextChild: DurableTaskRecord = {
           ...child,
           status: 'aborted',
@@ -278,6 +327,11 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
           attempt: 0,
           maxAttempts: input.maxAttempts ?? 1,
           outcome: null,
+          ownerId: null,
+          ownerPid: null,
+          leaseExpiresAt: null,
+          reconciledAt: null,
+          sessionDir: input.sessionDir ?? null,
           createdAt: now,
           updatedAt: now,
         };
@@ -309,11 +363,17 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
         if (isTerminalStatus(task.status)) {
           throw new KernelError('durable_task_terminal', { detail: `${taskId}: ${task.status}` });
         }
+        if (task.status !== 'pending') {
+          throw new KernelError('durable_task_not_pending', { detail: `${taskId}: ${task.status}` });
+        }
         const next: DurableTaskRecord = {
           ...task,
           status: 'running',
           attempt: task.attempt + 1,
           wakeAt: null,
+          ownerId: engineOwnerId,
+          ownerPid,
+          leaseExpiresAt: now + leaseMs,
           updatedAt: now,
         };
         store.updateTask(next, tx);
@@ -474,12 +534,18 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
 
       options.db.transaction((tx) => {
         const running = store.listByStatus(['running'], tx);
-        for (const task of running) {
+        for (const snapshot of running) {
+          const task = store.getTask(snapshot.id, tx);
+          if (task === undefined || task.status !== 'running') continue;
+          if (isOwnedByActiveProcess(task, now)) continue;
           // Non-negotiable safety invariant: never replay dispatched external side-effect tasks.
           if (task.sideEffectClass === 'external_side_effect' && task.dispatched) {
             store.updateTask({
               ...task,
               status: 'failed',
+              ownerId: null,
+              ownerPid: null,
+              leaseExpiresAt: null,
               outcome: {
                 code: 'tool_outcome_unknown',
                 unknown: true,
@@ -496,6 +562,9 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
             store.updateTask({
               ...task,
               status: 'pending',
+              ownerId: null,
+              ownerPid: null,
+              leaseExpiresAt: null,
               updatedAt: now,
             }, tx);
             requeuedTaskIds.push(task.id);
@@ -503,6 +572,9 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
             store.updateTask({
               ...task,
               status: 'failed',
+              ownerId: null,
+              ownerPid: null,
+              leaseExpiresAt: null,
               outcome: {
                 code: 'durable_max_attempts_exceeded',
                 detail: `attempt ${task.attempt} reached maxAttempts ${task.maxAttempts}`,
@@ -543,6 +615,9 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
     },
 
     close() {
+      closed = true;
+      activeEngineOwners.delete(engineOwnerId);
+      if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer);
       wakeHandlers.clear();
       scheduler.stop();
     },

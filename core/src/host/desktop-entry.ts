@@ -38,23 +38,30 @@ try {
   durable = createDurableEngine({ db: sqlite, migrate: false });
   const resumeReport = durable.resume();
   const { layers, ...environment } = await loadProjectEnvironment(projectRoot);
-  if (resumeReport.unknownOutcomeTaskIds.length > 0) {
-    const defaultSessionDir = sessionDirectory({
-      workspaceRoot: environment.config.workspaceRoot ?? projectRoot,
-      boundary: environment.config.boundary ?? projectRoot,
-    });
-    await reconcileUnknownOutcomesToSessionLogs({
-      engine: durable,
-      resumeReport,
-      resolveSessionDirectory: (sid) => {
-        const row = sqlite.prepare('SELECT project_root FROM sessions WHERE id = ?;').get(sid) as { project_root?: string } | undefined;
-        if (typeof row?.project_root === 'string' && row.project_root !== '') {
-          return sessionDirectory({ workspaceRoot: row.project_root, boundary: row.project_root });
-        }
-        return defaultSessionDir;
-      },
-    });
-  }
+  const hostConfig = typeof environment.config.host === 'object' && environment.config.host !== null && !Array.isArray(environment.config.host)
+    ? (environment.config.host as { readonly sessionDirectory?: unknown })
+    : undefined;
+  const defaultSessionDir = sessionDirectory({
+    workspaceRoot: environment.config.workspaceRoot ?? projectRoot,
+    boundary: environment.config.boundary ?? projectRoot,
+    ...(hostConfig === undefined ? {} : { host: hostConfig }),
+  });
+  await reconcileUnknownOutcomesToSessionLogs({
+    engine: durable,
+    resumeReport,
+    resolveSessionDirectory: (sid) => {
+      const row = sqlite.prepare('SELECT project_root FROM sessions WHERE id = ?;').get(sid) as { project_root?: string } | undefined;
+      if (typeof row?.project_root === 'string' && row.project_root !== '') {
+        const rootMatches = row.project_root === (environment.config.workspaceRoot ?? projectRoot);
+        return sessionDirectory({
+          workspaceRoot: row.project_root,
+          boundary: row.project_root,
+          ...(rootMatches && hostConfig !== undefined ? { host: hostConfig } : {}),
+        });
+      }
+      return defaultSessionDir;
+    },
+  });
   const permission = await createInteractivePermissionContext({
     shellConfig: environment.config,
     workspaceRoot: environment.config.workspaceRoot ?? environment.config.boundary ?? projectRoot,
