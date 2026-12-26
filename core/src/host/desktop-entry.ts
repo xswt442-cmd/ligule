@@ -59,7 +59,7 @@ try {
     shellConfig: environment.config,
     workspaceRoot: environment.config.workspaceRoot ?? environment.config.boundary ?? projectRoot,
   });
-  const host = serveHost({
+  serveHost({
     ...environment,
     permission,
     loadEnvironment: loadProjectEnvironment,
@@ -70,13 +70,6 @@ try {
     sqlite,
     durable,
   });
-  const shutdown = (): void => {
-    void host.release().finally(() => {
-      cleanupStorage();
-    });
-  };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
   process.once('exit', cleanupStorage);
 } catch (error) {
   cleanupStorage();

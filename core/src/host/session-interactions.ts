@@ -169,9 +169,11 @@ export function createSessionInteractions({
             return { decision: 'cancelled', code: 'policy_approval_cancelled' };
           }
           const response = isRecord(value) ? value : value === true ? { decision: 'allow' } : value === false ? { decision: 'deny' } : {};
-          const source: 'human' | 'controller' = !permissionControl
-            ? 'controller'
-            : response.source === 'controller' ? 'controller' : 'human';
+          const source: 'human' | 'controller' = response.source === 'human'
+            ? 'human'
+            : response.source === 'controller'
+              ? 'controller'
+              : permissionControl ? 'human' : 'controller';
           if (durable !== undefined && interactionRunId !== undefined && interactionTaskId !== undefined) {
             const requestedProfile = response.permissionProfile !== undefined
               ? (typeof response.permissionProfile === 'string' ? response.permissionProfile : '__invalid__')
