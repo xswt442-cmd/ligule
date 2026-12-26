@@ -33,6 +33,7 @@ interface CompactionHandle {
   searchContext?(args: { readonly query: string; readonly regex?: boolean; readonly limit?: number }): Promise<ContextSearchHit[]>;
 }
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export interface CompactToolDeps {
   // 压缩实例随所选模型重建，工具通过取值函数读取当前那一个。
   readonly compaction: () => CompactionHandle | null;

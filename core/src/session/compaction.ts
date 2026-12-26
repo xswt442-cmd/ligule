@@ -244,6 +244,11 @@ function fitExcerpt(text: string, budgetTokens: number): string {
   return `[earlier turns dropped from this excerpt]\n${bytes.subarray(bytes.length - limit).toString('utf8')}`;
 }
 
+/**
+ * Create a generational context compaction manager supporting reversible blocks and context search.
+ *
+ * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
+ */
 export function createCompaction({
   provider,
   session,
@@ -402,12 +407,11 @@ export function createCompaction({
     latestRequestDiagnostics = emptyRequestCompactionDiagnostics();
   }
 
-  // 摘要请求同样是一次 Provider 调用，要按主 Agent 记账：否则压缩一次就少算一次请求。
+  // 摘要请求同样是一次 Provider 调用，按调用方配置的 `usagePurpose`（主会话压缩传 `compaction`）记账。
   // 端点没报用量时仍写一条未知记录，次数算得清，数值保持 null。
   // 记账只要求“消息数组可展开”，因此这里按 usage 的口径重新包一层，不改原请求。
   async function recordSummaryUsage(request: { readonly system: string; readonly tools: readonly ModelTool[]; readonly messages: readonly { readonly role: string; readonly text: string }[] }, events: readonly ProviderEvent[]): Promise<void> {
-    // 摘要请求记在主 Agent 账上（它确实是一次主 Agent 的调用），但标成 `source: 'summary'`：
-    // 用量汇总照常计数，窗口校准不拿它当对话读数。
+    // 摘要请求标成 `source: 'summary'`：用量汇总照常计数，窗口校准不拿它当对话读数。
     const usage = usageEvent({ system: request.system, tools: request.tools, messages: [...request.messages] }, [...events], usagePurpose, { unknownWhenUnreported: true, source: 'summary' });
     if (usage === null) return;
     noteDiagnosticSummaryUsage(usage);

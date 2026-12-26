@@ -17,6 +17,11 @@ import { createPresentPlugin } from '../tools/present.js';
 import { createScreenshotPlugin } from '../tools/screenshot.js';
 import { createAskUserPlugin } from '../tools/ask-user.js';
 import { createSkillPlugin } from '../tools/skill.js';
+import { DEFAULT_PERMISSION_CONTEXT } from '../kernel/permission.js';
+import { workspaceIdentity } from '../kernel/workspace.js';
+import { memoryConfigOf } from '../memory/config.js';
+import { createCompactPlugin } from '../tools/compact.js';
+import { createMemoryPlugin } from '../tools/memory.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
 import { managedProcessPlugin, createManagedProcessRegistry } from '../capability/managed-process.js';
 import type { HostProvider } from './provider.js';
@@ -54,6 +59,19 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
     createPresentPlugin(),
     createScreenshotPlugin(),
     managedProcessPlugin(managedProcesses),
+    createCompactPlugin({
+      compaction: () => null,
+      session: { read: async () => [] },
+      directory,
+      id: 'settings-catalog',
+    }),
+    ...(memoryConfigOf(config).enabled
+      ? [createMemoryPlugin({
+          config: memoryConfigOf(config),
+          workspaceIdentity: workspaceIdentity(directory),
+          currentPermission: () => DEFAULT_PERMISSION_CONTEXT,
+        })]
+      : []),
     ...(interactive ? [createAskUserPlugin({ ask: async () => { throw new KernelError('settings_catalog_not_executable'); } })] : []),
     createSubagentPlugin({
       config,

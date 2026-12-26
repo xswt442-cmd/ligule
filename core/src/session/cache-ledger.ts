@@ -5,6 +5,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { KernelError } from '../errors.js';
+import { canonicalJson } from '../shared/guards.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 
 export const CACHE_ATTRIBUTIONS = [
@@ -83,16 +84,6 @@ function emptyAttributions(): Record<CacheAttribution, number> {
   };
 }
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (typeof value === 'object' && value !== null) {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value ?? null);
-}
-
 /** Hash the projected history prefix (optionally with compaction block signature) so non-leading folds or decompressions change the hash. */
 export function historyHeadHashOf(messages: readonly unknown[], blockSignature?: string): string {
   const payload = blockSignature === undefined ? messages : { blockSignature, messages };
@@ -104,7 +95,7 @@ export function historyMessageHashesOf(messages: readonly unknown[]): string[] {
   return messages.map((message) => createHash('sha256').update(canonicalJson(message)).digest('hex'));
 }
 
-function computeHitRate(inputTokens: number | null, hitInputTokens: number | null): number | null {
+export function computeHitRate(inputTokens: number | null, hitInputTokens: number | null): number | null {
   if (inputTokens === null || hitInputTokens === null || inputTokens <= 0) return null;
   const clamped = Math.max(0, Math.min(hitInputTokens, inputTokens));
   return Math.round((clamped / inputTokens) * 10000) / 10000;

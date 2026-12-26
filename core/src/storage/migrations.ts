@@ -1,7 +1,7 @@
 /**
- * Sequential atomic schema migrations for Ligule v0.1.5 SQLite state storage.
+ * Sequential atomic schema migrations for Ligule SQLite state storage (v0.1.5 core tables and v0.1.6 cache/memory tables).
  *
- * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
+ * @experimental Introduced in v0.1.5; v0.1.6 migration added in v0.1.6. Contract may evolve before v0.2.0.
  */
 import { KernelError } from '../errors.js';
 import type { SqliteDatabase } from './sqlite.js';
@@ -18,8 +18,7 @@ export interface SqliteMigration {
 }
 
 /**
- * Core schema migrations required by Ligule v0.1.5.
- * Only tables actively used in v0.1.5 are created here.
+ * Core schema migrations required by Ligule (v0.1.5 core tables and v0.1.6 cache ledger / memory tables).
  *
  * @experimental
  */

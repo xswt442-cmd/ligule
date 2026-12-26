@@ -470,6 +470,11 @@ class WsSocketSession {
   }
 }
 
+/**
+ * Create an OpenAI Responses API model provider (HTTP SSE/JSON and optional native WebSocket).
+ *
+ * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
+ */
 export function createResponsesProvider({
   baseUrl,
   model,

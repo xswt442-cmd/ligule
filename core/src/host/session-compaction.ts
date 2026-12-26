@@ -4,6 +4,7 @@ import { hasRoleRoute, resolveModel, type ModelRole } from '../kernel/model-serv
 import { prefixDigestOf, staticSystemPrefixOf } from '../kernel/prompt.js';
 import {
   classifyCacheAttribution,
+  computeHitRate,
   historyHeadHashOf,
   historyMessageHashesOf,
   recordCacheLedgerEntry,
@@ -111,9 +112,7 @@ export function createSessionCompaction({
       return;
     }
     const previous = memoryLedger.filter((row) => row.purpose === entry.purpose).at(-1);
-    const hitRate = entry.inputTokens !== null && entry.hitInputTokens !== null && entry.inputTokens > 0
-      ? Math.round((Math.max(0, Math.min(entry.hitInputTokens, entry.inputTokens)) / entry.inputTokens) * 10000) / 10000
-      : null;
+    const hitRate = computeHitRate(entry.inputTokens, entry.hitInputTokens);
     memoryLedger.push({
       id: `mem-${memoryLedger.length + 1}`,
       sessionId: entry.sessionId,

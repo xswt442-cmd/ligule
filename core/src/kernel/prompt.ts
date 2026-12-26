@@ -2,19 +2,10 @@
 // `replace` 替换分界标记前的静态段；`append` 在完整提示末尾追加文本。
 // 空段不产生额外空行。分界标记始终保留，以便不同执行复用相同静态前缀并命中模型缓存。
 import { createHash } from 'node:crypto';
+import { canonicalJson } from '../shared/guards.js';
 import { KernelError } from './error.js';
 
 export const PROMPT_BOUNDARY = '--- ligule: dynamic context below ---';
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (typeof value === 'object' && value !== null) {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value ?? null);
-}
 
 /** Split rendered system prompt at `PROMPT_BOUNDARY`, keeping dynamic tail out of the static cache prefix. */
 export function staticSystemPrefixOf(renderedSystem: string): string {

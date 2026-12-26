@@ -266,6 +266,11 @@ function finalizeGeminiEvents(
   return events;
 }
 
+/**
+ * Create a native Gemini API (`v1beta`) model provider authenticating via `x-goog-api-key`.
+ *
+ * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
+ */
 export function createGeminiProvider({
   baseUrl,
   model,

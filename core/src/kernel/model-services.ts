@@ -1,6 +1,7 @@
 import { KernelError } from './error.js';
 import { trimTrailingSeparators } from './workspace.js';
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export const MODEL_ROLES = ['primary', 'compaction', 'memory', 'subagent', 'reviewer'] as const;
 export type ModelRole = typeof MODEL_ROLES[number];
 export type ModelRouting = Partial<Record<ModelRole, ModelSelection>>;
@@ -142,6 +143,7 @@ export function hasRoleRoute(model: Record<string, unknown>, role: ModelRole): b
   return Object.hasOwn(routing, role) && (routing as Record<string, unknown>)[role] !== undefined;
 }
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export function resolveRoleSelection(model: Record<string, unknown>, role: ModelRole): ModelSelection | undefined {
   if (model.routing === undefined) return undefined;
   const services = modelServices(model.services);

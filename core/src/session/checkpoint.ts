@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import type { SessionEvent } from './event-types.js';
 
 // 版本 1 是单个摘要的旧布局，读取时折算为一个块；版本 2 保存块列表；版本 3 增加分代、存活计数与可逆解压标记。
+/** @experimental Introduced in v0.1.6 (checkpoint format v3); contract may evolve before v0.2.0. */
 export const CHECKPOINT_FORMAT_VERSION = 3;
 // 哈希输入包含独立版本号，避免无关记录字段变化使所有检查点失效。
 export const CHECKPOINT_INPUT_VERSION = 2;
@@ -30,7 +31,7 @@ export interface CompactionBlock {
   parentBlockIds?: number[];
 }
 
-/** Deterministic short reference derived directly from Session JSONL `seq`. */
+/** Deterministic short reference derived directly from Session JSONL `seq`. @experimental */
 export function formatMessageRef(seq: number): string {
   if (!Number.isSafeInteger(seq) || seq < 0) {
     throw new RangeError(`invalid message seq for reference: ${String(seq)}`);
@@ -38,7 +39,7 @@ export function formatMessageRef(seq: number): string {
   return `m${String(seq).padStart(4, '0')}`;
 }
 
-/** Parse a `mNNNN` message reference back to its Session JSONL `seq`. */
+/** Parse a `mNNNN` message reference back to its Session JSONL `seq`. @experimental */
 export function parseMessageRef(ref: string): number | null {
   if (typeof ref !== 'string') return null;
   const match = /^m(\d{4,})$/u.exec(ref.trim());
@@ -47,7 +48,7 @@ export function parseMessageRef(ref: string): number | null {
   return Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
 }
 
-/** Return only active compaction blocks sorted in ascending `fromSeq` order. */
+/** Return only active compaction blocks sorted in ascending `fromSeq` order. @experimental */
 export function activeBlocksOf(blocks: readonly CompactionBlock[]): CompactionBlock[] {
   return blocks
     .filter((block) => block.active !== false)

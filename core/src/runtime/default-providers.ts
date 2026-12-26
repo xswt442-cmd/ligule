@@ -5,6 +5,7 @@
  */
 import { access, realpath } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
+import { isRecord } from '../shared/guards.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
 import { modelSelection, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { createPermissionContext } from '../kernel/permission.js';
@@ -51,10 +52,6 @@ import {
   type SandboxService,
   type SessionStoreService,
 } from './seams.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function retryOf(model: Record<string, unknown>): RetryPolicy {
   if (model.retry !== undefined && !isRecord(model.retry)) {

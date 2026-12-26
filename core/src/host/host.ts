@@ -1,6 +1,7 @@
 // Host 管理会话、Agent 循环、工具和策略状态；客户端通过协议与它通信。
 // 模型提供方与策略由外部注入，会话事件通过会话记录接口持久化。
 import { createHash, randomUUID } from 'node:crypto';
+import { isRecord } from '../shared/guards.js';
 import type { Readable, Writable } from 'node:stream';
 import { mkdirSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -252,10 +253,6 @@ function sessionGenerationEvent(generation: SessionGeneration): Record<string, u
 
 // 会话名称需要为列表中的时间和条目数留出显示空间。
 export { SESSION_NAME_MAX } from './handlers/session.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function errorCode(error: unknown): string | undefined {
   if (!isRecord(error)) return undefined;
