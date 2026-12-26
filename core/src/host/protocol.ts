@@ -699,6 +699,28 @@ export const METHODS = Object.freeze({
       action: { type: 'string', enum: ['enable', 'disable', 'read'] },
     }, required: ['sessionId', 'action'] },
   },
+  'memory.list': {
+    description: 'List consolidated cross-session long-term memory items for the current workspace and global scope.',
+    parameters: { type: 'object', properties: {
+      projectRoot: { type: 'string' },
+      scope: { type: 'string' },
+      query: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 500 },
+    } },
+  },
+  'memory.forget': {
+    description: 'Delete a consolidated memory item by scope and slug and update the isolated Markdown/Git baseline.',
+    parameters: { type: 'object', properties: {
+      scope: { type: 'string' },
+      slug: { type: 'string' },
+    }, required: ['scope', 'slug'] },
+  },
+  'memory.consolidate': {
+    description: 'Run Phase 2 global memory consolidation, decay pruning, Markdown sync, and isolated Git baseline commit.',
+    parameters: { type: 'object', properties: {
+      projectRoot: { type: 'string' },
+    } },
+  },
   'session.configure': {
     description: 'Read or change one session-owned category: mode, policy, model generation, or the per-turn iteration limit. Loop-limit changes apply at the next turn boundary and never write configuration files.',
     parameters: { type: 'object', properties: {

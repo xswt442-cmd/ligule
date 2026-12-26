@@ -7,7 +7,14 @@ import { readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../kernel/error.js';
 import { SETTLE_GRACE_MS, settleWithin } from '../kernel/settle.js';
-import { memoryConfigOf, type ExtendedMemoryService } from '../memory/index.js';
+import {
+  consolidateMemories,
+  forgetMemoryItem,
+  listMemoryItems,
+  memoryConfigOf,
+  mountMemoryIndexFragment,
+  type ExtendedMemoryService,
+} from '../memory/index.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
 import {
@@ -1987,6 +1994,7 @@ export function createHost({
       supportsImages: () => live.imageInput === true,
       compaction: () => state.compaction ?? null,
       ...(sqlite === undefined ? {} : { sqlite }),
+      memoryConfig: memoryConfigOf(config),
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,
         totalInputTokens: 0,
@@ -1997,6 +2005,9 @@ export function createHost({
     });
     cleanup.push(() => assembly.dispose());
     await installSessionPrompt(prompt, env.projectRoot, config.instructions, skills);
+    if (sqlite !== undefined) {
+      cleanup.push(mountMemoryIndexFragment(prompt, sqlite, workspaceIdentity(env.projectRoot), memoryConfigOf(config)));
+    }
     const installedExtensions = await installSessionExtensions(kernel, extensions, state.permission, fragments, state.listeners, logger);
     extensionHookRegistry = installedExtensions.hooks;
     cleanup.push(() => installedExtensions.dispose());
@@ -3310,6 +3321,49 @@ export function createHost({
             return readHealth === undefined ? snapshot : { ...snapshot, cacheHealth: readHealth() };
           }
           throw new KernelError('protocol_args_invalid');
+        }
+        case 'memory.list': {
+          const cfg = memoryConfigOf(config);
+          if (!cfg.enabled || sqlite === undefined) return { enabled: cfg.enabled, items: [] };
+          const root = typeof message.params.projectRoot === 'string' && message.params.projectRoot.trim() !== ''
+            ? resolve(message.params.projectRoot)
+            : typeof config.workspaceRoot === 'string' ? config.workspaceRoot : undefined;
+          const scope = typeof message.params.scope === 'string' && message.params.scope.trim() !== ''
+            ? message.params.scope.trim()
+            : root === undefined ? undefined : workspaceIdentity(root);
+          const query = typeof message.params.query === 'string' ? message.params.query : undefined;
+          const limit = typeof message.params.limit === 'number' && Number.isSafeInteger(message.params.limit)
+            ? message.params.limit
+            : undefined;
+          return {
+            enabled: true,
+            items: listMemoryItems(sqlite, {
+              ...(scope === undefined ? {} : { scope }),
+              ...(query === undefined ? {} : { query }),
+              ...(limit === undefined ? {} : { limit }),
+            }),
+          };
+        }
+        case 'memory.forget': {
+          if (sqlite === undefined) throw new KernelError('runtime_memory_disabled');
+          const scope = requiredString(message.params.scope, 'scope');
+          const slug = requiredString(message.params.slug, 'slug');
+          return await forgetMemoryItem({ db: sqlite, scope, slug });
+        }
+        case 'memory.consolidate': {
+          const cfg = memoryConfigOf(config);
+          if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
+          let providerForConsolidate: HostProvider | undefined;
+          try {
+            providerForConsolidate = resolveHostRoleProvider(config, 'memory');
+          } catch {
+            providerForConsolidate = undefined;
+          }
+          return await consolidateMemories({
+            db: sqlite,
+            config: cfg,
+            ...(providerForConsolidate === undefined || providerForConsolidate.pending ? {} : { provider: providerForConsolidate }),
+          });
         }
         case 'status.get': {
           const state = open(sessionId);

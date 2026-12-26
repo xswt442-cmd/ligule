@@ -17,6 +17,9 @@ import type { SessionLog } from '../session/session.js';
 import { isRecord } from '../shared/guards.js';
 import { createAskUserPlugin } from '../tools/ask-user.js';
 import { createCompactPlugin } from '../tools/compact.js';
+import { createMemoryPlugin } from '../tools/memory.js';
+import type { MemoryConfig } from '../memory/config.js';
+import { workspaceIdentity } from '../kernel/workspace.js';
 import { createPresentPlugin } from '../tools/present.js';
 import { createReadDocumentPlugin } from '../tools/read-document.js';
 import { createReadImagePlugin } from '../tools/read-image.js';
@@ -51,11 +54,12 @@ interface SessionPluginContext {
   compaction(): NonNullable<HostSessionBase['compaction']> | null;
   readonly sqlite?: SqliteDatabase;
   readonly cacheHealth?: () => CacheHealthSummary;
+  readonly memoryConfig?: MemoryConfig;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig,
 }: SessionPluginContext) {
   return loadAssembly(kernel, [
     ...base, mcp, createTodoWritePlugin({ session }),
@@ -72,6 +76,9 @@ export function assembleSessionPlugins({
       ...(sqlite === undefined ? {} : { sqlite }),
       ...(cacheHealth === undefined ? {} : { cacheHealth }),
     }),
+    ...(memoryConfig?.enabled === true && sqlite !== undefined
+      ? [createMemoryPlugin({ config: memoryConfig, sqlite, workspaceIdentity: workspaceIdentity(projectRoot) })]
+      : []),
     ...(customTool === undefined ? [] : [customTool]),
     subagents,
   ]);

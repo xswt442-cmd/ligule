@@ -9,6 +9,7 @@ import type { SessionSummary } from '../session/list.js';
 import type { SearchHit } from '../session/search.js';
 import type { UsageSummary } from '../session/usage-summary.js';
 import type { CacheHealthSummary } from '../session/cache-ledger.js';
+import type { ConsolidationResult, MemoryItemRecord } from '../memory/consolidate.js';
 import type { AskAnswer, AskQuestion } from '../tools/ask-user.js';
 import type { AgentPresetPreview, SubrunReference, SubrunStatus } from '../tools/subagent.js';
 import type { SessionControlSnapshot, SessionReadPage } from '../wire.js';
@@ -613,6 +614,18 @@ export interface HostMethodMap {
       readonly entries: readonly Record<string, unknown>[];
       readonly cacheHealth?: CacheHealthSummary;
     };
+  };
+  readonly 'memory.list': {
+    readonly params: { readonly projectRoot?: string; readonly scope?: string; readonly query?: string; readonly limit?: number };
+    readonly result: { readonly enabled: boolean; readonly items: readonly MemoryItemRecord[] };
+  };
+  readonly 'memory.forget': {
+    readonly params: { readonly scope: string; readonly slug: string };
+    readonly result: { readonly removed: boolean; readonly gitAvailable: boolean; readonly gitCommitted: boolean; readonly warning?: string };
+  };
+  readonly 'memory.consolidate': {
+    readonly params: { readonly projectRoot?: string };
+    readonly result: ConsolidationResult;
   };
   readonly 'session.configure': {
     readonly params: {

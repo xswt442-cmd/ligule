@@ -6,10 +6,10 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import {
-  createConfigStore, createHost, createInteractivePermissionContext, createKernel, createPermissionContext, createSessionLog,
-  DEFAULT_MODE, detectPermissionCapabilities, discoverSkills, extensionSources, hostProviderFromConfig, isTrusted, KernelError,
+  applyMigrations, CORE_SCHEMA_MIGRATIONS, createConfigStore, createDurableEngine, createHost, createInteractivePermissionContext, createKernel, createPermissionContext, createSessionLog,
+  DEFAULT_MODE, defaultStateDatabasePath, detectPermissionCapabilities, discoverSkills, extensionSources, hostProviderFromConfig, isTrusted, KernelError,
   languageOf, listWorkspaceSessions, loadAssembly, loadConfigLayers, loadProjectConfig, minimalPlugin, modeDirectories,
-  networkPlugin, providerFromConfig, readRegistry, registryPathOf, serveHost, sessionDirectories, skillDirectories,
+  networkPlugin, openSqliteDatabase, providerFromConfig, readRegistry, registryPathOf, serveHost, sessionDirectories, skillDirectories,
   summarizeVerdicts, textOf, type Locale, type PermissionContext,
 } from '@ligule/core/tui.js';
 import { providerDiagnosticText, runtimeFailureText } from './tui/errors.js';
@@ -661,6 +661,73 @@ if (invalidLanguage) {
     } catch (error) {
       const fields = errorFields(error);
       printFailure(fields.code ?? 'cli_resume_failed', fields.detail, fields.diagnostics);
+    }
+  }
+} else if (command === 'memory') {
+  const [action, target, ...extra] = rest;
+  const validAction = action === 'list' || action === 'consolidate' || action === 'forget';
+  if (!validAction || extra.length > 0 || (action === 'forget' && (target === undefined || !target.includes('/'))) || (action !== 'forget' && target !== undefined)) {
+    printFailure(
+      'cli_memory_action_invalid',
+      t('用法：ligule memory list | consolidate | forget <scope>/<slug>', 'Usage: ligule memory list | consolidate | forget <scope>/<slug>'),
+    );
+  } else {
+    let host: ReturnType<typeof createHost> | undefined;
+    let sqlite: ReturnType<typeof openSqliteDatabase> | undefined;
+    let durable: ReturnType<typeof createDurableEngine> | undefined;
+    try {
+      const root = resolve(projectFlag ?? process.cwd());
+      const { config } = await configSnapshot(root);
+      sqlite = openSqliteDatabase({ path: defaultStateDatabasePath() });
+      applyMigrations(sqlite, CORE_SCHEMA_MIGRATIONS);
+      durable = createDurableEngine({ db: sqlite, migrate: false });
+      host = createHost({ config, provider: hostProviderFromConfig(config), permissionControl: true, sqlite, durable });
+      const connection: Pick<Connection, 'notify' | 'request'> = {
+        notify() {},
+        request: async () => { throw new KernelError('cli_interaction_unavailable'); },
+      };
+      if (action === 'list') {
+        const result = responseRecord(await host.handle({ method: 'memory.list', params: { projectRoot: config.workspaceRoot } }, connection));
+        if (jsonFlag) console.log(JSON.stringify(result));
+        else {
+          const items = Array.isArray(result.items) ? result.items.filter(isRecord) : [];
+          if (result.enabled !== true) console.log(t('长期记忆未启用（可在用户配置 [memory] 中设置 enabled = true）', 'Long-term memory is disabled (set [memory].enabled = true in user config).'));
+          else if (items.length === 0) console.log(t('没有已巩固的记忆条目', 'No consolidated memory items.'));
+          else {
+            for (const item of items) {
+              console.log(`${String(item.scope)}/${String(item.slug)}${item.pinned === true ? ' [pinned]' : ''} (used ${String(item.usageCount ?? 0)}x)  ${String(item.title)} — ${String(item.summary)}`);
+            }
+          }
+        }
+      } else if (action === 'consolidate') {
+        const result = responseRecord(await host.handle({ method: 'memory.consolidate', params: { projectRoot: config.workspaceRoot } }, connection));
+        if (jsonFlag) console.log(JSON.stringify(result));
+        else {
+          console.log(t(
+            `巩固完成：合并 ${String(result.consolidatedCount)} 项，淘汰 ${String(result.prunedCount)} 项，Git 已提交=${String(result.gitCommitted)}`,
+            `Consolidated ${String(result.consolidatedCount)} items, pruned ${String(result.prunedCount)}, gitCommitted=${String(result.gitCommitted)}`,
+          ));
+          if (typeof result.warning === 'string' && result.warning !== '') console.error(result.warning);
+        }
+      } else {
+        const slash = target!.indexOf('/');
+        const scope = target!.slice(0, slash);
+        const slug = target!.slice(slash + 1);
+        const result = responseRecord(await host.handle({ method: 'memory.forget', params: { scope, slug } }, connection));
+        if (jsonFlag) console.log(JSON.stringify(result));
+        else {
+          console.log(result.removed === true
+            ? t(`已删除记忆 ${scope}/${slug}`, `Forgot memory ${scope}/${slug}`)
+            : t(`未找到记忆 ${scope}/${slug}`, `Memory ${scope}/${slug} not found`));
+        }
+      }
+    } catch (error) {
+      const fields = errorFields(error);
+      printFailure(fields.code ?? 'cli_memory_failed', fields.detail);
+    } finally {
+      await host?.release();
+      durable?.close();
+      sqlite?.close();
     }
   }
 } else if (command === 'storage') {

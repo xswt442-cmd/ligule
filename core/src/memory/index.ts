@@ -26,6 +26,20 @@ export {
   type ScheduleMemoryExtractionInput,
 } from './extract.js';
 export {
+  consolidateMemories,
+  defaultMemoriesRoot,
+  forgetMemoryItem,
+  listMemoryItems,
+  readMemoryItemAndTouch,
+  setMemoryItemPinned,
+  type ConsolidationResult,
+  type MemoryItemRecord,
+} from './consolidate.js';
+export {
+  mountMemoryIndexFragment,
+  renderMemoryIndex,
+} from './prompt-index.js';
+export {
   createMemoryService,
   type ExtendedMemoryService,
   type MemoryServiceOptions,
