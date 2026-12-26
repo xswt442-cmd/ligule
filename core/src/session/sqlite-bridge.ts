@@ -4,6 +4,7 @@
  *
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
+import { KernelError } from '../errors.js';
 import { workspaceIdentity } from '../workspace-identity.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../storage/migrations.js';
@@ -210,6 +211,13 @@ export function createSqliteSessionBridge(options: SqliteSessionBridgeOptions): 
 
   async function rebuildFromDirectory(directory: string, projectRoot?: string): Promise<number> {
     const summaries = await listSessions(directory, { projectRoot });
+    const corrupted = summaries.filter((summary) => summary.error !== undefined);
+    if (corrupted.length > 0) {
+      const detail = corrupted
+        .map((s) => `${s.id}: ${s.error?.code ?? 'invalid'}${s.error?.detail ? ` (${s.error.detail})` : ''}`)
+        .join('; ');
+      throw new KernelError('session_index_rebuild_failed', { detail });
+    }
     const now = new Date().toISOString();
     db.transaction((tx) => {
       for (const summary of summaries) {

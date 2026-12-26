@@ -62,6 +62,12 @@ test('durable submit is idempotent and commitPhase rolls back on error', () => {
   assert.equal(duplicate.taskId, first.taskId);
   assert.deepEqual(engine.get(first.taskId)?.checkpoint, { step: 0 });
 
+  // Cross-session requestId collision must fail instead of leaking another session's task.
+  assert.throws(
+    () => engine.submit({ requestId: 'req-1', sessionId: 'other-session', kind: 'turn' }),
+    /durable_request_session_mismatch/,
+  );
+
   assert.throws(() => {
     engine.commitPhase(first.taskId, { phase: 'broken', checkpoint: { step: 2 } }, () => {
       throw new Error('tx-fail');

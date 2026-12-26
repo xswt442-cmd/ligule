@@ -63,12 +63,7 @@ export async function claimDaemonDescriptor(
 ): Promise<{ readonly cleanedStale: boolean }> {
   return await withLockedAtomicFile(path, {
     run: async () => {
-      let existing: DaemonDescriptor | undefined;
-      try {
-        existing = await readDaemonDescriptor(path);
-      } catch {
-        existing = undefined;
-      }
+      const existing = await readDaemonDescriptor(path);
       if (existing !== undefined && existing.pid !== descriptor.pid && isProcessAlive(existing.pid)) {
         throw new KernelError('daemon_already_running', {
           detail: `daemon pid ${existing.pid} is already active at ${existing.endpoint}`,
@@ -94,7 +89,7 @@ export async function releaseDaemonDescriptor(
 ): Promise<void> {
   await withLockedAtomicFile(path, {
     run: async () => {
-      const existing = await readDaemonDescriptor(path).catch(() => undefined);
+      const existing = await readDaemonDescriptor(path);
       if (existing === undefined || existing.instanceId !== instanceId) {
         return { write: false as const, result: undefined };
       }

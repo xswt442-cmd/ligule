@@ -29,10 +29,12 @@ export {
 } from './server.js';
 export {
   cleanupSocketEndpoint,
+  DAEMON_HANDSHAKE_TIMEOUT_MS,
   DAEMON_PROTOCOL_VERSION,
   daemonDescriptorPath,
   daemonDirectory,
   generateDaemonToken,
+  MAX_DAEMON_FRAME_BYTES,
   prepareSocketEndpoint,
   resolveDaemonEndpoint,
   secureSocketEndpoint,

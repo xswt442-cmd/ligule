@@ -45,7 +45,6 @@ export function createSessionReplayBuffer(options: SessionReplayBufferOptions = 
   const maxEntries = options.maxEntriesPerSession ?? 512;
   const cursors = new Map<string, number>();
   const buffers = new Map<string, ReplayedSessionFrame[]>();
-  const settledRequests = new Map<string, Set<string>>();
 
   return {
     append(sessionId, kind, payload) {
@@ -64,11 +63,6 @@ export function createSessionReplayBuffer(options: SessionReplayBufferOptions = 
         list.splice(0, list.length - maxEntries);
       }
       buffers.set(sessionId, list);
-      if ((kind === 'approval.settled' || kind === 'question.settled') && typeof payload.requestId === 'string') {
-        const set = settledRequests.get(sessionId) ?? new Set<string>();
-        set.add(payload.requestId);
-        settledRequests.set(sessionId, set);
-      }
       return frame;
     },
 
@@ -91,7 +85,6 @@ export function createSessionReplayBuffer(options: SessionReplayBufferOptions = 
     clear(sessionId) {
       cursors.delete(sessionId);
       buffers.delete(sessionId);
-      settledRequests.delete(sessionId);
     },
   };
 }

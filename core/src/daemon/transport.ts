@@ -78,17 +78,20 @@ export function resolveDaemonEndpoint(instanceId: string, baseDir = daemonDirect
   return join(baseDir, `daemon-${instanceId}.sock`);
 }
 
+export const MAX_DAEMON_FRAME_BYTES = 128 * 1024;
+export const DAEMON_HANDSHAKE_TIMEOUT_MS = 5_000;
+
 export function prepareSocketEndpoint(endpoint: string): void {
   if (process.platform === 'win32') return;
   const dir = dirname(endpoint);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { chmodSync(dir, 0o700); } catch { /* best-effort on restricted filesystems */ }
+  chmodSync(dir, 0o700);
   rmSync(endpoint, { force: true });
 }
 
 export function secureSocketEndpoint(endpoint: string): void {
   if (process.platform === 'win32') return;
-  try { chmodSync(endpoint, 0o600); } catch { /* best-effort on restricted filesystems */ }
+  chmodSync(endpoint, 0o600);
 }
 
 export function cleanupSocketEndpoint(endpoint: string): void {

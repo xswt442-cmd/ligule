@@ -3552,7 +3552,7 @@ export function createHost({
         sessions.clear();
         pendingApprovalDetails.clear();
         await telemetry.shutdown().catch(() => {});
-        await profileReloader.dispose().catch(() => {});
+        await profileReloader.dispose().catch((error) => { failures.push(error); });
         try { runtime.dispose(); }
         catch (error) { failures.push(error); }
         if (failures.length > 0) throw new AggregateError(failures, 'host_release_failed');

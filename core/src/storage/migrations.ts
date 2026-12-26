@@ -142,47 +142,47 @@ export function applyMigrations(
     throw new KernelError('sqlite_readonly_migration', { detail: db.path });
   }
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    );
-  `);
+  return db.transaction((tx) => {
+    tx.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
 
-  const maxRow = db.prepare('SELECT MAX(version) AS maxVersion FROM schema_migrations;').get() as {
-    maxVersion?: number | null;
-  } | undefined;
-  const maxApplied = typeof maxRow?.maxVersion === 'number' ? maxRow.maxVersion : 0;
-  const maxSupported = migrations.length;
+    const maxRow = tx.prepare('SELECT MAX(version) AS maxVersion FROM schema_migrations;').get() as {
+      maxVersion?: number | null;
+    } | undefined;
+    const maxApplied = typeof maxRow?.maxVersion === 'number' ? maxRow.maxVersion : 0;
+    const maxSupported = migrations.length;
 
-  if (maxApplied > maxSupported) {
-    throw new KernelError('sqlite_schema_version_too_new', {
-      detail: `database version ${maxApplied} exceeds supported version ${maxSupported}`,
-    });
-  }
+    if (maxApplied > maxSupported) {
+      throw new KernelError('sqlite_schema_version_too_new', {
+        detail: `database version ${maxApplied} exceeds supported version ${maxSupported}`,
+      });
+    }
 
-  const existingRows = db.prepare('SELECT version FROM schema_migrations ORDER BY version ASC;').all() as {
-    version: number;
-  }[];
-  const appliedSet = new Set(existingRows.map((row) => row.version));
-  const newlyApplied: number[] = [];
+    const existingRows = tx.prepare('SELECT version FROM schema_migrations ORDER BY version ASC;').all() as {
+      version: number;
+    }[];
+    const appliedSet = new Set(existingRows.map((row) => row.version));
+    const newlyApplied: number[] = [];
 
-  for (const migration of migrations) {
-    if (appliedSet.has(migration.version)) continue;
-    db.transaction((tx) => {
+    for (const migration of migrations) {
+      if (appliedSet.has(migration.version)) continue;
       tx.exec(migration.sql);
       tx.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);').run(
         migration.version,
         migration.name,
         new Date().toISOString(),
       );
-    });
-    newlyApplied.push(migration.version);
-  }
+      newlyApplied.push(migration.version);
+    }
 
-  return {
-    currentVersion: maxSupported,
-    appliedVersions: newlyApplied,
-  };
+    return {
+      currentVersion: maxSupported,
+      appliedVersions: newlyApplied,
+    };
+  });
 }

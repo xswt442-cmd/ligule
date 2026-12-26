@@ -23,6 +23,7 @@ export interface DaemonNotification {
 export interface DaemonClient {
   request<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
   onNotification(listener: (notification: DaemonNotification) => void): () => void;
+  onError(listener: (error: KernelError) => void): () => void;
   close(): void;
 }
 
@@ -45,9 +46,6 @@ export async function connectDaemonClient(
     s.once('error', reject);
   });
 
-  // Prevent unhandled socket errors when server rejects and closes the pipe during auth.
-  socket.on('error', () => {});
-
   const rl = createInterface({ input: socket });
   const pending = new Map<number, {
     resolve(value: unknown): void;
@@ -55,8 +53,21 @@ export async function connectDaemonClient(
     timer: ReturnType<typeof setTimeout>;
   }>();
   const listeners = new Set<(notification: DaemonNotification) => void>();
+  const errorListeners = new Set<(error: KernelError) => void>();
   let nextId = 1;
   let closed = false;
+
+  const failPending = (error: KernelError): void => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    pending.clear();
+  };
+
+  const emitError = (error: KernelError): void => {
+    for (const listener of errorListeners) listener(error);
+  };
 
   const handshakeAck = await new Promise<DaemonHandshakeResponse>((resolve, reject) => {
     const timeoutMs = options?.timeoutMs ?? 5_000;
@@ -72,9 +83,15 @@ export async function connectDaemonClient(
         reject(new KernelError('daemon_handshake_invalid', { cause }));
       }
     };
+    const onError = (cause: Error): void => {
+      clearTimeout(timer);
+      reject(new KernelError('daemon_connection_error', { cause, detail: cause.message }));
+    };
     rl.once('line', onFirstLine);
+    socket.once('error', onError);
     socket.once('close', () => {
       clearTimeout(timer);
+      socket.off('error', onError);
       reject(new KernelError('daemon_connection_closed'));
     });
     socket.write(`${JSON.stringify({
@@ -84,7 +101,11 @@ export async function connectDaemonClient(
       token: options?.token ?? descriptor.token,
       client: clientKind,
     })}\n`, (err) => {
-      if (err) socket.destroy();
+      if (err) {
+        clearTimeout(timer);
+        reject(new KernelError('daemon_connection_error', { cause: err, detail: err.message }));
+        socket.destroy();
+      }
     });
   });
 
@@ -96,13 +117,23 @@ export async function connectDaemonClient(
     });
   }
 
+  socket.on('error', (cause: Error) => {
+    const err = new KernelError('daemon_connection_error', { cause, detail: cause.message });
+    emitError(err);
+    failPending(err);
+  });
+
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (trimmed === '') return;
     let frame: Record<string, unknown>;
     try {
       frame = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
+    } catch (cause) {
+      const err = new KernelError('daemon_frame_invalid', { cause, detail: 'invalid JSON frame from daemon' });
+      emitError(err);
+      failPending(err);
+      socket.destroy();
       return;
     }
     if (typeof frame.notify === 'string') {
@@ -132,11 +163,7 @@ export async function connectDaemonClient(
   socket.on('close', () => {
     closed = true;
     rl.close();
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(new KernelError('daemon_connection_closed'));
-    }
-    pending.clear();
+    failPending(new KernelError('daemon_connection_closed'));
   });
 
   return {
@@ -157,7 +184,15 @@ export async function connectDaemonClient(
           timer,
         });
         socket.write(`${JSON.stringify({ id, method, params })}\n`, (err) => {
-          if (err) socket.destroy();
+          if (err) {
+            const entry = pending.get(id);
+            if (entry) {
+              pending.delete(id);
+              clearTimeout(entry.timer);
+              entry.reject(new KernelError('daemon_connection_error', { cause: err, detail: err.message }));
+            }
+            socket.destroy();
+          }
         });
       });
     },
@@ -165,6 +200,11 @@ export async function connectDaemonClient(
     onNotification(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
+    },
+
+    onError(listener) {
+      errorListeners.add(listener);
+      return () => { errorListeners.delete(listener); };
     },
 
     close() {

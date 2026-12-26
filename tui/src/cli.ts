@@ -821,17 +821,21 @@ if (invalidLanguage) {
       }
       await new Promise<void>((resolve) => {
         let closing = false;
+        let timer: ReturnType<typeof setInterval> | undefined;
+        const onSignal = () => { shutdown(); };
         const shutdown = () => {
           if (closing) return;
           closing = true;
+          if (timer !== undefined) clearInterval(timer);
+          process.off('SIGINT', onSignal);
+          process.off('SIGTERM', onSignal);
           void server.stop().finally(() => resolve());
         };
-        process.once('SIGINT', shutdown);
-        process.once('SIGTERM', shutdown);
-        const timer = setInterval(() => {
+        process.once('SIGINT', onSignal);
+        process.once('SIGTERM', onSignal);
+        timer = setInterval(() => {
           void readDaemonDescriptor().then((current) => {
             if (current === undefined || current.instanceId !== descriptor.instanceId) {
-              clearInterval(timer);
               shutdown();
             }
           }).catch(() => {});
@@ -870,13 +874,33 @@ if (invalidLanguage) {
           client.close();
         }
         const deadline = Date.now() + 5_000;
+        let stopped = false;
         while (Date.now() < deadline) {
-          const remaining = await readDaemonDescriptor().catch(() => undefined);
-          if (remaining === undefined || remaining.instanceId !== descriptor.instanceId) break;
+          const remaining = await readDaemonDescriptor();
+          if (remaining === undefined || remaining.instanceId !== descriptor.instanceId) {
+            stopped = true;
+            break;
+          }
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
-        if (jsonFlag) console.log(JSON.stringify({ stopped: true, pid: descriptor.pid, instanceId: descriptor.instanceId }));
-        else console.log(t(`daemon 已停止：pid=${descriptor.pid}`, `daemon stopped: pid=${descriptor.pid}`));
+        if (!stopped) {
+          if (jsonFlag) {
+            console.log(JSON.stringify({
+              stopped: false,
+              error: { code: 'cli_daemon_stop_timeout', detail: `daemon pid ${descriptor.pid} did not exit within 5000ms` },
+            }));
+          } else {
+            console.error(t(
+              `daemon 停止超时：pid=${descriptor.pid} 仍在运行`,
+              `daemon stop timed out: pid=${descriptor.pid} is still active`,
+            ));
+          }
+          process.exitCode = 1;
+        } else if (jsonFlag) {
+          console.log(JSON.stringify({ stopped: true, pid: descriptor.pid, instanceId: descriptor.instanceId }));
+        } else {
+          console.log(t(`daemon 已停止：pid=${descriptor.pid}`, `daemon stopped: pid=${descriptor.pid}`));
+        }
       }
     } else {
       printFailure(

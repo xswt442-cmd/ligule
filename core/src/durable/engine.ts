@@ -41,6 +41,7 @@ export interface DurableEngineOptions {
 export interface DurableEngine {
   readonly store: DurableTaskStore;
   readonly scheduler: DurableScheduler;
+  readonly clock: DurableClock;
   /** Idempotently submit a new task keyed by `requestId`. */
   submit(input: DurableSubmissionInput): DurableSubmissionResult;
   /** Fetch a task by ID. */
@@ -100,6 +101,71 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
   const clock = options.clock ?? SYSTEM_DURABLE_CLOCK;
   const store = createDurableTaskStore(options.db, { migrate: options.migrate });
 
+  const processDueInTx = (tx: SqliteDatabase, now: number): {
+    readonly woken: DurableTaskRecord[];
+    readonly timedOut: DurableTaskRecord[];
+  } => {
+    const woken: DurableTaskRecord[] = [];
+    const timedOut: DurableTaskRecord[] = [];
+    for (const task of store.listByStatus(['sleeping'], tx)) {
+      if (task.wakeAt !== null && task.wakeAt <= now) {
+        const next: DurableTaskRecord = {
+          ...task,
+          status: 'pending',
+          wakeAt: null,
+          updatedAt: now,
+        };
+        store.updateTask(next, tx);
+        woken.push(next);
+      }
+    }
+    for (const task of store.listByStatus(['waiting_signal'], tx)) {
+      if (task.signalTimeoutAt !== null && task.signalTimeoutAt <= now) {
+        const next: DurableTaskRecord = {
+          ...task,
+          status: 'pending',
+          signalKey: null,
+          signalTimeoutAt: null,
+          signalPayload: { timedOut: true },
+          updatedAt: now,
+        };
+        store.updateTask(next, tx);
+        timedOut.push(next);
+      }
+    }
+    return { woken, timedOut };
+  };
+
+  const cascadeChildrenInTx = (
+    tx: SqliteDatabase,
+    rootId: string,
+    rootStatus: 'failed' | 'aborted',
+    now: number,
+  ): DurableTaskRecord[] => {
+    const updated: DurableTaskRecord[] = [];
+    const queue: string[] = [rootId];
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      const children = store.listChildren(parentId, tx);
+      for (const child of children) {
+        queue.push(child.id);
+        if (isTerminalStatus(child.status)) continue;
+        const nextChild: DurableTaskRecord = {
+          ...child,
+          status: 'aborted',
+          wakeAt: null,
+          signalKey: null,
+          signalTimeoutAt: null,
+          outcome: { code: 'parent_terminated', detail: `parent task ${rootId} entered ${rootStatus}` },
+          updatedAt: now,
+        };
+        store.updateTask(nextChild, tx);
+        updated.push(nextChild);
+      }
+    }
+    return updated;
+  };
+
   const cascadeTerminate = (
     rootId: string,
     rootStatus: 'failed' | 'aborted',
@@ -122,66 +188,17 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
         store.updateTask(next, tx);
         updated.push(next);
       }
-
-      const queue: string[] = [rootId];
-      while (queue.length > 0) {
-        const parentId = queue.shift()!;
-        const children = store.listChildren(parentId, tx);
-        for (const child of children) {
-          queue.push(child.id);
-          if (isTerminalStatus(child.status)) continue;
-          const nextChild: DurableTaskRecord = {
-            ...child,
-            status: 'aborted',
-            wakeAt: null,
-            signalKey: null,
-            signalTimeoutAt: null,
-            outcome: { code: 'parent_terminated', detail: `parent task ${rootId} entered ${rootStatus}` },
-            updatedAt: now,
-          };
-          store.updateTask(nextChild, tx);
-          updated.push(nextChild);
-        }
-      }
+      updated.push(...cascadeChildrenInTx(tx, rootId, rootStatus, now));
       return updated;
     });
   };
 
   const processDue = (): DurableTaskRecord[] => {
     const now = clock.now();
-    const woken: DurableTaskRecord[] = [];
-    options.db.transaction((tx) => {
-      const sleeping = store.listByStatus(['sleeping'], tx);
-      for (const task of sleeping) {
-        if (task.wakeAt !== null && task.wakeAt <= now) {
-          const next: DurableTaskRecord = {
-            ...task,
-            status: 'pending',
-            wakeAt: null,
-            updatedAt: now,
-          };
-          store.updateTask(next, tx);
-          woken.push(next);
-        }
-      }
-
-      const waiting = store.listByStatus(['waiting_signal'], tx);
-      for (const task of waiting) {
-        if (task.signalTimeoutAt !== null && task.signalTimeoutAt <= now) {
-          const next: DurableTaskRecord = {
-            ...task,
-            status: 'pending',
-            signalKey: null,
-            signalTimeoutAt: null,
-            signalPayload: { timedOut: true },
-            updatedAt: now,
-          };
-          store.updateTask(next, tx);
-          woken.push(next);
-        }
-      }
+    return options.db.transaction((tx) => {
+      const { woken, timedOut } = processDueInTx(tx, now);
+      return [...woken, ...timedOut];
     });
-    return woken;
   };
 
   const scheduler = createDurableScheduler({
@@ -196,6 +213,7 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
   const engine: DurableEngine = {
     store,
     scheduler,
+    clock,
 
     submit(input) {
       if (typeof input.requestId !== 'string' || input.requestId.trim() === '') {
@@ -209,6 +227,11 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
         const existingTaskId = store.getSubmissionTaskId(input.requestId, tx);
         if (existingTaskId !== undefined) {
           const existingTask = requireTask(store, existingTaskId, tx);
+          if (existingTask.ownerSessionId !== input.sessionId) {
+            throw new KernelError('durable_request_session_mismatch', {
+              detail: `requestId ${input.requestId} belongs to a different session`,
+            });
+          }
           return {
             requestId: input.requestId,
             taskId: existingTaskId,
@@ -281,6 +304,9 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       const now = clock.now();
       return options.db.transaction((tx) => {
         const task = requireTask(store, taskId, tx);
+        if (isTerminalStatus(task.status)) {
+          throw new KernelError('durable_task_terminal', { detail: `${taskId}: ${task.status}` });
+        }
         const next: DurableTaskRecord = {
           ...task,
           dispatched: true,
@@ -440,6 +466,7 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
               },
               updatedAt: now,
             }, tx);
+            cascadeChildrenInTx(tx, task.id, 'failed', now);
             unknownOutcomeTaskIds.push(task.id);
             continue;
           }
@@ -461,35 +488,14 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
               },
               updatedAt: now,
             }, tx);
+            cascadeChildrenInTx(tx, task.id, 'failed', now);
             failedMaxAttemptTaskIds.push(task.id);
           }
         }
 
-        for (const task of store.listByStatus(['sleeping'], tx)) {
-          if (task.wakeAt !== null && task.wakeAt <= now) {
-            store.updateTask({
-              ...task,
-              status: 'pending',
-              wakeAt: null,
-              updatedAt: now,
-            }, tx);
-            wokenTaskIds.push(task.id);
-          }
-        }
-
-        for (const task of store.listByStatus(['waiting_signal'], tx)) {
-          if (task.signalTimeoutAt !== null && task.signalTimeoutAt <= now) {
-            store.updateTask({
-              ...task,
-              status: 'pending',
-              signalKey: null,
-              signalTimeoutAt: null,
-              signalPayload: { timedOut: true },
-              updatedAt: now,
-            }, tx);
-            timedOutSignalTaskIds.push(task.id);
-          }
-        }
+        const due = processDueInTx(tx, now);
+        for (const task of due.woken) wokenTaskIds.push(task.id);
+        for (const task of due.timedOut) timedOutSignalTaskIds.push(task.id);
       });
 
       scheduler.reschedule();

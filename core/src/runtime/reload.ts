@@ -138,10 +138,23 @@ export function createRuntimeReloader<T>(options: RuntimeReloaderOptions<T>): Ru
     let waitedForTurn = false;
     try {
       if (options.isTurnActive?.() === true) {
+        if (options.waitForTurnBoundary === undefined) {
+          throw new KernelError('runtime_reload_boundary_unavailable', {
+            detail: 'active turn is running and no waitForTurnBoundary handler is configured',
+          });
+        }
         waitedForTurn = await waitWithTimeout(options.waitForTurnBoundary, timeoutMs);
       }
     } catch (error) {
-      await Promise.resolve().then(() => staged.dispose()).catch(() => {});
+      const cleanupErrors: unknown[] = [];
+      try {
+        await staged.dispose();
+      } catch (disposeError) {
+        cleanupErrors.push(disposeError);
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], 'runtime reload boundary wait and rollback cleanup failed');
+      }
       return {
         ok: false,
         version,
@@ -160,7 +173,15 @@ export function createRuntimeReloader<T>(options: RuntimeReloaderOptions<T>): Ru
       active = staged;
       version = nextVersion;
     } catch (error) {
-      await Promise.resolve().then(() => staged.dispose()).catch(() => {});
+      const cleanupErrors: unknown[] = [];
+      try {
+        await staged.dispose();
+      } catch (disposeError) {
+        cleanupErrors.push(disposeError);
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], 'runtime reload commit and rollback cleanup failed');
+      }
       return {
         ok: false,
         version,
@@ -172,7 +193,7 @@ export function createRuntimeReloader<T>(options: RuntimeReloaderOptions<T>): Ru
     }
 
     // Phase 4: dispose previous generation after swap succeeds.
-    await Promise.resolve().then(() => previous.dispose()).catch(() => {});
+    await previous.dispose();
 
     return {
       ok: true,

@@ -40,9 +40,24 @@ export interface DurableInteractionMetadata {
 export interface SettleInteractionResult {
   readonly settled: boolean;
   readonly duplicate: boolean;
+  readonly deniedCode?: string;
   readonly signalKey: string;
   readonly mayRemember: boolean;
   readonly taskIds: readonly string[];
+}
+
+const PERMISSION_PROFILE_RANK: Readonly<Record<string, number>> = Object.freeze({
+  'read-only': 0,
+  'workspace-write': 1,
+  'full-access': 2,
+});
+
+function exceedsGrantCeiling(ceiling: string | undefined, requestedProfile: unknown): boolean {
+  if (ceiling === undefined || typeof requestedProfile !== 'string') return false;
+  const ceilingRank = PERMISSION_PROFILE_RANK[ceiling];
+  const requestedRank = PERMISSION_PROFILE_RANK[requestedProfile];
+  if (ceilingRank === undefined || requestedRank === undefined) return false;
+  return requestedRank > ceilingRank;
 }
 
 /**
@@ -89,14 +104,39 @@ export function settleInteraction(options: {
   readonly requestId: string;
   readonly source: InteractionResponseSource;
   readonly response: Record<string, unknown>;
+  readonly requestedPermissionProfile?: string;
 }): SettleInteractionResult {
   const signalKey = interactionSignalKey(options.sessionId, options.runId, options.requestId);
+  const waiting = options.engine.store.listBySignalKey(signalKey);
+  if (waiting.length === 0) {
+    return {
+      settled: false,
+      duplicate: true,
+      signalKey,
+      mayRemember: false,
+      taskIds: [],
+    };
+  }
+  const requestedProfile = options.requestedPermissionProfile ?? options.response.permissionProfile;
+  for (const task of waiting) {
+    const metadata = task.checkpoint as Partial<DurableInteractionMetadata> | null;
+    if (exceedsGrantCeiling(metadata?.grantCeiling, requestedProfile)) {
+      return {
+        settled: false,
+        duplicate: false,
+        deniedCode: 'grant_ceiling_exceeded',
+        signalKey,
+        mayRemember: false,
+        taskIds: [],
+      };
+    }
+  }
   const mayRemember = options.source === 'human';
   const delivered = options.engine.deliverSignal(signalKey, {
     source: options.source,
     mayRemember,
     response: options.response,
-    settledAt: Date.now(),
+    settledAt: options.engine.clock.now(),
   });
   if (delivered.length === 0) {
     return {

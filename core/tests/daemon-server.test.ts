@@ -71,19 +71,29 @@ test('daemon server authenticates clients, replays missed events, and settles ap
       assert.equal(replayed.latestCursor, c3);
       assert.deepEqual(replayed.frames.map((f) => f.cursor), [c2, c3]);
 
-      // Client A responds to approval first; Client B receives settlement broadcast.
+      // Client B (desktop -> human) tries to send after Client A (tui -> human) already settled.
       const firstReply = await clientA2.request<{ settled: boolean; duplicate: boolean; mayRemember: boolean }>(
         'approval.respond',
-        { sessionId: 's-1', requestId: 'req-1', source: 'human', response: { decision: 'allow' } },
+        { sessionId: 's-1', requestId: 'req-1', source: 'controller', response: { decision: 'allow' } },
       );
+      // Identity is derived from authenticated client kind (`tui` -> human), ignoring payload `source`.
       assert.deepEqual(firstReply, { settled: true, duplicate: false, mayRemember: true });
 
       // Client B duplicate response is safely rejected without mutating outcome.
       const duplicateReply = await clientB.request<{ settled: boolean; duplicate: boolean; mayRemember: boolean }>(
         'approval.respond',
-        { sessionId: 's-1', requestId: 'req-1', source: 'controller', response: { decision: 'deny' } },
+        { sessionId: 's-1', requestId: 'req-1', source: 'human', response: { decision: 'deny' } },
       );
       assert.deepEqual(duplicateReply, { settled: false, duplicate: true, mayRemember: false });
+
+      // Control client cannot forge `source: 'human'` via request payload.
+      const controlClient = await connectDaemonClient(descriptor, 'control');
+      const controlReply = await controlClient.request<{ settled: boolean; duplicate: boolean; mayRemember: boolean }>(
+        'approval.respond',
+        { sessionId: 's-1', requestId: 'req-control-only', source: 'human', response: { decision: 'allow' } },
+      );
+      assert.deepEqual(controlReply, { settled: true, duplicate: false, mayRemember: false });
+      controlClient.close();
 
       // Allow notification flush.
       await new Promise((resolve) => setTimeout(resolve, 30));

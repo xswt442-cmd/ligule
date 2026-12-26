@@ -126,6 +126,32 @@ test('durable interaction signal enforces unique settlement and human-only memor
   assert.equal(humanReply.settled, true);
   assert.equal(humanReply.mayRemember, true);
 
+  // Grant ceiling enforcement denies escalated permission profiles.
+  parkInteraction({
+    engine,
+    taskId: turn.taskId,
+    metadata: {
+      kind: 'approval',
+      sessionId: 's-2',
+      runId: 'r-2',
+      requestId: 'req-app-ceiling',
+      tool: 'exec',
+      grantCeiling: 'workspace-write',
+      requestedAt: engine.clock.now(),
+    },
+  });
+  const escalated = settleInteraction({
+    engine,
+    sessionId: 's-2',
+    runId: 'r-2',
+    requestId: 'req-app-ceiling',
+    source: 'controller',
+    response: { decision: 'allow' },
+    requestedPermissionProfile: 'full-access',
+  });
+  assert.equal(escalated.settled, false);
+  assert.equal(escalated.deniedCode, 'grant_ceiling_exceeded');
+
   engine.close();
   db.close();
 });

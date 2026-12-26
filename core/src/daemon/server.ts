@@ -6,15 +6,16 @@
  */
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
-import { createInterface } from 'node:readline';
 import { KernelError } from '../errors.js';
 import { claimDaemonDescriptor, releaseDaemonDescriptor } from './lifecycle.js';
 import { createSessionReplayBuffer, type SessionReplayBuffer } from './replay.js';
 import {
   cleanupSocketEndpoint,
+  DAEMON_HANDSHAKE_TIMEOUT_MS,
   DAEMON_PROTOCOL_VERSION,
   daemonDescriptorPath,
   generateDaemonToken,
+  MAX_DAEMON_FRAME_BYTES,
   prepareSocketEndpoint,
   resolveDaemonEndpoint,
   secureSocketEndpoint,
@@ -237,7 +238,11 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         case 'question.respond': {
           const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
           const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-          const source = params.source === 'human' ? 'human' : 'controller';
+          // Derive identity strictly from the authenticated handshake client kind.
+          // Request payload fields (`params.source`) cannot escalate to `human`.
+          const source: 'human' | 'controller' = client.kind === 'tui' || client.kind === 'desktop'
+            ? 'human'
+            : 'controller';
           const response = (typeof params.response === 'object' && params.response !== null && !Array.isArray(params.response)
             ? params.response
             : {}) as Record<string, unknown>;
@@ -267,9 +272,28 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
 
   const handleSocket = (socket: Socket): void => {
     let authenticated: ConnectedClient | undefined;
-    const rl = createInterface({ input: socket });
+    let buffer = Buffer.alloc(0);
+    let closed = false;
+    const handshakeTimer = setTimeout(() => {
+      if (!authenticated && !closed) {
+        sendFrame(socket, { ok: false, error: { code: 'daemon_handshake_timeout', detail: 'handshake timeout' } });
+        socket.destroy();
+      }
+    }, DAEMON_HANDSHAKE_TIMEOUT_MS);
+    handshakeTimer.unref();
 
-    rl.on('line', (line) => {
+    const cleanup = (): void => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(handshakeTimer);
+      buffer = Buffer.alloc(0);
+      if (authenticated) {
+        // Disconnect only drops client subscriptions; background runs continue unaffected.
+        clients.delete(authenticated.id);
+      }
+    };
+
+    const handleLine = (line: string): void => {
       const trimmed = line.trim();
       if (trimmed === '') return;
       let parsed: unknown;
@@ -292,6 +316,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           socket.end();
           return;
         }
+        clearTimeout(handshakeTimer);
         const kind = (parsed as { client: DaemonClientKind }).client;
         authenticated = {
           id: randomUUID(),
@@ -306,19 +331,34 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
         void handleRequest(authenticated, parsed as Record<string, unknown>);
       }
-    });
+    };
 
-    socket.on('close', () => {
-      rl.close();
-      if (authenticated) {
-        // Disconnect only drops client subscriptions; background runs continue unaffected.
-        clients.delete(authenticated.id);
+    socket.on('data', (chunk: Buffer) => {
+      if (closed) return;
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        const newline = buffer.indexOf(0x0a);
+        if (newline < 0) {
+          if (buffer.length > MAX_DAEMON_FRAME_BYTES) {
+            sendFrame(socket, { ok: false, error: { code: 'daemon_frame_too_large', detail: `frame exceeds ${MAX_DAEMON_FRAME_BYTES} bytes` } });
+            socket.destroy();
+          }
+          return;
+        }
+        if (newline > MAX_DAEMON_FRAME_BYTES) {
+          sendFrame(socket, { ok: false, error: { code: 'daemon_frame_too_large', detail: `frame exceeds ${MAX_DAEMON_FRAME_BYTES} bytes` } });
+          socket.destroy();
+          return;
+        }
+        const line = buffer.subarray(0, newline).toString('utf8');
+        buffer = buffer.subarray(newline + 1);
+        handleLine(line);
+        if (closed) return;
       }
     });
-    socket.on('error', () => {
-      rl.close();
-      if (authenticated) clients.delete(authenticated.id);
-    });
+
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
   };
 
   const start = async (): Promise<DaemonDescriptor> => {
@@ -337,8 +377,16 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       secureSocketEndpoint(endpoint);
     } catch (error) {
       server = undefined;
-      await releaseDaemonDescriptor(instanceId, descriptorPath).catch(() => {});
       cleanupSocketEndpoint(endpoint);
+      const cleanupErrors: unknown[] = [];
+      try {
+        await releaseDaemonDescriptor(instanceId, descriptorPath);
+      } catch (releaseError) {
+        cleanupErrors.push(releaseError);
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], `daemon listen failed and descriptor cleanup failed: ${endpoint}`);
+      }
       throw new KernelError('daemon_listen_failed', { cause: error, detail: endpoint });
     }
     return descriptor;
@@ -347,6 +395,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   const stop = (): Promise<void> => {
     if (stopping !== undefined) return stopping;
     stopping = (async () => {
+      const errors: unknown[] = [];
       for (const client of clients.values()) {
         client.socket.end();
         client.socket.destroy();
@@ -357,9 +406,21 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         server = undefined;
         await new Promise<void>((resolve) => srv.close(() => resolve()));
       }
-      await Promise.resolve(options.onCheckpoint?.()).catch(() => {});
+      if (options.onCheckpoint !== undefined) {
+        try {
+          await options.onCheckpoint();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
       cleanupSocketEndpoint(endpoint);
-      await releaseDaemonDescriptor(instanceId, descriptorPath).catch(() => {});
+      try {
+        await releaseDaemonDescriptor(instanceId, descriptorPath);
+      } catch (error) {
+        errors.push(error);
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'daemon stop cleanup failed');
     })();
     return stopping;
   };
