@@ -25,7 +25,7 @@ test('the entry table only gates methods the wire protocol declares', () => {
 });
 
 test('every entry-gated method is denied without the trusted local UI and allowed with it', () => {
-  assert.equal(ENTRY_TRUSTED_UI.size, 21);
+  assert.equal(ENTRY_TRUSTED_UI.size, 24);
   const expected: Readonly<Record<string, string>> = {
     'workspace.trust': 'workspace_trust_control_unavailable',
     'session.side.create': 'side_session_trusted_ui_required',
