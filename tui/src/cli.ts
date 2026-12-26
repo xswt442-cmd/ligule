@@ -6,10 +6,10 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import {
-  applyMigrations, CORE_SCHEMA_MIGRATIONS, createConfigStore, createDurableEngine, createHost, createInteractivePermissionContext, createKernel, createPermissionContext, createSessionLog,
-  DEFAULT_MODE, defaultStateDatabasePath, detectPermissionCapabilities, discoverSkills, extensionSources, hostProviderFromConfig, isTrusted, KernelError,
+  createConfigStore, createHost, createInteractivePermissionContext, createKernel, createPermissionContext, createSessionLog,
+  DEFAULT_MODE, detectPermissionCapabilities, discoverSkills, extensionSources, hostProviderFromConfig, isTrusted, KernelError,
   languageOf, listWorkspaceSessions, loadAssembly, loadConfigLayers, loadProjectConfig, minimalPlugin, modeDirectories,
-  networkPlugin, openSqliteDatabase, providerFromConfig, readRegistry, registryPathOf, serveHost, sessionDirectories, skillDirectories,
+  networkPlugin, openHostRuntimeStorage, providerFromConfig, readRegistry, registryPathOf, serveHost, sessionDirectories, skillDirectories,
   summarizeVerdicts, textOf, type Locale, type PermissionContext,
 } from '@ligule/core/tui.js';
 import { providerDiagnosticText, runtimeFailureText } from './tui/errors.js';
@@ -422,9 +422,14 @@ async function runOneRound(
   allowFullAccess = false,
 ): Promise<Record<string, unknown>> {
   const permission = allowFullAccess ? await fullAccessPermission(config) : undefined;
-  const host = createHost({ config, provider: providerFromConfig(config), policy: config.policy, extensions, configLayers: layers,
-    ...(permission === undefined ? {} : { permission }), screenCaptureConsent: screenCaptureFlag, ...selection });
+  const storage = openHostRuntimeStorage();
   const approvals = terminalApprovals();
+  let host: ReturnType<typeof createHost> | undefined;
+  try {
+  const activeHost = createHost({ config, provider: providerFromConfig(config), policy: config.policy, extensions, configLayers: layers,
+    sqlite: storage.sqlite, durable: storage.durable,
+    ...(permission === undefined ? {} : { permission }), screenCaptureConsent: screenCaptureFlag, ...selection });
+  host = activeHost;
   const connection: Pick<Connection, 'notify' | 'request'> = {
     notify: machineRunOutput ? () => {} : printNotification,
     // 该终端输入通道只处理允许或拒绝审批。普通命令行没有可回答模型提问的交互界面。
@@ -444,7 +449,7 @@ async function runOneRound(
       while (String(answer).trim().toLowerCase() === 'd') {
         const detailsRef = typeof fields.detailsRef === 'string' ? fields.detailsRef : '';
         try {
-          const details = await host.handle({ method: 'approval.details', params: { sessionId: fields.sessionId, requestId: detailsRef } }, connection);
+          const details = await activeHost.handle({ method: 'approval.details', params: { sessionId: fields.sessionId, requestId: detailsRef } }, connection);
           if (isRecord(details) && isRecord(details.args)) process.stderr.write(`${JSON.stringify(details.args, null, 2)}\n`);
           else process.stderr.write(t('无法读取待审批内容。\n', 'Pending details are unavailable.\n'));
         } catch (error) {
@@ -459,22 +464,21 @@ async function runOneRound(
       return { decision: /^y(es)?$/i.test(answer.trim()) ? 'allow' : 'deny' };
     },
   };
-  try {
     // 指定会话编号时只能恢复已有记录；记录不存在就返回错误，不创建空会话。
     // `--mode` 有值时传给 Host；否则由 Host 从记录恢复模式并校验其摘要。
     const opened = responseRecord(await (sessionId === undefined
-      ? await host.handle({ method: 'session.create', params: {} }, connection)
-      : await host.handle({ method: 'session.open', params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) } }, connection)));
+      ? await activeHost.handle({ method: 'session.create', params: {} }, connection)
+      : await activeHost.handle({ method: 'session.open', params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) } }, connection)));
     const openedId = responseString(opened, 'sessionId');
     const eventsBefore = machineRunOutput
-      ? responseRecord(await host.handle({ method: 'session.read', params: { sessionId: openedId } }, connection)).events
+      ? responseRecord(await activeHost.handle({ method: 'session.read', params: { sessionId: openedId } }, connection)).events
       : undefined;
     const previousRunIds = new Set(Array.isArray(eventsBefore)
       ? eventsBefore.filter(isRecord).filter(event => event.kind === 'user' && isRecord(event.run))
         .map(event => (event.run as Record<string, unknown>).runId).filter((id): id is string => typeof id === 'string')
       : []);
     const terminalEvidence = async (requestedRunId?: string): Promise<{ runId?: string; state: string }> => {
-      const snapshot = responseRecord(await host.handle({ method: 'session.read', params: { sessionId: openedId } }, connection));
+      const snapshot = responseRecord(await activeHost.handle({ method: 'session.read', params: { sessionId: openedId } }, connection));
       if (!Array.isArray(snapshot.events)) throw new KernelError('host_response_invalid');
       const events = snapshot.events.filter(isRecord);
       const user = events.filter(event => event.kind === 'user' && isRecord(event.run))
@@ -494,7 +498,7 @@ async function runOneRound(
     };
     let result: Record<string, unknown>;
     try {
-      result = responseRecord(await host.handle({ method: 'run.start', params: { sessionId: openedId, input: text } }, connection));
+      result = responseRecord(await activeHost.handle({ method: 'run.start', params: { sessionId: openedId, input: text } }, connection));
     } catch (error) {
       if (!machineRunOutput) throw error;
       const fields = errorFields(error);
@@ -534,7 +538,11 @@ async function runOneRound(
     return { version: 1, status: 'completed', state, sessionId: openedId, runId, usage: { iterations, modelCalls } };
   } finally {
     approvals.close();
-    await host.release();
+    try {
+      await host?.release();
+    } finally {
+      storage.close();
+    }
   }
 }
 
@@ -673,15 +681,12 @@ if (invalidLanguage) {
     );
   } else {
     let host: ReturnType<typeof createHost> | undefined;
-    let sqlite: ReturnType<typeof openSqliteDatabase> | undefined;
-    let durable: ReturnType<typeof createDurableEngine> | undefined;
+    let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
     try {
       const root = resolve(projectFlag ?? process.cwd());
       const { config } = await configSnapshot(root);
-      sqlite = openSqliteDatabase({ path: defaultStateDatabasePath() });
-      applyMigrations(sqlite, CORE_SCHEMA_MIGRATIONS);
-      durable = createDurableEngine({ db: sqlite, migrate: false });
-      host = createHost({ config, provider: hostProviderFromConfig(config), permissionControl: true, sqlite, durable });
+      storage = openHostRuntimeStorage();
+      host = createHost({ config, provider: hostProviderFromConfig(config), permissionControl: true, sqlite: storage.sqlite, durable: storage.durable });
       const connection: Pick<Connection, 'notify' | 'request'> = {
         notify() {},
         request: async () => { throw new KernelError('cli_interaction_unavailable'); },
@@ -725,9 +730,11 @@ if (invalidLanguage) {
       const fields = errorFields(error);
       printFailure(fields.code ?? 'cli_memory_failed', fields.detail);
     } finally {
-      await host?.release();
-      durable?.close();
-      sqlite?.close();
+      try {
+        await host?.release();
+      } finally {
+        storage?.close();
+      }
     }
   }
 } else if (command === 'storage') {
@@ -1079,8 +1086,11 @@ if (invalidLanguage) {
   }
 } else if (command === 'host') {
   // Desktop 或脚本启动此进程后，双方通过 stdio 逐行交换 JSON；本地不开放网络端口。
+  let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
   try {
     const { config, extensions, layers } = await configSnapshot();
+    storage = openHostRuntimeStorage();
+    process.once('exit', () => storage?.close());
     // 启动端负责解析可写配置层的路径；Host 只接收层名、允许字段和读取版本。
     // 同时传入四层配置以便报告值的来源；`--config` 层只读。
     // `ligule host` 提供配置写入接口，普通 TUI 和 `ligule run` 不开放此入口。
@@ -1098,9 +1108,12 @@ if (invalidLanguage) {
       // 启动端解析路径和文件名；Host 只接收层名、允许字段和读取版本。
       configLayers: layers,
       configStoreFor: (projectRoot, ownLayers) => createConfigStore({ projectRoot, layers: ownLayers }),
+      sqlite: storage.sqlite,
+      durable: storage.durable,
       ...resolveMode(config),
     });
   } catch (error) {
+    storage?.close();
     const fields = errorFields(error);
     printFailure(fields.code ?? 'cli_host_failed', fields.detail);
   }

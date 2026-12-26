@@ -55,7 +55,7 @@ export function isEligibleForMemoryExtraction(input: MemoryExtractionEligibility
   if (input.ephemeral === true || input.isOperationSession === true || input.isSubagent === true) {
     return { eligible: false, sourceLastSeq: -1 };
   }
-  if (input.events.some((event) => event.kind === 'operationStarted')) {
+  if (input.events.some((event) => event.kind === 'operationStarted' || event.kind === 'sideSessionOrigin')) {
     return { eligible: false, sourceLastSeq: -1 };
   }
   if (input.events.some((event) => {
@@ -93,7 +93,6 @@ function requestIdOf(sessionId: string, sourceLastSeq: number): string {
 
 export interface ScheduleMemoryExtractionInput {
   readonly durable: DurableEngine;
-  readonly sqlite: SqliteDatabase;
   readonly config: MemoryConfig;
   readonly sessionId: string;
   readonly workspaceIdentity: string;
@@ -158,7 +157,10 @@ function buildRolloutExcerpt(events: readonly SessionEvent[]): string {
   const joined = lines.join('\n');
   const bytes = Buffer.from(joined, 'utf8');
   if (bytes.length <= MAX_EXCERPT_BYTES) return joined;
-  return bytes.subarray(bytes.length - MAX_EXCERPT_BYTES).toString('utf8');
+  let start = bytes.length - MAX_EXCERPT_BYTES;
+  // Advance past any UTF-8 continuation bytes so slicing never yields a leading replacement character.
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString('utf8');
 }
 
 interface ParsedExtraction {

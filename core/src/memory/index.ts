@@ -41,6 +41,5 @@ export {
 } from './prompt-index.js';
 export {
   createMemoryService,
-  type ExtendedMemoryService,
   type MemoryServiceOptions,
 } from './service.js';

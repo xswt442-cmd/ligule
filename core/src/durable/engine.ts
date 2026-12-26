@@ -82,6 +82,8 @@ export interface DurableEngine {
   resume(): DurableResumeSummary;
   /** Stop the wake scheduler timer. */
   close(): void;
+  /** Subscribe to wake events emitted by scheduler ticks and startup recovery. */
+  registerWakeHandler(handler: (tasks: readonly DurableTaskRecord[]) => void): () => void;
 }
 
 function requireTask(store: DurableTaskStore, taskId: string, tx?: SqliteDatabase): DurableTaskRecord {
@@ -201,12 +203,19 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
     });
   };
 
+  const wakeHandlers = new Set<(tasks: readonly DurableTaskRecord[]) => void>();
+  const notifyWake = (tasks: readonly DurableTaskRecord[]): void => {
+    if (tasks.length === 0) return;
+    options.onWake?.(tasks);
+    for (const handler of wakeHandlers) handler(tasks);
+  };
+
   const scheduler = createDurableScheduler({
     clock,
     getNextWakeAt: () => store.nextWakeAt(),
     onTick: () => {
       const woken = processDue();
-      if (woken.length > 0) options.onWake?.(woken);
+      if (woken.length > 0) notifyWake(woken);
     },
   });
 
@@ -499,6 +508,12 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       });
 
       scheduler.reschedule();
+      if (wokenTaskIds.length > 0) {
+        const woken = wokenTaskIds
+          .map((taskId) => store.getTask(taskId))
+          .filter((task): task is DurableTaskRecord => task !== undefined);
+        notifyWake(woken);
+      }
       return {
         requeuedTaskIds,
         unknownOutcomeTaskIds,
@@ -508,7 +523,15 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       };
     },
 
+    registerWakeHandler(handler) {
+      wakeHandlers.add(handler);
+      return () => {
+        wakeHandlers.delete(handler);
+      };
+    },
+
     close() {
+      wakeHandlers.clear();
       scheduler.stop();
     },
   };

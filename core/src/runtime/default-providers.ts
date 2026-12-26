@@ -179,26 +179,6 @@ function defaultResolveProvider(config: ConfigSnapshot, generation: RuntimeGener
   return Object.freeze(runtimeProvider);
 }
 
-/**
- * Default disabled memory service used until v0.1.6 wires persistent memory pipelines.
- *
- * @experimental
- */
-export function createDisabledMemoryService(): MemoryService {
-  return Object.freeze({
-    enabled: false,
-    async read() {
-      return Object.freeze([]);
-    },
-    async write() {
-      throw new KernelError('runtime_memory_disabled');
-    },
-    async remove() {
-      throw new KernelError('runtime_memory_disabled');
-    },
-  });
-}
-
 function defaultResolveRoleProvider(
   config: ConfigSnapshot,
   role: ModelRole,

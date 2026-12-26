@@ -3,7 +3,7 @@
 // Ink 和 React 是可选依赖；缺少时 TUI 返回 `tui_dependency_missing`，其他 CLI 命令仍可使用。
 import { createElement } from 'react';
 import { render, type RenderOptions } from 'ink';
-import { createConnection, createInteractivePermissionContext, createMemoryConnectionPair, serveHost } from '@ligule/core/tui.js';
+import { createConnection, createInteractivePermissionContext, createMemoryConnectionPair, openHostRuntimeStorage, serveHost } from '@ligule/core/tui.js';
 import { connectTuiClientToDaemon, type DaemonTuiClientBridge } from './daemon-attach.js';
 import { App } from './app.js';
 import type { TuiClient } from './app.js';
@@ -40,9 +40,11 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
       ? config.boundary
       : process.cwd();
   let pair: ReturnType<typeof createMemoryConnectionPair> | undefined;
+  let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
   let host: ReturnType<typeof serveHost> | undefined;
   let daemonBridge: DaemonTuiClientBridge | undefined;
   let client: TuiClient;
+  try {
   if (daemon) {
     daemonBridge = await connectTuiClientToDaemon(workspaceRoot);
     client = daemonBridge.client;
@@ -52,16 +54,16 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
       shellConfig: config,
       workspaceRoot,
     });
+    storage = openHostRuntimeStorage();
     // 启动 TUI 前已确认 stdin 和 stdout 连接交互式终端，因此可以处理用户提问。
     host = serveHost({
       ...hostOptions,
       input: pair.host.input, output: pair.host.output, config, provider, policy, logger, modeName, modePaths, extensions,
-      interactive: true, permission, permissionControl: true,
+      interactive: true, permission, permissionControl: true, sqlite: storage.sqlite, durable: storage.durable,
     });
     // 内存连接与此处创建的 Host 配对；`TuiClient` 定义协议方法在本进程中的响应结构。
     client = createConnection(pair.client) as TuiClient;
   }
-  try {
     const created = await client.request('session.create', {});
     if (!isRecord(created) || typeof created.sessionId !== 'string') throw new Error('tui_session_create_invalid');
     const { sessionId } = created;
@@ -115,10 +117,16 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
     } finally {
       if (daemonBridge !== undefined) {
         daemonBridge.close();
-      } else if (pair !== undefined && host !== undefined) {
-        // 界面退出后关闭客户端连接；Host 收到 EOF 后会取消活动轮次并按逆序释放插件。
-        pair.client.output.end();
-        await host.release();
+      } else {
+        try {
+          if (pair !== undefined && host !== undefined) {
+            // 界面退出后关闭客户端连接；Host 收到 EOF 后会取消活动轮次并按逆序释放插件。
+            pair.client.output.end();
+            await host.release();
+          }
+        } finally {
+          storage?.close();
+        }
       }
     }
   }

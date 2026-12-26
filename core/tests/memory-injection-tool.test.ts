@@ -7,6 +7,7 @@ import { parseMemoryConfig } from '../dist/memory/config.js';
 import { listMemoryItems } from '../dist/memory/consolidate.js';
 import { mountMemoryIndexFragment } from '../dist/memory/prompt-index.js';
 import { createMemoryTool } from '../dist/tools/memory.js';
+import { createPermissionContext } from '../dist/kernel/permission.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
 
@@ -48,7 +49,18 @@ test('memory index mounts strictly after PROMPT_BOUNDARY and memory read increme
     assert.ok(boundaryIdx >= 0 && indexIdx > boundaryIdx, 'memory index must appear after PROMPT_BOUNDARY');
     assert.ok(Buffer.byteLength(rendered.slice(indexIdx), 'utf8') <= 512 + 128);
 
-    const tool = createMemoryTool({ config, sqlite: db, workspaceIdentity: 'ws-1', memoriesDir: join(dir, 'memories') });
+    const tool = createMemoryTool({
+      config,
+      sqlite: db,
+      workspaceIdentity: 'ws-1',
+      memoriesDir: join(dir, 'memories'),
+      currentPermission: () => createPermissionContext('workspace-write', 'policy', {
+        filesystemRead: 'full',
+        filesystemWrite: 'partial',
+        network: 'full',
+        process: 'full',
+      }),
+    });
     const status = await tool.run({ action: 'status' });
     assert.match(status.text, /items: 2 \(pinned: 1\)/);
 

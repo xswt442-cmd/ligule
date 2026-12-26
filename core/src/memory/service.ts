@@ -4,15 +4,15 @@
  * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
  */
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type { DurableEngine } from '../durable/engine.js';
-import type { DurableTaskRecord } from '../durable/types.js';
 import { KernelError } from '../errors.js';
 import type { ModelProvider } from '../kernel/loop.js';
 import type { MemoryEntry, MemoryService } from '../runtime/seams.js';
-import type { SessionEvent } from '../session/event-types.js';
-import type { usageEvent } from '../session/usage.js';
+import { withLockedAtomicFile } from '../storage/locked-file.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import { DEFAULT_MEMORY_CONFIG, type MemoryConfig } from './config.js';
+import { defaultMemoriesRoot, forgetMemoryItem, syncMemoryMarkdownAndGit } from './consolidate.js';
 import {
   isEligibleForMemoryExtraction,
   latestExtractedSeqFor,
@@ -20,7 +20,6 @@ import {
   queryMemoryExtractions,
   runMemoryExtractionTask,
   scheduleMemoryExtraction,
-  type MemoryExtractionRecord,
 } from './extract.js';
 import { redactMemoryText } from './redact.js';
 
@@ -31,25 +30,9 @@ export interface MemoryServiceOptions {
   readonly resolveProvider?: () => ModelProvider;
 }
 
-export interface ExtendedMemoryService extends MemoryService {
-  readonly config: MemoryConfig;
-  scheduleExtraction(input: {
-    readonly sessionId: string;
-    readonly workspaceIdentity: string;
-    readonly events: readonly SessionEvent[];
-    readonly ephemeral?: boolean;
-    readonly isOperationSession?: boolean;
-    readonly isSubagent?: boolean;
-  }): DurableTaskRecord | null;
-  runDueExtractions(input: {
-    readonly readEvents: (sessionId: string) => Promise<readonly SessionEvent[]>;
-    readonly isSessionActive: (sessionId: string) => boolean;
-    readonly onUsage?: (sessionId: string, event: NonNullable<ReturnType<typeof usageEvent>>) => void | Promise<void>;
-  }): Promise<number>;
-  queryExtractions(options?: { readonly workspaceIdentity?: string; readonly limit?: number }): MemoryExtractionRecord[];
-}
-
-export function createMemoryService(options: MemoryServiceOptions = {}): ExtendedMemoryService {
+export function createMemoryService(
+  options: MemoryServiceOptions = {},
+): MemoryService & Required<Pick<MemoryService, 'config' | 'scheduleExtraction' | 'runDueExtractions' | 'queryExtractions'>> {
   const config = options.config ?? DEFAULT_MEMORY_CONFIG;
   const sqlite = options.sqlite;
   const durable = options.durable;
@@ -79,7 +62,7 @@ export function createMemoryService(options: MemoryServiceOptions = {}): Extende
     });
   }
 
-  const service: ExtendedMemoryService = {
+  const service: MemoryService & Required<Pick<MemoryService, 'config' | 'scheduleExtraction' | 'runDueExtractions' | 'queryExtractions'>> = {
     enabled: true,
     config,
     async read(scope: string, query?: string): Promise<readonly MemoryEntry[]> {
@@ -101,23 +84,37 @@ export function createMemoryService(options: MemoryServiceOptions = {}): Extende
       })));
     },
     async write(entry: MemoryEntry): Promise<void> {
-      const now = Date.now();
-      const safeKey = redactMemoryText(entry.key).text.trim();
-      const safeValue = redactMemoryText(entry.value).text;
-      const summary = safeValue.split(/\r?\n/u)[0]?.slice(0, 200) ?? safeKey;
-      sqlite.prepare(`
-        INSERT INTO memory_items (
-          id, scope, slug, title, summary, body, source_extraction_ids_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)
-        ON CONFLICT(scope, slug) DO UPDATE SET
-          title = excluded.title,
-          summary = excluded.summary,
-          body = excluded.body,
-          updated_at = excluded.updated_at;
-      `).run(randomUUID(), entry.scope, safeKey, safeKey, summary, safeValue, now, now);
+      const memoriesDir = defaultMemoriesRoot();
+      const lockPath = join(memoriesDir, '.consolidate.lock');
+      await withLockedAtomicFile(lockPath, {
+        run: async () => {
+          const now = Date.now();
+          const safeKey = redactMemoryText(entry.key).text.trim();
+          const safeValue = redactMemoryText(entry.value).text;
+          const summary = safeValue.split(/\r?\n/u)[0]?.slice(0, 200) ?? safeKey;
+          sqlite.prepare(`
+            INSERT INTO memory_items (
+              id, scope, slug, title, summary, body, source_extraction_ids_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)
+            ON CONFLICT(scope, slug) DO UPDATE SET
+              title = excluded.title,
+              summary = excluded.summary,
+              body = excluded.body,
+              updated_at = CASE
+                WHEN memory_items.title = excluded.title
+                  AND memory_items.summary = excluded.summary
+                  AND memory_items.body = excluded.body
+                THEN memory_items.updated_at
+                ELSE excluded.updated_at
+              END;
+          `).run(randomUUID(), entry.scope, safeKey, safeKey, summary, safeValue, now, now);
+          await syncMemoryMarkdownAndGit(sqlite, memoriesDir, `memory: write ${entry.scope}/${safeKey}`);
+          return { write: false as const, result: undefined };
+        },
+      });
     },
     async remove(scope: string, key: string): Promise<void> {
-      sqlite.prepare('DELETE FROM memory_items WHERE scope = ? AND slug = ?;').run(scope, key);
+      await forgetMemoryItem({ db: sqlite, scope, slug: key });
     },
     scheduleExtraction(input) {
       if (durable === undefined) return null;
@@ -133,17 +130,20 @@ export function createMemoryService(options: MemoryServiceOptions = {}): Extende
       if (!eligibility.eligible) return null;
       return scheduleMemoryExtraction({
         durable,
-        sqlite,
         config,
         sessionId: input.sessionId,
         workspaceIdentity: input.workspaceIdentity,
         sourceLastSeq: eligibility.sourceLastSeq,
       });
     },
-    async runDueExtractions({ readEvents, isSessionActive, onUsage }) {
+    async runDueExtractions({ readEvents, isSessionActive, skipResume, onUsage }) {
       if (durable === undefined || options.resolveProvider === undefined) return 0;
-      const resumed = durable.resume();
-      const pendingIds = new Set([...resumed.wokenTaskIds, ...resumed.requeuedTaskIds]);
+      const pendingIds = new Set<string>();
+      if (skipResume !== true) {
+        const resumed = durable.resume();
+        for (const id of resumed.wokenTaskIds) pendingIds.add(id);
+        for (const id of resumed.requeuedTaskIds) pendingIds.add(id);
+      }
       const pending = durable.store.listByStatus(['pending'])
         .filter((task) => task.kind === MEMORY_EXTRACT_TASK_KIND && (pendingIds.has(task.id) || task.wakeAt === null || task.wakeAt <= durable.clock.now()));
       const seen = new Set<string>();

@@ -36,7 +36,6 @@ export {
   createDefaultModelService,
   createDefaultSandboxService,
   createDefaultSessionStoreService,
-  createDisabledMemoryService,
   registerDefaultRuntimeServices,
   type DefaultRuntimeServiceOverrides,
 } from './default-providers.js';

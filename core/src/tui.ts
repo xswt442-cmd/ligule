@@ -43,9 +43,7 @@ export { pushHistory, flushHistory, historyPathOf, loadHistory, rememberHistory 
 export { clipboardPayload, copyToClipboard, writeClipboard, type ClipboardResult } from './capability/clipboard.js';
 export { editInExternalEditor } from './capability/editor.js';
 export { createMemoryConnectionPair } from './host/memory.js';
-export { defaultStateDatabasePath, openSqliteDatabase } from './storage/sqlite.js';
-export { applyMigrations, CORE_SCHEMA_MIGRATIONS } from './storage/migrations.js';
-export { createDurableEngine } from './durable/engine.js';
+export { openHostRuntimeStorage, type HostRuntimeStorage } from './host/runtime-storage.js';
 
 export type { AgentPresetPage, AgentPresetSummary } from './kernel/agent-presets.js';
 export type { AgentPresetPreview } from './tools/subagent.js';

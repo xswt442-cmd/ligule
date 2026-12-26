@@ -11,9 +11,9 @@ import {
   consolidateMemories,
   forgetMemoryItem,
   listMemoryItems,
+  MEMORY_EXTRACT_TASK_KIND,
   memoryConfigOf,
   mountMemoryIndexFragment,
-  type ExtendedMemoryService,
 } from '../memory/index.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
@@ -427,7 +427,7 @@ export function createHost({
   const sandboxService = runtime.resolve(SANDBOX_SERVICE);
   const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
-  const memoryService = runtime.resolve(MEMORY_SERVICE) as ExtendedMemoryService;
+  const memoryService = runtime.resolve(MEMORY_SERVICE);
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
   const resolveHostRoleProvider = (
@@ -820,6 +820,67 @@ export function createHost({
   const pendingApprovalDetails: PendingApprovalDetails = new Map();
   const building = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
+  let memoryDrainPromise: Promise<void> | undefined;
+  let memoryDrainPending = false;
+  async function readSessionEventsForMemory(sessionId: string): Promise<readonly SessionEvent[]> {
+    const active = sessions.get(sessionId);
+    if (active !== undefined) return await active.session.read();
+    if (sqlite === undefined) return [];
+    const row = sqlite.prepare('SELECT project_root FROM sessions WHERE id = ?;').get(sessionId) as { project_root?: string } | undefined;
+    const root = typeof row?.project_root === 'string' && row.project_root !== '' ? row.project_root : defaultEnvironment.projectRoot;
+    const env = await environmentFor(root).catch(() => defaultEnvironment);
+    const log = sessionStoreService.openLog({ directory: env.directory, id: sessionId });
+    try {
+      return await log.read();
+    } finally {
+      await log.close();
+    }
+  }
+  function drainDueMemoryExtractions(): Promise<void> {
+    if (closing !== undefined || durable === undefined || sqlite === undefined || !memoryService.enabled || typeof memoryService.runDueExtractions !== 'function') {
+      return Promise.resolve();
+    }
+    if (memoryDrainPromise !== undefined) {
+      memoryDrainPending = true;
+      return memoryDrainPromise;
+    }
+    memoryDrainPromise = (async () => {
+      try {
+        do {
+          memoryDrainPending = false;
+          if (closing !== undefined) break;
+          await memoryService.runDueExtractions!({
+            skipResume: true,
+            readEvents: readSessionEventsForMemory,
+            isSessionActive: (sid) => sessions.get(sid)?.running !== undefined,
+            onUsage: async (sid, event) => {
+              const active = sessions.get(sid);
+              if (active !== undefined) await active.session.append(event);
+              else logger?.log?.('memory extraction usage', { sessionId: sid, purpose: event.purpose, input: event.input, output: event.output });
+            },
+          });
+        } while (memoryDrainPending && closing === undefined);
+      } catch (error) {
+        logger?.error?.('memory extraction failed', { code: errorCode(error) ?? 'memory_extraction_failed', detail: errorMessage(error) });
+      } finally {
+        memoryDrainPromise = undefined;
+      }
+    })();
+    return memoryDrainPromise;
+  }
+  const unregisterMemoryWake = durable?.registerWakeHandler((tasks) => {
+    if (tasks.some((task) => task.kind === MEMORY_EXTRACT_TASK_KIND)) {
+      void drainDueMemoryExtractions();
+    }
+  });
+  if (durable !== undefined && sqlite !== undefined && memoryService.enabled && typeof memoryService.runDueExtractions === 'function') {
+    queueMicrotask(() => {
+      if (closing !== undefined) return;
+      const hasDue = durable.store.listByStatus(['pending']).some((task) =>
+        task.kind === MEMORY_EXTRACT_TASK_KIND && (task.wakeAt === null || task.wakeAt <= durable.clock.now()));
+      if (hasDue) void drainDueMemoryExtractions();
+    });
+  }
   async function recordOperationFinished(state: HostSessionState, terminal: {
     readonly state: OperationTerminalState;
     readonly exitCode?: number;
@@ -1994,7 +2055,7 @@ export function createHost({
       supportsImages: () => live.imageInput === true,
       compaction: () => state.compaction ?? null,
       ...(sqlite === undefined ? {} : { sqlite }),
-      memoryConfig: memoryConfigOf(config),
+      memoryConfig: memoryConfigOf(env.config),
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,
@@ -2007,7 +2068,7 @@ export function createHost({
     cleanup.push(() => assembly.dispose());
     await installSessionPrompt(prompt, env.projectRoot, config.instructions, skills);
     if (sqlite !== undefined) {
-      cleanup.push(mountMemoryIndexFragment(prompt, sqlite, workspaceIdentity(env.projectRoot), memoryConfigOf(config)));
+      cleanup.push(mountMemoryIndexFragment(prompt, sqlite, workspaceIdentity(env.projectRoot), memoryConfigOf(env.config)));
     }
     const installedExtensions = await installSessionExtensions(kernel, extensions, state.permission, fragments, state.listeners, logger);
     extensionHookRegistry = installedExtensions.hooks;
@@ -2272,12 +2333,14 @@ export function createHost({
                     errors: ['The run ended before a valid structured result was submitted.'],
                   }, summary, evidenceOptions);
               const receipt = await publishRunResult(session.directory, workspaceIdentity(state.environment.projectRoot), state.id, runId, result);
-              if (status === 'completed' && memoryService.enabled && typeof memoryService.scheduleExtraction === 'function') {
+              const envMemory = memoryConfigOf(state.environment.config);
+              if (status === 'completed' && envMemory.enabled && memoryService.enabled && typeof memoryService.scheduleExtraction === 'function') {
                 const events = await session.read();
                 memoryService.scheduleExtraction({
                   sessionId: state.id,
                   workspaceIdentity: workspaceIdentity(state.environment.projectRoot),
                   events,
+                  ephemeral: state.operationOnly === true,
                   isOperationSession: state.operationOnly === true,
                 });
               }
@@ -3315,14 +3378,12 @@ export function createHost({
           throw new KernelError('protocol_args_invalid');
         }
         case 'memory.list': {
-          const cfg = memoryConfigOf(config);
+          const env = await environmentFor(message.params.projectRoot);
+          const cfg = memoryConfigOf(env.config);
           if (!cfg.enabled || sqlite === undefined) return { enabled: cfg.enabled, items: [] };
-          const root = typeof message.params.projectRoot === 'string' && message.params.projectRoot.trim() !== ''
-            ? resolve(message.params.projectRoot)
-            : typeof config.workspaceRoot === 'string' ? config.workspaceRoot : undefined;
           const scope = typeof message.params.scope === 'string' && message.params.scope.trim() !== ''
             ? message.params.scope.trim()
-            : root === undefined ? undefined : workspaceIdentity(root);
+            : workspaceIdentity(env.projectRoot);
           const query = typeof message.params.query === 'string' ? message.params.query : undefined;
           const limit = typeof message.params.limit === 'number' && Number.isSafeInteger(message.params.limit)
             ? message.params.limit
@@ -3330,22 +3391,25 @@ export function createHost({
           return {
             enabled: true,
             items: listMemoryItems(sqlite, {
-              ...(scope === undefined ? {} : { scope }),
+              scope,
               ...(query === undefined ? {} : { query }),
               ...(limit === undefined ? {} : { limit }),
             }),
           };
         }
         case 'memory.forget': {
-          if (sqlite === undefined) throw new KernelError('runtime_memory_disabled');
+          const env = await environmentFor(message.params.projectRoot);
+          const cfg = memoryConfigOf(env.config);
+          if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
           const scope = requiredString(message.params.scope, 'scope');
           const slug = requiredString(message.params.slug, 'slug');
           return await forgetMemoryItem({ db: sqlite, scope, slug });
         }
         case 'memory.consolidate': {
-          const cfg = memoryConfigOf(config);
+          const env = await environmentFor(message.params.projectRoot);
+          const cfg = memoryConfigOf(env.config);
           if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
-          const providerForConsolidate = resolveHostRoleProvider(config, 'memory');
+          const providerForConsolidate = resolveHostRoleProvider(env.config, 'memory');
           if (providerForConsolidate.pending) {
             throw new KernelError('host_model_config_missing', { detail: 'memory consolidation model provider is pending' });
           }
@@ -3789,6 +3853,8 @@ export function createHost({
       }
       closing = (async () => {
         const failures = [];
+        unregisterMemoryWake?.();
+        await memoryDrainPromise;
         await Promise.allSettled([...building]);
         const opened = [...sessions.values()];
         for (const state of opened) state.running?.abort();

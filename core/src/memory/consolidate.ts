@@ -4,11 +4,12 @@
  *
  * @experimental Introduced in v0.1.6; contract may evolve before v0.2.0.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { dataRoot } from '../data-root.js';
 import type { ModelProvider } from '../kernel/loop.js';
 import { withLockedAtomicFile } from '../storage/locked-file.js';
@@ -63,28 +64,39 @@ function ensureWithin(baseDir: string, targetPath: string): string {
   return resolvedTarget;
 }
 
-function runGit(cwd: string, args: readonly string[]): { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: Error } {
-  const result = spawnSync('git', [...args], {
-    cwd,
-    encoding: 'utf8',
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  return {
-    status: result.status,
-    stdout: (result.stdout ?? '').trim(),
-    stderr: (result.stderr ?? '').trim(),
-    ...(result.error === undefined ? {} : { error: result.error }),
-  };
+const execFileAsync = promisify(execFile);
+
+async function runGit(cwd: string, args: readonly string[]): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: Error }> {
+  try {
+    const result = await execFileAsync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return {
+      status: 0,
+      stdout: (result.stdout ?? '').trim(),
+      stderr: (result.stderr ?? '').trim(),
+    };
+  } catch (err) {
+    const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+    return {
+      status: typeof e.code === 'number' ? e.code : null,
+      stdout: typeof e.stdout === 'string' ? e.stdout.trim() : '',
+      stderr: typeof e.stderr === 'string' ? e.stderr.trim() : '',
+      error: err instanceof Error ? err : new Error(String(err)),
+    };
+  }
 }
 
-function commitMemoriesGitBaseline(memoriesDir: string, message: string): {
+async function commitMemoriesGitBaseline(memoriesDir: string, message: string): Promise<{
   readonly gitAvailable: boolean;
   readonly gitCommitted: boolean;
   readonly commitSha?: string;
   readonly warning?: string;
-} {
-  const probe = runGit(memoriesDir, ['--version']);
+}> {
+  const probe = await runGit(memoriesDir, ['--version']);
   if (probe.error !== undefined || probe.status !== 0) {
     return {
       gitAvailable: false,
@@ -93,23 +105,23 @@ function commitMemoriesGitBaseline(memoriesDir: string, message: string): {
     };
   }
   if (!existsSync(join(memoriesDir, '.git'))) {
-    const init = runGit(memoriesDir, ['init']);
+    const init = await runGit(memoriesDir, ['init']);
     if (init.status !== 0) {
       return { gitAvailable: true, gitCommitted: false, warning: `git init failed: ${init.stderr}` };
     }
-    runGit(memoriesDir, ['config', '--local', 'user.name', 'Ligule Memory']);
-    runGit(memoriesDir, ['config', '--local', 'user.email', 'memory@local']);
+    await runGit(memoriesDir, ['config', '--local', 'user.name', 'Ligule Memory']);
+    await runGit(memoriesDir, ['config', '--local', 'user.email', 'memory@local']);
   }
-  const add = runGit(memoriesDir, ['add', '-A']);
+  const add = await runGit(memoriesDir, ['add', '-A']);
   if (add.status !== 0) {
     return { gitAvailable: true, gitCommitted: false, warning: `git add failed: ${add.stderr}` };
   }
-  const status = runGit(memoriesDir, ['status', '--porcelain']);
+  const status = await runGit(memoriesDir, ['status', '--porcelain']);
   if (status.status !== 0) {
     return { gitAvailable: true, gitCommitted: false, warning: `git status failed: ${status.stderr}` };
   }
   if (status.stdout === '') {
-    const head = runGit(memoriesDir, ['rev-parse', 'HEAD']);
+    const head = await runGit(memoriesDir, ['rev-parse', 'HEAD']);
     return {
       gitAvailable: true,
       gitCommitted: false,
@@ -117,16 +129,16 @@ function commitMemoriesGitBaseline(memoriesDir: string, message: string): {
     };
   }
   // Ensure repo-local committer identity exists even if `.git` was pre-initialized externally.
-  const name = runGit(memoriesDir, ['config', '--local', '--get', 'user.name']);
-  if (name.status !== 0 || name.stdout === '') runGit(memoriesDir, ['config', '--local', 'user.name', 'Ligule Memory']);
-  const email = runGit(memoriesDir, ['config', '--local', '--get', 'user.email']);
-  if (email.status !== 0 || email.stdout === '') runGit(memoriesDir, ['config', '--local', 'user.email', 'memory@local']);
+  const name = await runGit(memoriesDir, ['config', '--local', '--get', 'user.name']);
+  if (name.status !== 0 || name.stdout === '') await runGit(memoriesDir, ['config', '--local', 'user.name', 'Ligule Memory']);
+  const email = await runGit(memoriesDir, ['config', '--local', '--get', 'user.email']);
+  if (email.status !== 0 || email.stdout === '') await runGit(memoriesDir, ['config', '--local', 'user.email', 'memory@local']);
 
-  const commit = runGit(memoriesDir, ['commit', '-m', message]);
+  const commit = await runGit(memoriesDir, ['commit', '-m', message]);
   if (commit.status !== 0) {
     return { gitAvailable: true, gitCommitted: false, warning: `git commit failed: ${commit.stderr}` };
   }
-  const head = runGit(memoriesDir, ['rev-parse', 'HEAD']);
+  const head = await runGit(memoriesDir, ['rev-parse', 'HEAD']);
   return {
     gitAvailable: true,
     gitCommitted: true,
@@ -291,6 +303,41 @@ async function syncMarkdownFiles(memoriesDir: string, items: readonly MemoryItem
   return { written, removed };
 }
 
+/** Return all memory items across every scope without truncation for Markdown sync. */
+export function listAllMemoryItems(db: SqliteDatabase): MemoryItemRecord[] {
+  const rows = db.prepare(`
+    SELECT * FROM memory_items
+    ORDER BY pinned DESC, usage_count DESC, COALESCE(last_used_at, updated_at) DESC;
+  `).all() as unknown as RawMemoryItemRow[];
+  return rows.map(toItemRecord);
+}
+
+/** Sync all SQLite `memory_items` to Markdown and commit an isolated Git baseline under `memoriesDir`. */
+export async function syncMemoryMarkdownAndGit(
+  db: SqliteDatabase,
+  memoriesDir: string,
+  commitMessage: string,
+): Promise<{
+  readonly written: number;
+  readonly removed: number;
+  readonly gitAvailable: boolean;
+  readonly gitCommitted: boolean;
+  readonly commitSha?: string;
+  readonly warning?: string;
+}> {
+  const items = listAllMemoryItems(db);
+  const synced = await syncMarkdownFiles(memoriesDir, items);
+  const git = await commitMemoriesGitBaseline(memoriesDir, commitMessage);
+  return {
+    written: synced.written,
+    removed: synced.removed,
+    gitAvailable: git.gitAvailable,
+    gitCommitted: git.gitCommitted,
+    ...(git.commitSha === undefined ? {} : { commitSha: git.commitSha }),
+    ...(git.warning === undefined ? {} : { warning: git.warning }),
+  };
+}
+
 export async function forgetMemoryItem(options: {
   readonly db: SqliteDatabase;
   readonly memoriesDir?: string;
@@ -298,21 +345,31 @@ export async function forgetMemoryItem(options: {
   readonly slug: string;
 }): Promise<{ readonly removed: boolean; readonly gitAvailable: boolean; readonly gitCommitted: boolean; readonly warning?: string }> {
   const memoriesDir = options.memoriesDir ?? defaultMemoriesRoot();
+  const existing = options.db.prepare('SELECT id FROM memory_items WHERE scope = ? AND slug = ?;').get(options.scope, options.slug);
+  if (existing === undefined) {
+    return { removed: false, gitAvailable: true, gitCommitted: false };
+  }
   const lockPath = join(memoriesDir, '.consolidate.lock');
-  return await withLockedAtomicFile(lockPath, {
+  return await withLockedAtomicFile<{
+    readonly removed: boolean;
+    readonly gitAvailable: boolean;
+    readonly gitCommitted: boolean;
+    readonly warning?: string;
+  }>(lockPath, {
     run: async () => {
       const deleted = options.db.prepare('DELETE FROM memory_items WHERE scope = ? AND slug = ?;').run(options.scope, options.slug);
       const removed = Number(deleted.changes ?? 0) > 0;
-      const items = listMemoryItems(options.db, { limit: 500 });
-      await syncMarkdownFiles(memoriesDir, items);
-      const git = commitMemoriesGitBaseline(memoriesDir, `memory: forget ${options.scope}/${options.slug}`);
+      if (!removed) {
+        return { write: false as const, result: { removed: false, gitAvailable: true, gitCommitted: false } };
+      }
+      const synced = await syncMemoryMarkdownAndGit(options.db, memoriesDir, `memory: forget ${options.scope}/${options.slug}`);
       return {
         write: false as const,
         result: {
-          removed,
-          gitAvailable: git.gitAvailable,
-          gitCommitted: git.gitCommitted,
-          ...(git.warning === undefined ? {} : { warning: git.warning }),
+          removed: true,
+          gitAvailable: synced.gitAvailable,
+          gitCommitted: synced.gitCommitted,
+          ...(synced.warning === undefined ? {} : { warning: synced.warning }),
         },
       };
     },
@@ -474,7 +531,13 @@ export async function consolidateMemories(options: {
               summary = excluded.summary,
               body = excluded.body,
               source_extraction_ids_json = excluded.source_extraction_ids_json,
-              updated_at = excluded.updated_at;
+              updated_at = CASE
+                WHEN memory_items.title = excluded.title
+                  AND memory_items.summary = excluded.summary
+                  AND memory_items.body = excluded.body
+                THEN memory_items.updated_at
+                ELSE excluded.updated_at
+              END;
           `).run(
             randomUUID(),
             draft.scope,
@@ -494,9 +557,8 @@ export async function consolidateMemories(options: {
         return Number(pruned.changes ?? 0);
       });
 
-      const currentItems = listMemoryItems(options.db, { limit: 500 });
-      const synced = await syncMarkdownFiles(memoriesDir, currentItems);
-      const git = commitMemoriesGitBaseline(
+      const synced = await syncMemoryMarkdownAndGit(
+        options.db,
         memoriesDir,
         `memory: consolidate ${drafts.length} items (pruned ${prunedCount})`,
       );
@@ -507,10 +569,10 @@ export async function consolidateMemories(options: {
           prunedCount,
           filesWritten: synced.written,
           filesRemoved: synced.removed,
-          gitAvailable: git.gitAvailable,
-          gitCommitted: git.gitCommitted,
-          ...(git.commitSha === undefined ? {} : { commitSha: git.commitSha }),
-          ...(git.warning === undefined ? {} : { warning: git.warning }),
+          gitAvailable: synced.gitAvailable,
+          gitCommitted: synced.gitCommitted,
+          ...(synced.commitSha === undefined ? {} : { commitSha: synced.commitSha }),
+          ...(synced.warning === undefined ? {} : { warning: synced.warning }),
         },
       };
     },
