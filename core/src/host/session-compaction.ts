@@ -1,12 +1,13 @@
 import { currentKernelExecutionContext } from '../kernel/execution-context.js';
 import type { LoopCompaction, LoopProgressEvent } from '../kernel/loop.js';
-import { hasRoleRoute, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
+import { hasRoleRoute, modelSelection, resolveModel, resolveRoleSelection, type ModelRole } from '../kernel/model-services.js';
 import { prefixDigestOf, staticSystemPrefixOf } from '../kernel/prompt.js';
 import {
   classifyCacheAttribution,
   computeHitRate,
   historyHeadHashOf,
   historyMessageHashesOf,
+  latestCacheLedgerEntry,
   recordCacheLedgerEntry,
   summarizeCacheHealth,
   summarizeCacheRows,
@@ -67,9 +68,23 @@ export function createSessionCompaction({
   const memoryLedger: CacheLedgerRow[] = [];
   const lastHistoryByPurpose = new Map<string, { hashes: string[]; headHash: string }>();
 
-  function stableHistoryHash(purpose: string, messages: readonly unknown[]): string {
+  function stableHistoryHash(purpose: string, messages: readonly unknown[]): { readonly headHash: string; readonly prefixHashes: string[] } {
     const currentHashes = historyMessageHashesOf(messages);
-    const previous = lastHistoryByPurpose.get(purpose);
+    let previous = lastHistoryByPurpose.get(purpose);
+    if (previous === undefined && sqlite !== undefined) {
+      try {
+        const persisted = latestCacheLedgerEntry(sqlite, options.id, purpose);
+        if (persisted?.historyPrefixHashes !== undefined) {
+          previous = { hashes: [...persisted.historyPrefixHashes], headHash: persisted.historyHeadHash };
+        }
+      } catch (error) {
+        options.logger?.log?.('cache ledger baseline read failed', {
+          sessionId: options.id,
+          purpose,
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     const isPrefix = previous !== undefined
       && previous.hashes.length <= currentHashes.length
       && previous.hashes.every((hash, index) => currentHashes[index] === hash);
@@ -77,7 +92,7 @@ export function createSessionCompaction({
       ? previous.headHash
       : historyHeadHashOf(messages);
     lastHistoryByPurpose.set(purpose, { hashes: currentHashes, headHash });
-    return headHash;
+    return { headHash, prefixHashes: currentHashes };
   }
 
   function recordCache(
@@ -98,7 +113,7 @@ export function createSessionCompaction({
       ? { provider: meta.providerName, ...(meta.modelName === undefined ? {} : { model: meta.modelName }) }
       : (telemetryModel?.() ?? { provider: provider.name, ...(provider.model === null ? {} : { model: provider.model }) });
     const { prefixHash, toolsHash } = prefixDigestOf(staticSystemPrefixOf(request.system), Array.isArray(request.tools) ? request.tools : []);
-    const historyHeadHash = stableHistoryHash(purpose, request.messages);
+    const { headHash: historyHeadHash, prefixHashes: historyPrefixHashes } = stableHistoryHash(purpose, request.messages);
     const entry = {
       sessionId: options.id,
       ...(meta?.runId === undefined ? {} : { runId: meta.runId }),
@@ -109,6 +124,7 @@ export function createSessionCompaction({
       prefixHash,
       toolsHash,
       historyHeadHash,
+      historyPrefixHashes,
       inputTokens: usage.input,
       hitInputTokens: usage.cache?.hitInputTokens ?? null,
       missInputTokens: usage.cache?.missInputTokens ?? null,
@@ -116,7 +132,15 @@ export function createSessionCompaction({
       outputTokens: usage.output,
     };
     if (sqlite !== undefined) {
-      recordCacheLedgerEntry(sqlite, entry);
+      try {
+        recordCacheLedgerEntry(sqlite, entry);
+      } catch (error) {
+        options.logger?.log?.('cache ledger write failed', {
+          sessionId: options.id,
+          purpose: entry.purpose,
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
       return;
     }
     const previous = memoryLedger.filter((row) => row.purpose === entry.purpose).at(-1);
@@ -148,19 +172,25 @@ export function createSessionCompaction({
   }
 
   let activeCompactionProvider: HostProvider | undefined;
+  let ownsCompactionProvider = false;
   let activeCompactionRunId: string | undefined;
-  function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options) {
-    const primarySelection = resolveRoleSelection(model, 'primary');
-    const selectedModel = resolveModel(model, primarySelection);
+  function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options, explicit = state.generation.explicit === true) {
+    const selectedSelection = explicit && model.selection !== undefined
+      ? modelSelection(model.selection)
+      : (resolveRoleSelection(model, 'primary') ?? (model.selection !== undefined ? modelSelection(model.selection) : undefined));
+    const selectedModel = resolveModel(model, selectedSelection);
     const outputTokens = generationOptions.outputTokens ?? selectedModel.outputTokens;
     const limits = compactionLimitsOf(config, selectedModel.serviceContextTokens, outputTokens);
     const previousCompactionProvider = activeCompactionProvider;
-    const compactionProvider = resolveRoleProvider !== undefined && hasRoleRoute(model, 'compaction')
-      ? resolveRoleProvider('compaction', generationOptions, model)
+    const previousOwned = ownsCompactionProvider;
+    const nextOwned = resolveRoleProvider !== undefined && hasRoleRoute(model, 'compaction');
+    const compactionProvider = nextOwned
+      ? resolveRoleProvider!('compaction', generationOptions, model)
       : provider;
     const wrappedCompactionProvider = limits === undefined ? undefined : progressProvider(compactionProvider, reportProgress);
-    activeCompactionProvider = wrappedCompactionProvider;
-    if (previousCompactionProvider !== undefined && previousCompactionProvider !== provider && previousCompactionProvider !== compactionProvider) {
+    activeCompactionProvider = compactionProvider;
+    ownsCompactionProvider = nextOwned;
+    if (previousOwned && previousCompactionProvider !== undefined && previousCompactionProvider !== compactionProvider && previousCompactionProvider !== provider) {
       previousCompactionProvider.close?.();
     }
     return limits === undefined ? null : createCompactionImpl({

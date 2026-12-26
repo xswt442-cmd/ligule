@@ -191,7 +191,7 @@ export interface HostSessionBase {
   operationSourceSessionId?: string;
   operationRevoked?: boolean;
   operationFinished?: boolean;
-  readonly environment: ProjectEnvironment;
+  environment: ProjectEnvironment;
   readonly managedProcesses: ManagedProcessRegistry;
   readonly fileChanges: FileChangeStore;
   readonly managedGrantId?: string;
@@ -249,7 +249,7 @@ export interface HostSessionState extends HostSessionBase {
   readonly subagents: SubagentRuntime;
   readonly runDelegated: (input: string, options: DelegatedRunOptions) => Promise<DelegatedRunResult>;
   compaction: ReturnType<typeof createCompaction> | null;
-  readonly rebuildCompaction: (model: Record<string, unknown>, options?: HostGenerationOptions) => ReturnType<typeof createCompaction> | null;
+  readonly rebuildCompaction: (model: Record<string, unknown>, options?: HostGenerationOptions, explicit?: boolean) => ReturnType<typeof createCompaction> | null;
 }
 
 interface DelegatedRunOptions {

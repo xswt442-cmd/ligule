@@ -24,6 +24,7 @@ import { createResponsesProvider } from '../dist/model/responses.js';
 import { queryCacheLedger, summarizeCacheHealth } from '../dist/session/cache-ledger.js';
 import { createBlock, createCheckpointFile, writeCheckpointFile } from '../dist/session/checkpoint.js';
 import { createCompaction } from '../dist/session/compaction.js';
+import { sessionDirectory } from '../dist/session/list.js';
 import { createSessionLog } from '../dist/session/session.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
@@ -187,6 +188,18 @@ test('P9.2: createHost + DurableEngine fake clock auto-drains memory_extract onW
     const connection = { notify() {}, request: async () => { throw new Error('unused'); } };
     try {
       const created = await host.handle({ method: 'session.create', params: {} }, connection) as { sessionId: string };
+      await host.handle({ method: 'session.close', params: { sessionId: created.sessionId } }, connection);
+      const log = createSessionLog({ directory: sessionDirectory({ workspaceRoot: project, boundary: project }), id: created.sessionId });
+      await log.acquire();
+      let turnSeq = 0;
+      try {
+        await log.append({ kind: 'user', text: 'remember this build rule' });
+        await log.append({ kind: 'assistant', text: 'noted', toolCalls: [] });
+        const turnEvent = await log.append({ kind: 'turn', state: 'completed' });
+        turnSeq = Number(turnEvent.seq);
+      } finally {
+        await log.close();
+      }
       const wsId = workspaceIdentity(project);
       const memCfg = parseMemoryConfig({ enabled: true, idleDelayMs: 1000, extractBatchLimit: 4 });
       const task = scheduleMemoryExtraction({
@@ -194,7 +207,7 @@ test('P9.2: createHost + DurableEngine fake clock auto-drains memory_extract onW
         config: memCfg,
         sessionId: created.sessionId,
         workspaceIdentity: wsId,
-        sourceLastSeq: 2,
+        sourceLastSeq: turnSeq,
       });
       assert.ok(task !== null);
       assert.equal(task.kind, MEMORY_EXTRACT_TASK_KIND);
