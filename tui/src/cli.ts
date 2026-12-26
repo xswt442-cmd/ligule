@@ -423,9 +423,10 @@ async function runOneRound(
 ): Promise<Record<string, unknown>> {
   const permission = allowFullAccess ? await fullAccessPermission(config) : undefined;
   const storage = openHostRuntimeStorage();
-  const approvals = terminalApprovals();
+  let approvals: ReturnType<typeof terminalApprovals> | undefined;
   let host: ReturnType<typeof createHost> | undefined;
   try {
+  approvals = terminalApprovals();
   const activeHost = createHost({ config, provider: providerFromConfig(config), policy: config.policy, extensions, configLayers: layers,
     sqlite: storage.sqlite, durable: storage.durable,
     ...(permission === undefined ? {} : { permission }), screenCaptureConsent: screenCaptureFlag, ...selection });
@@ -445,7 +446,7 @@ async function runOneRound(
         : typeof fields.argumentBytes === 'number' && typeof fields.argumentSha256 === 'string'
           ? ` · arguments ${fields.argumentBytes} bytes · SHA-256 ${fields.argumentSha256}`
           : '';
-      let answer = await approvals.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N；d 查看完整内容] `, `Allow ${tool} ${described}${backend}${size}? [y/N; d to view full details] `));
+      let answer = await approvals!.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N；d 查看完整内容] `, `Allow ${tool} ${described}${backend}${size}? [y/N; d to view full details] `));
       while (String(answer).trim().toLowerCase() === 'd') {
         const detailsRef = typeof fields.detailsRef === 'string' ? fields.detailsRef : '';
         try {
@@ -456,7 +457,7 @@ async function runOneRound(
           const code = error instanceof KernelError ? error.code : 'approval_details_failed';
           process.stderr.write(`${t('无法读取待审批内容：', 'Could not read pending details: ')}${code}\n`);
         }
-        answer = await approvals.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N] `, `Allow ${tool} ${described}${backend}${size}? [y/N] `));
+        answer = await approvals!.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N] `, `Allow ${tool} ${described}${backend}${size}? [y/N] `));
       }
       if (answer === undefined) {
         return { decision: 'unavailable', code: 'ask_unavailable', reason: 'terminal input closed before a decision' };
@@ -537,7 +538,7 @@ async function runOneRound(
     }
     return { version: 1, status: 'completed', state, sessionId: openedId, runId, usage: { iterations, modelCalls } };
   } finally {
-    approvals.close();
+    approvals?.close();
     try {
       await host?.release();
     } finally {
@@ -1089,7 +1090,7 @@ if (invalidLanguage) {
   let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
   try {
     const { config, extensions, layers } = await configSnapshot();
-    storage = openHostRuntimeStorage();
+    storage = openHostRuntimeStorage({ resume: true });
     process.once('exit', () => storage?.close());
     // 启动端负责解析可写配置层的路径；Host 只接收层名、允许字段和读取版本。
     // 同时传入四层配置以便报告值的来源；`--config` 层只读。
@@ -1110,6 +1111,9 @@ if (invalidLanguage) {
       configStoreFor: (projectRoot, ownLayers) => createConfigStore({ projectRoot, layers: ownLayers }),
       sqlite: storage.sqlite,
       durable: storage.durable,
+      onClose: () => {
+        storage?.close();
+      },
       ...resolveMode(config),
     });
   } catch (error) {

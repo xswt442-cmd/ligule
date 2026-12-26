@@ -54,7 +54,7 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
       shellConfig: config,
       workspaceRoot,
     });
-    storage = openHostRuntimeStorage();
+    storage = openHostRuntimeStorage({ resume: true });
     // 启动 TUI 前已确认 stdin 和 stdout 连接交互式终端，因此可以处理用户提问。
     host = serveHost({
       ...hostOptions,

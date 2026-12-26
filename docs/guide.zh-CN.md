@@ -445,7 +445,9 @@ maxIndexBytes = 4096
 extractBatchLimit = 4
 ```
 
-不可信项目配置层无法开启 `memory.enabled`。巩固后的 Markdown 文件与独立本地 Git 基线只存放在 `dataRoot()/memories/` 下，不修改用户项目仓库。可使用 `ligule memory list`、`ligule memory consolidate` 与 `ligule memory forget <scope>/<slug>` 查看与管理。
+不可信项目配置层无法开启 `memory.enabled`，也无法覆盖 `idleDelayMs`、`maxUnusedDays`、`maxIndexBytes` 或 `extractBatchLimit`。`memory` 工具仅允许访问当前工作区标识或 `global` 作用域，其中 `pin` 与 `forget` 操作需要写入权限。巩固后的 Markdown 文件与独立本地 Git 基线只存放在 `dataRoot()/memories/` 下，不修改用户项目仓库。可使用 `ligule memory list`、`ligule memory consolidate` 与 `ligule memory forget <scope>/<slug>` 查看与管理。
+
+相邻旧代压缩块的自动合并默认启用，可通过 `[compaction].autoMergeOldBlocks = false` 关闭。
 
 ## 常见问题
 

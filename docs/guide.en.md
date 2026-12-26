@@ -441,7 +441,9 @@ maxIndexBytes = 4096
 extractBatchLimit = 4
 ```
 
-Untrusted project configuration cannot turn on `memory.enabled`. Consolidated Markdown files and their isolated Git baseline live strictly under `dataRoot()/memories/`. Manage memories from the CLI with `ligule memory list`, `ligule memory consolidate`, and `ligule memory forget <scope>/<slug>`.
+Untrusted project configuration cannot turn on `memory.enabled` or override `idleDelayMs`, `maxUnusedDays`, `maxIndexBytes`, or `extractBatchLimit`. The `memory` tool restricts `read`/`pin`/`forget` to the current workspace identity or `global`, and requires write permission for `pin` and `forget`. Consolidated Markdown files and their isolated Git baseline live strictly under `dataRoot()/memories/`. Manage memories from the CLI with `ligule memory list`, `ligule memory consolidate`, and `ligule memory forget <scope>/<slug>`.
+
+Automatic merging of adjacent old compaction blocks is enabled by default and can be disabled with `[compaction].autoMergeOldBlocks = false`.
 
 ## Common errors
 
