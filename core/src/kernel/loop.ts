@@ -7,6 +7,8 @@ import { estimateRequest, usageEvent, type ProviderUsageEvent } from '../session
 import { emptyRequestCompactionDiagnostics, type RequestDiagnostic } from './request-diagnostics.js';
 import { failureOf } from './result.js';
 import { rememberRunSummary, type RunSummary } from './run-summary.js';
+import type { DurableEngine } from '../durable/engine.js';
+import { createDurableTurnTask, type DurableTurnTask } from '../durable/turn-task.js';
 import type { TaskBudget } from './task-budget.js';
 import type { RunResultRef } from '../session/run-types.js';
 import { isFileArtifact, type FileArtifact } from '../artifact.js';
@@ -107,6 +109,11 @@ export interface LoopOptions {
   readonly telemetryModel?: () => { readonly provider?: string; readonly model?: string };
   readonly requestDiagnosticsEnabled?: () => boolean;
   readonly onRequestDiagnostic?: (diagnostic: RequestDiagnostic) => void;
+  /** Optional durable task engine binding Turn phases and tool batches to SQLite checkpoints (experimental, v0.1.5). */
+  readonly durable?: {
+    readonly engine: DurableEngine;
+    readonly sessionId: string;
+  };
 }
 
 export type LoopProgressPhase = 'preparing' | 'model_request' | 'tool_execution' | 'compaction' | 'awaiting_approval' | 'awaiting_input' | 'settling';
@@ -239,7 +246,7 @@ function groupCalls(calls: readonly ToolCall[], executionOf: (name: string) => '
 async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSignal, maximum: number, task: TaskBudget | undefined,
   telemetry: Telemetry | undefined, executionId: string, runId: string | undefined, sessionId: string | undefined,
   userSeq: number | undefined, parentExecutionId: string | undefined, parentRunId: string | undefined, parentCallId: string | undefined,
-  source: 'human' | 'controller') {
+  source: 'human' | 'controller', durableTurn?: DurableTurnTask) {
   const settled: PromiseSettledResult<unknown>[] = [];
   const pending = new Map<number, Promise<number>>();
   let started = 0;
@@ -266,6 +273,10 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
         scope: { active: true },
       };
       const runKernelCall = async () => {
+        if (durableTurn !== undefined) {
+          const readOnly = kernel.execution(call.name) === 'parallel';
+          durableTurn.recordToolBatchStart([call.id], readOnly ? 'pure' : 'external_side_effect');
+        }
         try {
           return await withKernelExecutionContext(executionContext, () => kernel.call(call.name, call.args, {
             signal,
@@ -280,6 +291,9 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
             ...(parentExecutionId === undefined ? {} : { parentExecutionId }),
           }));
         } finally {
+          if (durableTurn !== undefined) {
+            durableTurn.recordToolBatchSettled([call.id]);
+          }
           executionContext.scope.active = false;
         }
       };
@@ -331,7 +345,7 @@ function restOf(groups: readonly CallGroup[], groupIndex: number, index = -1): T
 
 export function createLoop({
   kernel, provider, prompt, session, limits = DEFAULT_LOOP_LIMITS, completesRun = [], compaction = null, turnContext = null, onProgress, resolveImage,
-  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic,
+  telemetry, sessionId, parentRunId, parentExecutionId, parentCallId, telemetryModel, requestDiagnosticsEnabled, onRequestDiagnostic, durable,
 }: LoopOptions) {
   if (typeof provider?.stream !== 'function') throw new KernelError('loop_provider_required');
   const maxParallelTools = limits.maxParallelTools ?? DEFAULT_LOOP_LIMITS.maxParallelTools;
@@ -350,10 +364,28 @@ export function createLoop({
       const telemetryExecutionId = observing ? randomUUID() : undefined;
       const telemetryStartedAt = observing ? process.hrtime.bigint() : 0n;
       let telemetryFinished = false;
+      const durableTurn: DurableTurnTask | undefined = durable !== undefined && runOptions.runId !== undefined
+        ? (() => {
+            const task = createDurableTurnTask({
+              engine: durable.engine,
+              sessionId: durable.sessionId,
+              runId: runOptions.runId,
+            });
+            task.start();
+            return task;
+          })()
+        : undefined;
+      const finishDurable = (status: TurnStatus, code?: string): void => {
+        if (durableTurn === undefined) return;
+        if (status === 'completed') durableTurn.complete({ code: 'completed' });
+        else if (status === 'cancelled') durableTurn.abort(code ?? 'cancelled');
+        else durableTurn.fail(code ?? 'failed');
+      };
       let calls = 0;
       let toolCallCount = 0;
       let userSeq: number | undefined;
       const finishTelemetry = (status: TurnStatus, code?: string) => {
+        finishDurable(status, code);
         if (!observing || telemetryExecutionId === undefined || telemetryFinished) return;
         telemetryFinished = true;
         emitTelemetry(telemetry, { type: 'run.finished', executionId: telemetryExecutionId,
@@ -925,7 +957,7 @@ export function createLoop({
             try {
               const startGroup = () => executeGroup(kernel, group, controller.signal, maxParallelTools, runOptions.task,
                 observing ? telemetry : undefined, telemetryExecutionId ?? '', runOptions.runId, sessionId, userSeq,
-                parentExecutionId, parentRunId, parentCallId, runOptions.source ?? 'controller');
+                parentExecutionId, parentRunId, parentCallId, runOptions.source ?? 'controller', durableTurn);
               if (runOptions.steering === undefined) execution = await startGroup();
               else {
                 const started = await runOptions.steering.startToolGroup(startGroup);

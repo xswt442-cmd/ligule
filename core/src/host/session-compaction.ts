@@ -12,6 +12,7 @@ type CompactionContext = Pick<Parameters<typeof createCompaction>[0], 'directory
   readonly provider: HostProvider;
   readonly session: SessionLog;
   readonly state: Pick<HostSessionBase, 'compaction' | 'generation'>;
+  readonly createCompactionImpl?: typeof createCompaction;
   reportProgress(event: LoopProgressEvent): void;
 };
 
@@ -40,12 +41,12 @@ function progressProvider(provider: HostProvider, onProgress: (event: LoopProgre
   };
 }
 
-export function createSessionCompaction({ config, provider, state, session, reportProgress, ...options }: CompactionContext) {
+export function createSessionCompaction({ config, provider, state, session, reportProgress, createCompactionImpl = createCompaction, ...options }: CompactionContext) {
   function rebuild(model: Record<string, unknown>, generationOptions = state.generation.options) {
     const selectedModel = resolveModel(model);
     const outputTokens = generationOptions.outputTokens ?? selectedModel.outputTokens;
     const limits = compactionLimitsOf(config, selectedModel.serviceContextTokens, outputTokens);
-    return limits === undefined ? null : createCompaction({
+    return limits === undefined ? null : createCompactionImpl({
       ...options, provider: progressProvider(provider, reportProgress), session, limits,
     });
   }

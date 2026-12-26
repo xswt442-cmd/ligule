@@ -135,6 +135,39 @@ export interface HostMethodParams extends Record<string, unknown> {
 const SESSION_ID: Record<string, unknown> = { type: 'string', description: 'the session this call refers to' };
 
 export const METHODS = Object.freeze({
+  'session.attach': {
+    description: 'Attach to a session and atomically return replay frames since afterCursor (experimental, v0.1.5)',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'the session to attach to' },
+        afterCursor: { type: 'integer', minimum: 0, description: 'last acknowledged monotonic cursor' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  'session.replay': {
+    description: 'Replay missed session frames after a monotonic cursor (experimental, v0.1.5)',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'the session to replay' },
+        afterCursor: { type: 'integer', minimum: 0, description: 'last acknowledged monotonic cursor' },
+        limit: { type: 'integer', minimum: 1, description: 'maximum number of frames to return' },
+      },
+      required: ['sessionId', 'afterCursor'],
+    },
+  },
+  'session.detach': {
+    description: 'Detach this client subscription without stopping background runs (experimental, v0.1.5)',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'the session to detach from' },
+      },
+      required: ['sessionId'],
+    },
+  },
   'runtime.profile.inspect': {
     description: 'Inspect the effective layered runtime profile assembly (experimental, v0.1.5)',
     parameters: {

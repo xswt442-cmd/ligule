@@ -3,6 +3,7 @@
  *
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { KernelError } from '../kernel/error.js';
 import type { ConfigSnapshot } from '../kernel/config.js';
 import { resolveModel } from '../kernel/model-services.js';
@@ -24,6 +25,8 @@ import { createCompaction } from '../session/compaction.js';
 import { listSessions, listWorkspaceSessions, sessionDirectory } from '../session/list.js';
 import { readSessionRecord } from '../session/record.js';
 import { createSessionLog } from '../session/session.js';
+import { createSqliteSessionBridge } from '../session/sqlite-bridge.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { RuntimeContainer } from './container.js';
 import {
   COMPACTION_SERVICE,
@@ -176,6 +179,26 @@ export function createDefaultFsService(): FsService {
   return Object.freeze({
     resolveWithin,
     isWithin,
+    async readFile(boundary: string, target: string, options?: { readonly cwd?: string }) {
+      const resolved = await resolveWithin(boundary, target, options);
+      return await readFile(resolved, 'utf8');
+    },
+    async writeFile(boundary: string, target: string, content: string, options?: { readonly cwd?: string }) {
+      const resolved = await resolveWithin(boundary, target, options);
+      await writeFile(resolved, content, 'utf8');
+    },
+    async mkdir(boundary: string, target: string, options?: { readonly cwd?: string; readonly recursive?: boolean }) {
+      const resolved = await resolveWithin(boundary, target, options);
+      await mkdir(resolved, { recursive: options?.recursive ?? true });
+    },
+    async rm(boundary: string, target: string, options?: { readonly cwd?: string; readonly recursive?: boolean; readonly force?: boolean }) {
+      const resolved = await resolveWithin(boundary, target, options);
+      await rm(resolved, { recursive: options?.recursive ?? false, force: options?.force ?? false });
+    },
+    async readdir(boundary: string, target: string, options?: { readonly cwd?: string }) {
+      const resolved = await resolveWithin(boundary, target, options);
+      return await readdir(resolved);
+    },
   });
 }
 
@@ -195,7 +218,17 @@ export function createDefaultSandboxService(): SandboxService {
   });
 }
 
-export function createDefaultSessionStoreService(): SessionStoreService {
+export function createDefaultSessionStoreService(sqlite?: SqliteDatabase): SessionStoreService {
+  if (sqlite !== undefined) {
+    const bridge = createSqliteSessionBridge({ db: sqlite });
+    return Object.freeze({
+      sessionDirectory: bridge.sessionDirectory,
+      openLog: bridge.openLog,
+      readRecord: bridge.readRecord,
+      listSessions: bridge.listSessions,
+      listWorkspaceSessions: bridge.listWorkspaceSessions,
+    });
+  }
   return Object.freeze({
     sessionDirectory,
     openLog: createSessionLog,
@@ -224,6 +257,8 @@ export interface DefaultRuntimeServiceOverrides {
   readonly sessionStore?: SessionStoreService;
   readonly compaction?: CompactionService;
   readonly memory?: MemoryService;
+  /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
+  readonly sqlite?: SqliteDatabase;
 }
 
 /**
@@ -246,7 +281,7 @@ export function registerDefaultRuntimeServices(
     register(() => container.register(FS_SERVICE, overrides.fs ?? createDefaultFsService()));
     register(() => container.register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService()));
     register(() => container.register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService()));
-    register(() => container.register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService()));
+    register(() => container.register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite)));
     register(() => container.register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService()));
     register(() => container.register(MEMORY_SERVICE, overrides.memory ?? createDisabledMemoryService()));
   } catch (error) {

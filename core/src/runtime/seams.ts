@@ -71,6 +71,11 @@ export interface ModelService {
 export interface FsService {
   resolveWithin: typeof resolveWithin;
   isWithin: typeof isWithin;
+  readFile(boundary: string, target: string, options?: { readonly cwd?: string }): Promise<string>;
+  writeFile(boundary: string, target: string, content: string, options?: { readonly cwd?: string }): Promise<void>;
+  mkdir(boundary: string, target: string, options?: { readonly cwd?: string; readonly recursive?: boolean }): Promise<void>;
+  rm(boundary: string, target: string, options?: { readonly cwd?: string; readonly recursive?: boolean; readonly force?: boolean }): Promise<void>;
+  readdir(boundary: string, target: string, options?: { readonly cwd?: string }): Promise<string[]>;
 }
 
 /**

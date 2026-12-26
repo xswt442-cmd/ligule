@@ -388,7 +388,7 @@ export function createHost({
   config, provider, plugins = [minimalPlugin, networkPlugin], policy, logger, modeName, modePaths, skillRegistry,
   templateRegistry, extensions = { paths: [], ignored: [] }, loadEnvironment, configStore, configLayers, configStoreFor,
   deriveProvider = providerFromConfig, interactive = false, permission = DEFAULT_PERMISSION_CONTEXT, permissionControl = false,
-  agentControl, screenCaptureConsent = false, telemetry: telemetryOptions, runtime: externalRuntime,
+  agentControl, screenCaptureConsent = false, telemetry: telemetryOptions, runtime: externalRuntime, sqlite, durable,
 }: HostOptions): Host {
   if (typeof screenCaptureConsent !== 'boolean') throw new KernelError('screen_capture_consent_invalid');
   // Root runtime container owns the 7 default capability seams; if an external
@@ -412,14 +412,15 @@ export function createHost({
     ...(externalRuntime?.has(SESSION_STORE_SERVICE) ? { sessionStore: externalRuntime.resolve(SESSION_STORE_SERVICE) } : {}),
     ...(externalRuntime?.has(COMPACTION_SERVICE) ? { compaction: externalRuntime.resolve(COMPACTION_SERVICE) } : {}),
     ...(externalRuntime?.has(MEMORY_SERVICE) ? { memory: externalRuntime.resolve(MEMORY_SERVICE) } : {}),
+    ...(sqlite === undefined ? {} : { sqlite }),
   });
   const modelService = runtime.resolve(MODEL_SERVICE);
   const fsService = runtime.resolve(FS_SERVICE);
   const execService = runtime.resolve(EXEC_SERVICE);
   const sandboxService = runtime.resolve(SANDBOX_SERVICE);
   const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
-  // Reserved for compaction and cross-session memory seams (v0.1.5+ / v0.1.6+).
-  void runtime.resolve(COMPACTION_SERVICE);
+  const compactionService = runtime.resolve(COMPACTION_SERVICE);
+  // Reserved for cross-session memory pipeline (v0.1.6+).
   void runtime.resolve(MEMORY_SERVICE);
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
@@ -435,7 +436,10 @@ export function createHost({
   };
   const profileReloader = createRuntimeReloader({
     initial: {
-      value: () => buildProfileInspection(defaultEnvironment),
+      value: () => ({
+        inspection: buildProfileInspection(defaultEnvironment),
+        provider: defaultEnvironment.provider,
+      }),
       dispose() {},
     },
     isTurnActive: () => [...sessions.values()].some((state) => state.running !== undefined),
@@ -1662,7 +1666,7 @@ export function createHost({
     if (review !== undefined) state.reviewer = review.reviewer;
     const interactions = createSessionInteractions({
       state, projectRoot: env.projectRoot, connection, permissionControl, canPersistRules: state.environment.store !== undefined,
-      pendingApprovalDetails, telemetry, logger,
+      pendingApprovalDetails, telemetry, logger, durable,
       recordActivity: (kind, tool, requestId, callId) => appendToolActivity(state as HostSessionState, kind, tool, requestId, callId),
       setWaiting: (waiting, kind) => updateWaitingForUser(state as HostSessionState, connection, waiting, kind),
       rememberRule: (tool, input, command, scope, target, digest) =>
@@ -2006,6 +2010,7 @@ export function createHost({
     }
     const { rebuild: rebuildCompaction, loop: loopCompaction } = createSessionCompaction({
       config, provider: live, state, session, directory, id, logger,
+      createCompactionImpl: compactionService.createCompaction,
       requestPrefix: () => ({ system: prompt.render(), tools: kernel.manifest() }),
       reportProgress(event) {
         if (state.progressId !== undefined) observeLoopProgress(state as HostSessionState, connection, state.progressId, event);
@@ -2022,6 +2027,7 @@ export function createHost({
       compaction: loopCompaction,
       telemetry,
       sessionId: id,
+      ...(durable === undefined ? {} : { durable: { engine: durable, sessionId: id } }),
       telemetryModel: () => ({ provider: state.generation.provider.name,
         ...(state.generation.provider.model === null ? {} : { model: state.generation.provider.model }) }),
       requestDiagnosticsEnabled: () => state.requestDiagnostics.enabled,
@@ -3465,20 +3471,28 @@ export function createHost({
             const inspection = buildProfileInspection(env);
             const refreshedProvider = resolveHostProvider(env.config, env.generation?.options);
             return {
-              value: () => inspection,
+              value: () => ({ inspection, provider: refreshedProvider }),
               digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
-              dispose() {
-                void refreshedProvider;
-              },
+              dispose() {},
             };
           }, timeoutMs === undefined ? undefined : { timeoutMs });
+          if (result.ok) {
+            const committed = result.value();
+            env.provider = committed.provider;
+            connection.notify({
+              notify: 'runtime.reloaded',
+              version: result.version,
+              ...(result.digest === undefined ? {} : { digest: result.digest }),
+              projectRoot: env.projectRoot,
+            });
+          }
           return {
             ok: result.ok,
             version: result.version,
             waitedForTurn: result.waitedForTurn,
             ...(result.digest === undefined ? {} : { digest: result.digest }),
             ...(result.error === undefined ? {} : { error: result.error }),
-            inspection: result.value(),
+            inspection: result.value().inspection,
           };
         }
         case 'config.get':

@@ -2,7 +2,9 @@ import type { BrowserSupport } from '../capability/browser.js';
 import type { ManagedProcessRegistry } from '../capability/managed-process.js';
 import type { mcpServerConfigs, McpRegistry } from '../capability/mcp.js';
 import type { DelegationSpec, RunValidation } from '../delegation.js';
+import type { DurableEngine } from '../durable/engine.js';
 import type { RuntimeContainer } from '../runtime/container.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { Assembly, Plugin } from '../kernel/assembly.js';
 import type { PolicyRule } from '../kernel/config-edit.js';
 import type { createConfigStore, LoadedLayers } from '../kernel/config-store.js';
@@ -116,6 +118,10 @@ export interface HostOptions {
   readonly screenCaptureConsent?: boolean;
   /** Optional external root runtime container (experimental, v0.1.5). */
   readonly runtime?: RuntimeContainer;
+  /** Optional SQLite database enabling Session JSONL + SQLite index bridge (experimental, v0.1.5). */
+  readonly sqlite?: SqliteDatabase;
+  /** Optional durable task engine for Turn, approval, and subrun persistence (experimental, v0.1.5). */
+  readonly durable?: DurableEngine;
   readonly agentControl?: {
     readonly grantId: string;
     readonly storePath: string;

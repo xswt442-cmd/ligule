@@ -1,3 +1,5 @@
+import { parkInteraction, settleInteraction } from '../durable/interaction-signal.js';
+import type { DurableEngine } from '../durable/engine.js';
 import { randomUUID } from 'node:crypto';
 import { KernelError } from '../kernel/error.js';
 import { currentKernelExecutionContext } from '../kernel/execution-context.js';
@@ -55,6 +57,7 @@ interface SessionInteractionContext {
   readonly pendingApprovalDetails: PendingApprovalDetails;
   readonly telemetry: Telemetry;
   readonly logger?: Pick<LoggerBackend, 'log'>;
+  readonly durable?: DurableEngine;
   recordActivity(kind: 'awaiting_approval' | 'awaiting_user', tool: string, requestId: string, callId?: string): Promise<void>;
   setWaiting(waiting: boolean, kind: 'approval' | 'input'): void;
   rememberRule(tool: string, input: unknown, command: string | undefined, scope: PolicyRememberScope,
@@ -63,7 +66,7 @@ interface SessionInteractionContext {
 
 export function createSessionInteractions({
   state, projectRoot, connection, permissionControl, canPersistRules, pendingApprovalDetails,
-  telemetry, logger, recordActivity, setWaiting, rememberRule,
+  telemetry, logger, durable, recordActivity, setWaiting, rememberRule,
 }: SessionInteractionContext) {
   const id = state.id;
   async function askApproval({
@@ -113,6 +116,24 @@ export function createSessionInteractions({
     if (telemetryFields !== undefined) emitTelemetry(telemetry, { type: 'approval.started', ...telemetryFields });
     try {
       await recordActivity('awaiting_approval', tool, requestId, callId);
+      if (durable !== undefined && interactionRunId !== undefined) {
+        const turnTaskId = durable.store.getSubmissionTaskId(`turn:${id}:${interactionRunId}`);
+        if (turnTaskId !== undefined) {
+          parkInteraction({
+            engine: durable,
+            taskId: turnTaskId,
+            metadata: {
+              kind: 'approval',
+              sessionId: id,
+              runId: interactionRunId,
+              requestId,
+              tool,
+              summary: { command, reason, policy },
+              requestedAt: durable.clock.now(),
+            },
+          });
+        }
+      }
       const answer = await Promise.race([
         connection.request(APPROVAL_METHOD, {
           ...summary, projectRoot, rememberable: rememberScopes.length > 0, rememberScopes,
@@ -124,6 +145,19 @@ export function createSessionInteractions({
           }
           const response = isRecord(value) ? value : value === true ? { decision: 'allow' } : value === false ? { decision: 'deny' } : {};
           const source = response.source === 'controller' ? 'controller' : 'human';
+          if (durable !== undefined && interactionRunId !== undefined) {
+            const settled = settleInteraction({
+              engine: durable,
+              sessionId: id,
+              runId: interactionRunId,
+              requestId,
+              source,
+              response,
+            });
+            if (settled.deniedCode !== undefined) {
+              return { decision: 'unavailable', code: settled.deniedCode, reason: 'approval exceeds grant ceiling' };
+            }
+          }
           if (response.decision === 'allow') {
             if (approvalArgsDigest(input) !== summary.argumentSha256) {
               return { decision: 'error', code: 'policy_approval_arguments_changed' };
