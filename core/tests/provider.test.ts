@@ -127,12 +127,13 @@ test('a tool call is assembled while the stream is still arriving', async () => 
       model: 'test-model',
       max_tokens: MESSAGES_CAPABILITIES.maxOutputTokens,
       stream: true,
-      system: 'be brief',
+      system: [{ type: 'text', text: 'be brief', cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: 'question' }],
       tools: [{
         name: 'read',
         description: 'read a file',
         input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+        cache_control: { type: 'ephemeral' },
       }],
     });
   });
@@ -249,6 +250,7 @@ test('configuration can lower a declared capability but never raise it', () => {
     streaming: true,
     parallelToolCalls: false,
     maxOutputTokens: MESSAGES_CAPABILITIES.maxOutputTokens,
+    cacheControl: true,
   });
   assert.equal(capabilitiesOf({ streaming: false }).streaming, false);
   assert.deepEqual(capabilitiesOf(), MESSAGES_CAPABILITIES);
@@ -535,6 +537,7 @@ test('one real round trip: the second request body is what the record rebuilds i
         name: 'read',
         description: readTool.description,
         input_schema: readTool.parameters,
+        cache_control: { type: 'ephemeral' },
       }]);
     });
   } finally {
