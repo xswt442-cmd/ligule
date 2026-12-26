@@ -126,6 +126,9 @@ export function useUsageCommands(deps: UsageCommandDeps): { handle: (name: strin
       const lines = [
         line(t('主 Agent', 'Agent'), summary.agent),
         line(t('复审', 'Reviewer'), summary.reviewer),
+        line(t('压缩', 'Compaction'), summary.compaction),
+        line(t('记忆', 'Memory'), summary.memory),
+        line(t('子代理', 'Subagent'), summary.subagent),
       ];
       // 记录读不出来时不能把“读不到”说成“没有复审”：用量那本账仍然照实显示，
       // 但复审这一行必须明确报错，否则用户会以为这段时间一次复审都没发生。

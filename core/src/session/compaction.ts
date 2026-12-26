@@ -103,6 +103,15 @@ export interface ContextSearchHit {
   readonly excerpt: string;
 }
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
+export interface ContextSearchResult {
+  readonly hits: ContextSearchHit[];
+  readonly incomplete: boolean;
+  readonly scannedChars: number;
+  readonly truncatedItems: number;
+  readonly nextCursor: number | null;
+}
+
 const MAX_SEARCH_TEXT_CHARS = 32_768;
 const MAX_SEARCH_TOTAL_CHARS = 512_000;
 
@@ -112,13 +121,24 @@ function isSafeRegexPattern(pattern: string): boolean {
   if (/\\[1-9]/u.test(pattern)) return false;
   // Parse parenthesized groups and reject:
   // 1) any group containing quantifiers (+, *, ?, {) or alternation that is itself quantified (e.g. ((a+))+, (a|a)+, (a?)+);
-  // 2) multiple adjacent/overlapping unbounded quantifiers at the same nesting level (e.g. a+a+a+b, .*.*.*x).
-  const stack: { hasQuantifier: boolean; hasAlternation: boolean; unboundedCount: number }[] = [
-    { hasQuantifier: false, hasAlternation: false, unboundedCount: 0 },
+  // 2) multiple adjacent/overlapping unbounded quantifiers at the same nesting level or across sequential subgroups (e.g. a+a+a+b, (a+)(a+)(a+)b, .*.*.*x).
+  const stack: { hasQuantifier: boolean; hasAlternation: boolean; branchUnbounded: number; maxBranchUnbounded: number }[] = [
+    { hasQuantifier: false, hasAlternation: false, branchUnbounded: 0, maxBranchUnbounded: 0 },
   ];
   let inClass = false;
   const isQuantifier = (ch: string | undefined): boolean =>
     ch === '+' || ch === '*' || ch === '?' || ch === '{';
+  const quantifierEnd = (idx: number): number => {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*' || ch === '?') {
+      return pattern[idx + 1] === '?' ? idx + 1 : idx;
+    }
+    if (ch === '{') {
+      const close = pattern.indexOf('}', idx + 1);
+      if (close >= 0) return pattern[close + 1] === '?' ? close + 1 : close;
+    }
+    return idx;
+  };
   const isUnboundedAt = (idx: number): boolean => {
     const ch = pattern[idx];
     if (ch === '+' || ch === '*') return true;
@@ -149,20 +169,28 @@ function isSafeRegexPattern(pattern: string): boolean {
         const mode = pattern[i + 2];
         if (mode === '=' || mode === '!' || mode === '<') return false;
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false, unboundedCount: 0 });
+      stack.push({ hasQuantifier: false, hasAlternation: false, branchUnbounded: 0, maxBranchUnbounded: 0 });
       continue;
     }
     if (ch === ')') {
       if (stack.length <= 1) return false;
       const frame = stack.pop()!;
+      const groupUnbounded = Math.max(frame.maxBranchUnbounded, frame.branchUnbounded);
       const quantified = isQuantifier(pattern[i + 1]);
-      if (quantified && (frame.hasQuantifier || frame.hasAlternation)) return false;
+      if (quantified && (frame.hasQuantifier || frame.hasAlternation || groupUnbounded > 0)) return false;
       const parent = stack[stack.length - 1];
       if (quantified || frame.hasQuantifier) parent.hasQuantifier = true;
       if (frame.hasAlternation) parent.hasAlternation = true;
-      if (isUnboundedAt(i + 1)) {
-        parent.unboundedCount += 1;
-        if (parent.unboundedCount >= 2) return false;
+      if (quantified) {
+        if (isUnboundedAt(i + 1)) {
+          parent.branchUnbounded += 1;
+          if (parent.branchUnbounded >= 2) return false;
+        }
+        // Advance past the quantifier (and optional lazy '?') so the loop does not double-count it.
+        i = quantifierEnd(i + 1);
+      } else {
+        parent.branchUnbounded += groupUnbounded;
+        if (parent.branchUnbounded >= 2) return false;
       }
       continue;
     }
@@ -170,23 +198,42 @@ function isSafeRegexPattern(pattern: string): boolean {
     if (isQuantifier(ch)) {
       top.hasQuantifier = true;
       if (isUnboundedAt(i)) {
-        top.unboundedCount += 1;
-        if (top.unboundedCount >= 2) return false;
+        top.branchUnbounded += 1;
+        if (top.branchUnbounded >= 2) return false;
       }
+      i = quantifierEnd(i);
+      continue;
     }
     if (ch === '|') {
       top.hasAlternation = true;
-      top.unboundedCount = 0;
+      top.maxBranchUnbounded = Math.max(top.maxBranchUnbounded, top.branchUnbounded);
+      top.branchUnbounded = 0;
     }
   }
   return !inClass && stack.length === 1;
+}
+
+function acceptedRunInputText(events: readonly SessionEvent[]): Map<string, string> {
+  const accepted = new Map<string, string>();
+  for (const event of events) {
+    if (event.kind === 'runInput' && event.state === 'accepted'
+      && typeof event.inputId === 'string' && typeof event.text === 'string') {
+      accepted.set(event.inputId, event.text);
+    }
+  }
+  return accepted;
+}
+
+function isProjectedEvent(event: SessionEvent): boolean {
+  if (PROJECTED_KINDS.includes(String(event.kind))) return true;
+  return event.kind === 'runInput' && event.state === 'applied';
 }
 
 function hasNoProjectedEventsBetween(events: readonly SessionEvent[], prevToSeq: number, nextFromSeq: number): boolean {
   if (nextFromSeq <= prevToSeq + 1) return true;
   return !events.some((event) => {
     const seq = Number(event.seq);
-    return seq > prevToSeq && seq < nextFromSeq && PROJECTED_KINDS.includes(String(event.kind));
+    return seq > prevToSeq && seq < nextFromSeq && isProjectedEvent(event);
   });
 }
 
@@ -198,8 +245,11 @@ function excerptAround(text: string, index: number, matchLength: number, radius 
   return `${prefix}${text.slice(start, end)}${suffix}`;
 }
 
-function eventTextOf(event: SessionEvent): string {
+function eventTextOf(event: SessionEvent, acceptedInputs?: ReadonlyMap<string, string>): string {
   if (event.kind === 'user') return String(event.text ?? '');
+  if (event.kind === 'runInput' && event.state === 'applied' && typeof event.inputId === 'string') {
+    return acceptedInputs?.get(event.inputId) ?? String(event.text ?? '');
+  }
   if (event.kind === 'assistant') {
     const calls = (event.toolCalls as { name?: unknown }[] | undefined) ?? [];
     return `${String(event.text ?? '')}${calls.length === 0 ? '' : ` [called ${calls.map((call) => String(call?.name)).join(', ')}]`}`;
@@ -229,10 +279,14 @@ export function compressibleRange(events: SessionEvent[], blocks: CompactionBloc
 // 摘要请求使用扁平消息记录：普通消息包含角色和文本，工具消息保留名称与结果。
 // 压缩工具读回块内原文时使用同一格式，保证模型看到的内容形状一致。
 export function flatten(events: SessionEvent[]): string {
+  const acceptedInputs = acceptedRunInputText(events);
   const lines: string[] = [];
   for (const event of events) {
     if (event.kind === 'user') lines.push(`user: ${String(event.text ?? '')}`);
-    else if (event.kind === 'assistant') {
+    else if (event.kind === 'runInput' && event.state === 'applied' && typeof event.inputId === 'string') {
+      const text = acceptedInputs.get(event.inputId);
+      if (text !== undefined) lines.push(`user: ${text}`);
+    } else if (event.kind === 'assistant') {
       const calls = (event.toolCalls as { name?: unknown }[] | undefined) ?? [];
       lines.push(`assistant: ${String(event.text ?? '')}${calls.length === 0 ? '' : ` [called ${calls.map((call) => String(call?.name)).join(', ')}]`}`);
     } else if (event.kind === 'tool') {
@@ -751,13 +805,18 @@ export function createCompaction({
     if (summaryText.length > maxSummaryLength) {
       summaryText = `${summaryText.slice(0, Math.max(0, maxSummaryLength - 16))}\n...[truncated]`;
     }
+    const kept = await spillContent(summaryText, {
+      limit: limits.resultBytes,
+      directory,
+      name: `summary-${fromSeq}-${toSeq + 1}-${createHash('sha256').update(summaryText, 'utf8').digest('hex').slice(0, 8)}.txt`,
+    });
     const targetIds = new Set(targets.map((block) => block.blockId));
     const nextTier = Math.min(3, Math.max(...targets.map((block) => block.tier ?? 1)) + 1) as CompactionTier;
     const nextBlockId = Math.max(0, ...blocks.map((block) => block.blockId)) + 1;
     const parentBlockIds = targets.map((block) => block.blockId);
     const merged = createBlock({
       events: covered,
-      text: summaryText,
+      text: kept,
       fromSeq,
       toSeq,
       blockId: nextBlockId,
@@ -772,6 +831,14 @@ export function createCompaction({
       ...blocks.map((block) => (targetIds.has(block.blockId) ? { ...block, active: false } : block)),
       merged,
     ];
+    const tokensBefore = estimateTokens(projectModelView(events, blocks));
+    const tokensAfter = estimateTokens(projectModelView(events, updatedBlocks));
+    if (tokensAfter >= tokensBefore) {
+      logger?.log?.('compaction merge would not shrink the projection, skipping', {
+        sessionId: id, tokensBefore, tokensAfter, mergedBlocks: targets.length,
+      });
+      return null;
+    }
     await writeCheckpointFile(directory, id, createCheckpointFile({ id, blocks: updatedBlocks }));
     return { blockId: merged.blockId, fromSeq, toSeq, tier: nextTier, parentBlockIds };
   }
@@ -807,16 +874,18 @@ export function createCompaction({
     return { blockId: target.blockId, fromSeq: target.fromSeq, toSeq: target.toSeq, restoredParentBlockIds };
   }
 
-  /** Search across active summaries, inactive historical blocks, folded raw events, and visible events. */
-  async function searchContext({ query, regex = false, limit = 20 }: {
+  /** Search across active summaries, inactive historical blocks, folded raw events, and visible events with completeness metadata and scan cursor. */
+  async function searchContextDetailed({ query, regex = false, limit = 20, cursor = 0 }: {
     readonly query: string;
     readonly regex?: boolean;
     readonly limit?: number;
-  }): Promise<ContextSearchHit[]> {
+    readonly cursor?: number;
+  }): Promise<ContextSearchResult> {
     if (typeof query !== 'string' || query.trim() === '' || query.length > 256) {
       throw new KernelError('compact_range_invalid', { detail: 'search query must be non-empty text of at most 256 characters' });
     }
     const maxHits = Math.max(1, Math.min(Math.floor(limit), 100));
+    const startIndex = Number.isSafeInteger(cursor) && cursor > 0 ? Math.floor(cursor) : 0;
     let matcher: (text: string) => { readonly index: number; readonly length: number } | null;
     if (regex) {
       if (!isSafeRegexPattern(query)) {
@@ -841,50 +910,75 @@ export function createCompaction({
     }
 
     const events = await session.read();
+    const acceptedInputs = acceptedRunInputText(events);
     const { blocks } = await loadCheckpointFile({ directory, id, events });
     const active = activeBlocksOf(blocks);
+    const projectedEvents = events.filter(isProjectedEvent);
+    const totalItems = blocks.length + projectedEvents.length;
     const hits: ContextSearchHit[] = [];
     let totalScanned = 0;
+    let truncatedItems = 0;
+    let index = startIndex;
+    let hitBudget = false;
 
-    for (const block of blocks) {
-      if (hits.length >= maxHits || totalScanned >= MAX_SEARCH_TOTAL_CHARS) break;
-      const sample = block.text.length > MAX_SEARCH_TEXT_CHARS ? block.text.slice(0, MAX_SEARCH_TEXT_CHARS) : block.text;
-      totalScanned += sample.length;
-      const found = matcher(sample);
-      if (found !== null) {
-        hits.push({
-          source: 'block',
-          ref: formatMessageRef(block.fromSeq),
-          active: block.active !== false,
-          blockId: block.blockId,
-          fromSeq: block.fromSeq,
-          toSeq: block.toSeq,
-          excerpt: excerptAround(sample, found.index, found.length),
-        });
+    for (; index < totalItems; index += 1) {
+      if (hits.length >= maxHits) break;
+      if (totalScanned >= MAX_SEARCH_TOTAL_CHARS) {
+        hitBudget = true;
+        break;
+      }
+      if (index < blocks.length) {
+        const block = blocks[index]!;
+        if (block.text.length > MAX_SEARCH_TEXT_CHARS) truncatedItems += 1;
+        const sample = block.text.length > MAX_SEARCH_TEXT_CHARS ? block.text.slice(0, MAX_SEARCH_TEXT_CHARS) : block.text;
+        totalScanned += sample.length;
+        const found = matcher(sample);
+        if (found !== null) {
+          hits.push({
+            source: 'block',
+            ref: formatMessageRef(block.fromSeq),
+            active: block.active !== false,
+            blockId: block.blockId,
+            fromSeq: block.fromSeq,
+            toSeq: block.toSeq,
+            excerpt: excerptAround(sample, found.index, found.length),
+          });
+        }
+      } else {
+        const event = projectedEvents[index - blocks.length]!;
+        const rawText = eventTextOf(event, acceptedInputs);
+        if (rawText.length > MAX_SEARCH_TEXT_CHARS) truncatedItems += 1;
+        const text = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
+        totalScanned += text.length;
+        const found = matcher(text);
+        if (found !== null) {
+          const seq = Number(event.seq);
+          const folded = active.some((block) => seq >= block.fromSeq && seq <= block.toSeq);
+          hits.push({
+            source: 'event',
+            ref: formatMessageRef(seq),
+            folded,
+            seq,
+            role: event.kind === 'runInput' ? 'user' : String(event.kind),
+            excerpt: excerptAround(text, found.index, found.length),
+          });
+        }
       }
     }
 
-    for (const event of events) {
-      if (hits.length >= maxHits || totalScanned >= MAX_SEARCH_TOTAL_CHARS) break;
-      if (!PROJECTED_KINDS.includes(String(event.kind))) continue;
-      const rawText = eventTextOf(event);
-      const text = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
-      totalScanned += text.length;
-      const found = matcher(text);
-      if (found !== null) {
-        const seq = Number(event.seq);
-        const folded = active.some((block) => seq >= block.fromSeq && seq <= block.toSeq);
-        hits.push({
-          source: 'event',
-          ref: formatMessageRef(seq),
-          folded,
-          seq,
-          role: String(event.kind),
-          excerpt: excerptAround(text, found.index, found.length),
-        });
-      }
-    }
-    return hits;
+    const nextCursor = index < totalItems ? index : null;
+    const incomplete = hitBudget || truncatedItems > 0 || (nextCursor !== null && hits.length < maxHits);
+    return { hits, incomplete, scannedChars: totalScanned, truncatedItems, nextCursor };
+  }
+
+  /** Search across active summaries, inactive historical blocks, folded raw events, and visible events. */
+  async function searchContext(args: {
+    readonly query: string;
+    readonly regex?: boolean;
+    readonly limit?: number;
+    readonly cursor?: number;
+  }): Promise<ContextSearchHit[]> {
+    return (await searchContextDetailed(args)).hits;
   }
 
   // 识别服务端明确报告的上下文超限错误，通常是 HTTP 400 响应。
@@ -956,6 +1050,7 @@ export function createCompaction({
     mergeOldBlocks,
     decompressBlock,
     searchContext,
+    searchContextDetailed,
 
     // 手动压缩只能在没有活动轮次时执行；无法缩短时返回明确结果。
     compactNow: (signal?: AbortSignal) => compact('manual', signal),

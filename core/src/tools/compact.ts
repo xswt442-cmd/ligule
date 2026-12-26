@@ -8,7 +8,7 @@ import { resultLimit } from '../kernel/result.js';
 import { SPILL_NAME } from '../session/spill.js';
 import { formatMessageRef, loadCheckpointFile, parseMessageRef, type CompactionBlock } from '../session/checkpoint.js';
 import { summarizeCacheHealth, type CacheHealthSummary } from '../session/cache-ledger.js';
-import { compressibleRange, flatten, SUMMARY_SPILL_NAME, type ContextSearchHit } from '../session/compaction.js';
+import { compressibleRange, flatten, SUMMARY_SPILL_NAME, type ContextSearchHit, type ContextSearchResult } from '../session/compaction.js';
 import { estimateTokens, type ProviderCacheUsage } from '../session/usage.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import { marker } from './common.js';
@@ -30,7 +30,8 @@ interface CompactionHandle {
   }>;
   compactRange(args: { fromSeq?: number; toSeq?: number; summary: string; topic?: string }): Promise<{ blockId: number; fromSeq: number; toSeq: number; tokensBefore: number; tokensAfter: number } | null>;
   decompressBlock?(args: { readonly blockId: number; readonly expandMerged?: boolean }): Promise<{ readonly blockId: number; readonly fromSeq: number; readonly toSeq: number; readonly restoredParentBlockIds: number[] }>;
-  searchContext?(args: { readonly query: string; readonly regex?: boolean; readonly limit?: number }): Promise<ContextSearchHit[]>;
+  searchContext?(args: { readonly query: string; readonly regex?: boolean; readonly limit?: number; readonly cursor?: number }): Promise<ContextSearchHit[]>;
+  searchContextDetailed?(args: { readonly query: string; readonly regex?: boolean; readonly limit?: number; readonly cursor?: number }): Promise<ContextSearchResult>;
 }
 
 /** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
@@ -125,6 +126,7 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
         query?: string;
         regex?: boolean;
         limit?: number;
+        cursor?: number;
         name?: string;
         offsetBytes?: number;
       },
@@ -235,15 +237,38 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
         if (typeof args.query !== 'string' || args.query.trim() === '') {
           throw new KernelError('compact_range_invalid', { detail: 'action "search" takes a non-empty query string' });
         }
-        if (current.searchContext === undefined) {
+        if (current.searchContextDetailed === undefined && current.searchContext === undefined) {
           throw new KernelError('compact_action_invalid', { detail: 'search is unavailable on this compaction handle' });
         }
-        const hits = await current.searchContext({ query: args.query, regex: args.regex === true, ...(args.limit === undefined ? {} : { limit: args.limit }) });
-        if (hits.length === 0) return { text: `no context matches for ${JSON.stringify(args.query)}` };
-        const rendered = hits.map((hit) => hit.source === 'block'
+        const searchArgs = {
+          query: args.query,
+          regex: args.regex === true,
+          ...(args.limit === undefined ? {} : { limit: args.limit }),
+          ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
+        };
+        const result: ContextSearchResult = current.searchContextDetailed !== undefined
+          ? await current.searchContextDetailed(searchArgs)
+          : {
+              hits: await current.searchContext!(searchArgs),
+              incomplete: false,
+              scannedChars: 0,
+              truncatedItems: 0,
+              nextCursor: null,
+            };
+        const incompleteNote = result.incomplete
+          ? `\n(scan incomplete: scanned ${result.scannedChars} chars, ${result.truncatedItems} truncated item(s)`
+            + `${result.nextCursor === null ? '' : `, resume with cursor=${result.nextCursor}`})`
+          : '';
+        if (result.hits.length === 0) {
+          if (result.incomplete) {
+            return { text: `search incomplete before finding matches for ${JSON.stringify(args.query)}${incompleteNote}` };
+          }
+          return { text: `no context matches for ${JSON.stringify(args.query)}` };
+        }
+        const rendered = result.hits.map((hit) => hit.source === 'block'
           ? `[block ${hit.blockId} active=${hit.active} ${hit.ref}..${formatMessageRef(hit.toSeq ?? 0)}] ${hit.excerpt}`
           : `[event ${hit.ref} seq=${hit.seq} role=${hit.role} folded=${hit.folded}] ${hit.excerpt}`);
-        return { text: windowSlice(rendered.join('\n'), args.offsetBytes ?? 0, resultBytes, 'search results') };
+        return { text: windowSlice(`${rendered.join('\n')}${incompleteNote}`, args.offsetBytes ?? 0, resultBytes, 'search results') };
       }
 
       // compress：支持 fromSeq/toSeq 与 fromRef/toRef 双寻址（同时传入且不一致时立即报错）。
