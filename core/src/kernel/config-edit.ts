@@ -302,7 +302,10 @@ export function editTomlValue(text: string, path: readonly [string, string], lit
         const role = String(pair.path[path.length]!);
         if (pair.node.parent !== routingTable && routingTable !== undefined) continue;
         if (Object.hasOwn(desired, role)) {
-          edits.push(changeTomlValue(pair, roleEntryLiteral(desired[role]!)));
+          if (parsed.root.comments.some((comment) => comment.range[0] > pair.node.value.range[0] && comment.range[1] < pair.node.value.range[1])) {
+            throw new KernelError('config_edit_shape_unsupported', { detail: 'the managed value contains comments; edit this value in the config file' });
+          }
+          edits.push({ start: pair.node.value.range[0], end: pair.node.value.range[1], text: roleEntryLiteral(desired[role]!) });
           handledRoles.add(role);
         } else {
           const lineStart = text.lastIndexOf('\n', pair.node.range[0] - 1) + 1;

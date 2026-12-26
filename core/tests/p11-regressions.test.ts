@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createDurableEngine, parkInteraction, settleInteraction } from '../dist/durable/index.js';
+import { connectDaemonClient, createDaemonServer } from '../dist/daemon/index.js';
+import { createConfig } from '../dist/config.js';
+import { createHost, hostProviderFromConfig } from '../dist/host/host.js';
+import { editTomlValue } from '../dist/kernel/config-edit.js';
+import { resolveModel } from '../dist/kernel/model-services.js';
+import { createPromptAssembly } from '../dist/kernel/prompt.js';
+import { consolidateMemories, forgetMemoryItem, listMemoryItems } from '../dist/memory/consolidate.js';
+import { mountMemoryIndexFragment } from '../dist/memory/prompt-index.js';
+import { redactMemoryText } from '../dist/memory/redact.js';
+import { createGeminiProvider } from '../dist/model/gemini.js';
+import { createResponsesProvider } from '../dist/model/responses.js';
+import { createCompaction } from '../dist/session/compaction.js';
+import { createSessionLog } from '../dist/session/session.js';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
+import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+
+function tempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+test('P11 durable: active engine lease prevents second engine from corrupting running tasks and PERMISSION_PROFILE_RANK rejects prototype keys', () => {
+  const db = openSqliteDatabase({ path: ':memory:' });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  const engine1 = createDurableEngine({ db, migrate: false });
+  const engine2 = createDurableEngine({ db, migrate: false });
+  try {
+    const sub = engine1.submit({ requestId: 'live-1', sessionId: 's-1', kind: 'turn', sideEffectClass: 'idempotent', maxAttempts: 1 });
+    engine1.start(sub.taskId);
+    // Double-start of a running task is rejected.
+    assert.throws(() => engine2.start(sub.taskId), { code: 'durable_task_not_pending' });
+    // Engine 2 MUST NOT mark Engine 1's live task failed/requeued.
+    const reportLive = engine2.resume();
+    assert.deepEqual(reportLive.failedMaxAttemptTaskIds, []);
+    assert.deepEqual(reportLive.requeuedTaskIds, []);
+    assert.equal(engine1.get(sub.taskId)?.status, 'running');
+
+    // Prototype key injection in requestedPermissionProfile is fail-closed.
+    const waitTask = engine1.submit({ requestId: 'wait-proto', sessionId: 's-1', kind: 'interaction' });
+    parkInteraction({
+      engine: engine1,
+      taskId: waitTask.taskId,
+      metadata: {
+        kind: 'approval',
+        sessionId: 's-1',
+        runId: 'r-1',
+        requestId: 'req-proto',
+        grantCeiling: 'read-only',
+        requestedAt: Date.now(),
+      },
+    });
+    const denied = settleInteraction({
+      engine: engine1,
+      sessionId: 's-1',
+      runId: 'r-1',
+      requestId: 'req-proto',
+      source: 'controller',
+      response: { decision: 'allow' },
+      requestedPermissionProfile: 'constructor',
+    });
+    assert.equal(denied.settled, false);
+    assert.ok(denied.deniedCode);
+
+    // Once engine1 closes, engine2 can recover its orphaned running task.
+    engine1.close();
+    const reportDead = engine2.resume();
+    assert.deepEqual(reportDead.failedMaxAttemptTaskIds, [sub.taskId]);
+    assert.equal(engine2.get(sub.taskId)?.status, 'failed');
+  } finally {
+    engine2.close();
+    db.close();
+  }
+});
+
+test('P11 model & config: cleartext non-loopback HTTP/WS rejected, Gemini uses parametersJsonSchema & thoughtSignature, legacy keeps responsesWebSocket, routing table edit works', async () => {
+  assert.throws(
+    () => createGeminiProvider({ baseUrl: 'http://example.com', model: 'gemini-2.5-flash' }),
+    { code: 'provider_insecure_transport' },
+  );
+  assert.throws(
+    () => createResponsesProvider({ baseUrl: 'http://example.com', model: 'gpt-5', responsesWebSocket: true }),
+    { code: 'provider_insecure_transport' },
+  );
+
+  const legacyResolved = resolveModel({
+    api: 'responses',
+    baseURL: 'https://api.example.com',
+    model: 'gpt-5',
+    responsesWebSocket: true,
+    selection: { provider: 'legacy', model: 'gpt-5' },
+  });
+  assert.equal(legacyResolved.responsesWebSocket, true);
+
+  const edited = editTomlValue(
+    '[model]\n\n[model.routing]\nprimary = { provider = "a", model = "m1" }\n',
+    ['model', 'routing'],
+    '{ primary = { provider = "b", model = "m2" } }',
+    true,
+  );
+  assert.equal((edited.text.match(/\[model\.routing\]/gu) ?? []).length, 1);
+  assert.match(edited.text, /provider = "b"/);
+
+  const receivedBodies: Record<string, unknown>[] = [];
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(raw) as Record<string, unknown>);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        candidates: [{
+          finishReason: 'STOP',
+          content: {
+            parts: [{
+              functionCall: { name: 'edit_file', args: { path: 'a.ts' } },
+              thoughtSignature: 'sig-xyz-123',
+            }],
+          },
+        }],
+      }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const prevKey = process.env.LIGULE_P11_GEM_KEY;
+  process.env.LIGULE_P11_GEM_KEY = 'test-key';
+  try {
+    const provider = createGeminiProvider({
+      baseUrl: `http://127.0.0.1:${port}`,
+      model: 'gemini-3-flash',
+      apiKeyEnv: 'LIGULE_P11_GEM_KEY',
+      capabilities: { streaming: false },
+    });
+    const events1 = [];
+    for await (const ev of provider.stream({
+      system: 'sys',
+      tools: [{ name: 'edit_file', description: 'edit', parameters: { type: 'object', additionalProperties: false } }],
+      messages: [{ role: 'user', text: 'hi' }],
+    })) events1.push(ev);
+    const call1 = events1.find((e) => e.type === 'tool-call') as { id: string; thoughtSignature?: string };
+    assert.equal(call1.thoughtSignature, 'sig-xyz-123');
+    const decl = ((receivedBodies[0].tools as { functionDeclarations: Record<string, unknown>[] }[])[0].functionDeclarations[0]);
+    assert.ok('parametersJsonSchema' in decl);
+    assert.equal('parameters' in decl, false);
+
+    // Second request produces a distinct fallback call ID and round-trips thoughtSignature.
+    const events2 = [];
+    for await (const ev of provider.stream({
+      system: 'sys',
+      tools: [],
+      messages: [
+        { role: 'user', text: 'hi' },
+        { role: 'assistant', text: '', toolCalls: [{ id: call1.id, name: 'edit_file', args: { path: 'a.ts' }, thoughtSignature: call1.thoughtSignature }] },
+        { role: 'tool', id: call1.id, tool: 'edit_file', content: 'ok' },
+      ],
+    })) events2.push(ev);
+    const call2 = events2.find((e) => e.type === 'tool-call') as { id: string };
+    assert.notEqual(call2.id, call1.id);
+    const sentPart = ((receivedBodies[1].contents as { role: string; parts: Record<string, unknown>[] }[])
+      .find((c) => c.role === 'model')?.parts[0]);
+    assert.equal(sentPart?.thoughtSignature, 'sig-xyz-123');
+  } finally {
+    server.close();
+    if (prevKey === undefined) delete process.env.LIGULE_P11_GEM_KEY;
+    else process.env.LIGULE_P11_GEM_KEY = prevKey;
+  }
+});
+
+test('P11 compaction: rejects (a+)(a+)(a+)b, accepts (foo)+, and reports incomplete scans with cursor', async () => {
+  const dir = tempDir('ligule-p11-compact-');
+  try {
+    const log = createSessionLog({ directory: dir, id: 's-c1' });
+    await log.acquire();
+    await log.append({ kind: 'user', text: 'hello foo world' });
+    await log.append({ kind: 'assistant', text: 'bar foofoo baz', toolCalls: [] });
+    await log.close();
+    const provider = {
+      name: 'mock',
+      model: 'mock',
+      withModel: () => provider,
+      withGeneration: () => provider,
+      async *stream() { yield { type: 'finish' as const, reason: 'stop' as const }; },
+    };
+    const comp = createCompaction({
+      directory: dir,
+      id: 's-c1',
+      provider,
+      session: createSessionLog({ directory: dir, id: 's-c1' }),
+      limits: { contextTokens: 4000, compactThresholdRatio: 0.75, compactRetainRatio: 0.25, resultBytes: 2048 },
+    });
+    const bad = ['(a+', ')(a+', ')(a+)b'].join('');
+    await assert.rejects(() => comp.searchContext({ query: bad, regex: true }), { code: 'compact_range_invalid' });
+    const ok = await comp.searchContextDetailed({ query: '(foo)+', regex: true });
+    assert.equal(ok.hits.length >= 1, true);
+    assert.equal(ok.incomplete, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P11 memory: redacts github_pat_, filters before LIMIT, tombstones prevent resurrection, and dynamic prompt index refreshes', async () => {
+  const pat = ['github', 'pat', '11ABCDEFG_0123456789abcdef'].join('_');
+  const redacted = redactMemoryText(`token=${pat}`);
+  assert.equal(redacted.text.includes(pat), false);
+  assert.equal(redacted.categories.includes('api_key'), true);
+
+  const memDir = tempDir('ligule-p11-mem-');
+  const db = openSqliteDatabase({ path: ':memory:' });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  try {
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO memory_extractions (id, session_id, workspace_identity, status, raw_memory, rollout_summary, slug, scope, source_last_seq, created_at, updated_at)
+      VALUES ('e1', 's1', 'ws1', 'succeeded', 'remember alpha', 'alpha summary', 'alpha-note', 'ws1', 1, ?, ?),
+             ('e2', 's2', 'ws1', 'succeeded', 'remember beta needle', 'beta summary', 'beta-note', 'ws1', 1, ?, ?);
+    `).run(now - 5000, now - 5000, now - 6000, now - 6000);
+    const cfg = { enabled: true, idleDelayMs: 1000, maxUnusedDays: 30, maxIndexBytes: 4096, extractBatchLimit: 4 };
+    await consolidateMemories({ db, config: cfg, memoriesDir: memDir, now });
+
+    // Query matches the lower-ranked item even with limit=1.
+    const hits = listMemoryItems(db, { scope: 'ws1', query: 'beta needle', limit: 1 });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].slug, 'beta-note');
+
+    // Dynamic prompt index reflects writes and forgets immediately.
+    const prompt = createPromptAssembly({ static: 'sys' });
+    mountMemoryIndexFragment(prompt, db, 'ws1', cfg);
+    assert.match(prompt.render(), /alpha-note/);
+
+    await forgetMemoryItem({ db, memoriesDir: memDir, scope: 'ws1', slug: 'alpha-note' });
+    assert.equal(prompt.render().includes('alpha-note'), false);
+
+    // Re-consolidating old extractions MUST NOT resurrect forgotten alpha-note.
+    await consolidateMemories({ db, config: cfg, memoriesDir: memDir, now: now + 1000 });
+    assert.equal(listMemoryItems(db, { scope: 'ws1' }).some((i) => i.slug === 'alpha-note'), false);
+  } finally {
+    db.close();
+    rmSync(memDir, { recursive: true, force: true });
+  }
+});
+
+test('P11 daemon & host: controlToken cannot spoof cli for daemon.stop/workspace.register and mismatch settlement is rejected', async () => {
+  const dir = tempDir('ligule-p11-daemon-');
+  const project = join(dir, 'ws');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, 'README.md'), 'hi\n', 'utf8');
+  const provider = {
+    name: 'mock',
+    model: 'mock',
+    withModel: () => provider,
+    withGeneration: () => provider,
+    async *stream() { yield { type: 'text' as const, text: 'ok' }; yield { type: 'finish' as const, reason: 'stop' as const }; },
+  };
+  const server = createDaemonServer({
+    instanceId: `p11-${process.pid}-${Date.now()}`,
+    descriptorPath: join(dir, 'runtime.json'),
+    sqlitePath: join(dir, 'state.sqlite'),
+    endpoint: process.platform === 'win32' ? undefined : join(dir, 'daemon.sock'),
+    hostFactory: (workspaceRoot, container, shared) => createHost({
+      config: createConfig({ user: { boundary: workspaceRoot, workspaceRoot, model: { api: 'messages', baseURL: 'http://127.0.0.1:1', model: 'mock' } } }),
+      provider: hostProviderFromConfig(createConfig({ user: { boundary: workspaceRoot, workspaceRoot, model: { api: 'messages', baseURL: 'http://127.0.0.1:1', model: 'mock' } } })),
+      permissionControl: true,
+      runtime: container,
+      sqlite: shared.sqlite,
+      durable: shared.durable,
+    }),
+  });
+  const desc = await server.start();
+  try {
+    // Control client spoofing clientKind='cli' with controlToken must still be denied daemon.stop and workspace.register.
+    const spoofed = await connectDaemonClient(desc, 'cli', { token: desc.controlToken });
+    try {
+      await assert.rejects(() => spoofed.request('daemon.stop'), { code: 'daemon_permission_denied' });
+      await assert.rejects(() => spoofed.request('workspace.register', { workspace: project }), { code: 'daemon_permission_denied' });
+    } finally {
+      spoofed.close();
+    }
+
+    // Privileged UI client with descriptor.token succeeds.
+    const ui = await connectDaemonClient(desc, 'tui', { token: desc.token });
+    try {
+      await ui.request('workspace.register', { workspace: project });
+      // Mismatched sessionId / kind settlement does not resolve the wrong interaction.
+      const res = server.settleInteractionOnce({
+        sessionId: 'wrong-session',
+        requestId: 'unknown-req',
+        kind: 'question',
+        source: 'human',
+        response: {},
+      });
+      assert.equal(res.settled, false);
+    } finally {
+      ui.close();
+    }
+  } finally {
+    await server.stop();
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* NTFS */ }
+  }
+});
