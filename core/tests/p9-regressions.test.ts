@@ -476,40 +476,53 @@ test('P9.4: Gemini encodes MCP slash tool names and Responses rejects previousRe
     })) { /* consume */ }
     assert.equal('previous_response_id' in respBodies[0], false);
 
-    // Loop must capture finish.responseId and forward with matching scope in the next step of the same turn.
-    const seenRequests: { previousResponseId?: string }[] = [];
+    // Loop must capture finish.responseId and forward with matching scope and delta offset in the next step of the same turn.
+    const seenRequests: { previousResponseId?: string; previousResponseDeltaStart?: number }[] = [];
     let step = 0;
-    const kernel = createKernel({ config: Object.freeze({}) });
-    kernel.register({
-      name: 'echo',
-      description: 'echo',
-      parameters: { type: 'object' },
-      run: async () => ({ text: 'done' }),
-    });
-    const loop = createLoop({
-      kernel,
-      prompt: createPromptAssembly({ static: 'sys' }),
-      provider: {
-        baseUrl: respSrv.url,
-        model: 'gpt-5',
-        requiresCompletion: true,
-        async *stream(req) {
-          seenRequests.push({ previousResponseId: req.previousResponseId });
-          step += 1;
-          if (step === 1) {
-            yield { type: 'tool-call', id: 'tc1', name: 'echo', args: {} };
-            yield { type: 'finish', reason: 'tool_calls', responseId: 'resp_turn_1' };
-          } else {
-            yield { type: 'text', text: 'finished' };
-            yield { type: 'finish', reason: 'stop', responseId: 'resp_turn_2' };
-          }
+    const loopDir = await mkdtemp(join(process.env.TEMP ?? process.env.TMPDIR ?? '.', 'ligule-p9-loop-'));
+    const loopSession = createSessionLog({ directory: loopDir, id: 'p9-chain' });
+    await loopSession.acquire();
+    try {
+      const kernel = createKernel({ config: Object.freeze({}), session: loopSession });
+      kernel.register({
+        name: 'echo',
+        description: 'echo',
+        parameters: { type: 'object' },
+        run: async () => ({ text: 'done' }),
+      });
+      const loop = createLoop({
+        kernel,
+        session: loopSession,
+        prompt: createPromptAssembly({ static: 'sys' }),
+        provider: {
+          baseUrl: respSrv.url,
+          model: 'gpt-5',
+          requiresCompletion: true,
+          async *stream(req) {
+            seenRequests.push({
+              previousResponseId: req.previousResponseId,
+              previousResponseDeltaStart: req.previousResponseDeltaStart,
+            });
+            step += 1;
+            if (step === 1) {
+              yield { type: 'tool-call', id: 'tc1', name: 'echo', args: {} };
+              yield { type: 'finish', reason: 'tool_calls', responseId: 'resp_turn_1' };
+            } else {
+              yield { type: 'text', text: 'finished' };
+              yield { type: 'finish', reason: 'stop', responseId: 'resp_turn_2' };
+            }
+          },
         },
-      },
-    });
-    await loop.run('go');
-    assert.equal(seenRequests.length, 2);
-    assert.equal(seenRequests[0].previousResponseId, undefined);
-    assert.equal(seenRequests[1].previousResponseId, 'resp_turn_1');
+      });
+      await loop.run('go');
+      assert.equal(seenRequests.length, 2);
+      assert.equal(seenRequests[0].previousResponseId, undefined);
+      assert.equal(seenRequests[1].previousResponseId, 'resp_turn_1');
+      assert.equal(seenRequests[1].previousResponseDeltaStart, 2);
+    } finally {
+      await loopSession.close();
+      await rm(loopDir, { recursive: true, force: true });
+    }
   } finally {
     await geminiSrv.close();
     await respSrv.close();
