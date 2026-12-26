@@ -114,14 +114,25 @@ export function createSessionInteractions({
       ...(callId === undefined ? {} : { callId }),
     };
     if (telemetryFields !== undefined) emitTelemetry(telemetry, { type: 'approval.started', ...telemetryFields });
+    let interactionTaskId: string | undefined;
     try {
       await recordActivity('awaiting_approval', tool, requestId, callId);
       if (durable !== undefined && interactionRunId !== undefined) {
         const turnTaskId = durable.store.getSubmissionTaskId(`turn:${id}:${interactionRunId}`);
         if (turnTaskId !== undefined) {
+          const submitted = durable.submit({
+            requestId: `interaction:approval:${id}:${interactionRunId}:${requestId}`,
+            sessionId: id,
+            parentTaskId: turnTaskId,
+            kind: 'interaction',
+            phase: 'awaiting_approval',
+            sideEffectClass: 'pure',
+            checkpoint: { requestId, tool },
+          });
+          interactionTaskId = submitted.taskId;
           parkInteraction({
             engine: durable,
-            taskId: turnTaskId,
+            taskId: interactionTaskId,
             metadata: {
               kind: 'approval',
               sessionId: id,
@@ -129,6 +140,7 @@ export function createSessionInteractions({
               requestId,
               tool,
               summary: { command, reason, policy },
+              grantCeiling: permissionControl ? undefined : 'workspace-write',
               requestedAt: durable.clock.now(),
             },
           });
@@ -141,11 +153,17 @@ export function createSessionInteractions({
           ...(scriptBinding === undefined ? {} : { scriptBinding }),
         }).then(async (value): Promise<PolicyAskResult> => {
           if (!approvalActive || requestSteeringRevision !== revisionOf(state, interactionRunId)) {
+            if (durable !== undefined && interactionTaskId !== undefined) {
+              durable.abort(interactionTaskId, 'policy_approval_cancelled');
+              interactionTaskId = undefined;
+            }
             return { decision: 'cancelled', code: 'policy_approval_cancelled' };
           }
           const response = isRecord(value) ? value : value === true ? { decision: 'allow' } : value === false ? { decision: 'deny' } : {};
-          const source = response.source === 'controller' ? 'controller' : 'human';
-          if (durable !== undefined && interactionRunId !== undefined) {
+          const source: 'human' | 'controller' = !permissionControl
+            ? 'controller'
+            : response.source === 'controller' ? 'controller' : 'human';
+          if (durable !== undefined && interactionRunId !== undefined && interactionTaskId !== undefined) {
             const settled = settleInteraction({
               engine: durable,
               sessionId: id,
@@ -153,9 +171,18 @@ export function createSessionInteractions({
               requestId,
               source,
               response,
+              requestedPermissionProfile: typeof response.permissionProfile === 'string'
+                ? response.permissionProfile
+                : permissionControl ? undefined : 'read-only',
             });
             if (settled.deniedCode !== undefined) {
+              durable.abort(interactionTaskId, settled.deniedCode);
+              interactionTaskId = undefined;
               return { decision: 'unavailable', code: settled.deniedCode, reason: 'approval exceeds grant ceiling' };
+            }
+            if (settled.settled) {
+              durable.complete(interactionTaskId, { code: typeof response.decision === 'string' ? response.decision : 'settled' });
+              interactionTaskId = undefined;
             }
           }
           if (response.decision === 'allow') {
@@ -213,6 +240,10 @@ export function createSessionInteractions({
       });
       return answer;
     } finally {
+      if (durable !== undefined && interactionTaskId !== undefined) {
+        durable.abort(interactionTaskId, 'approval_settled_or_cancelled');
+        interactionTaskId = undefined;
+      }
       approvalActive = false;
       endInteraction?.();
       pendingApprovalDetails.delete(requestId);
@@ -234,27 +265,82 @@ export function createSessionInteractions({
     if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'question', true);
     const endInteraction = state.taskBudget?.startInteraction();
     setWaiting(true, 'input');
+    let questionTaskId: string | undefined;
     try {
       await recordActivity('awaiting_user', 'ask_user', requestId);
+      if (durable !== undefined && interactionRunId !== undefined) {
+        const turnTaskId = durable.store.getSubmissionTaskId(`turn:${id}:${interactionRunId}`);
+        if (turnTaskId !== undefined) {
+          const submitted = durable.submit({
+            requestId: `interaction:question:${id}:${interactionRunId}:${requestId}`,
+            sessionId: id,
+            parentTaskId: turnTaskId,
+            kind: 'interaction',
+            phase: 'awaiting_question',
+            sideEffectClass: 'pure',
+            checkpoint: { requestId, questionCount: questions.length },
+          });
+          questionTaskId = submitted.taskId;
+          parkInteraction({
+            engine: durable,
+            taskId: questionTaskId,
+            metadata: {
+              kind: 'question',
+              sessionId: id,
+              runId: interactionRunId,
+              requestId,
+              requestedAt: durable.clock.now(),
+            },
+          });
+        }
+      }
       const outcome = await Promise.race([
         connection.request(QUESTION_METHOD, { requestId, sessionId: id, projectRoot, questions }).then((value) => {
           if (questionSteeringRevision !== revisionOf(state, interactionRunId)) {
+            if (durable !== undefined && questionTaskId !== undefined) {
+              durable.abort(questionTaskId, 'ask_user_cancelled');
+              questionTaskId = undefined;
+            }
             throw new KernelError('ask_user_cancelled', { detail: `${id}: the question was superseded by steering input` });
+          }
+          if (durable !== undefined && interactionRunId !== undefined && questionTaskId !== undefined) {
+            settleInteraction({
+              engine: durable,
+              sessionId: id,
+              runId: interactionRunId,
+              requestId,
+              source: permissionControl ? 'human' : 'controller',
+              response: isRecord(value) ? value : { value },
+            });
+            durable.complete(questionTaskId, { code: 'answered' });
+            questionTaskId = undefined;
           }
           return value;
         }),
         cancelled,
       ]);
       if (outcome === 'cancelled') {
+        if (durable !== undefined && questionTaskId !== undefined) {
+          durable.abort(questionTaskId, 'ask_user_cancelled');
+          questionTaskId = undefined;
+        }
         throw new KernelError('ask_user_cancelled', { detail: `${id}: the round was cancelled while the question waited for an answer` });
       }
       return outcome;
     } catch (error) {
+      if (durable !== undefined && questionTaskId !== undefined) {
+        durable.abort(questionTaskId, errorCode(error) ?? 'ask_user_failed');
+        questionTaskId = undefined;
+      }
       if (error instanceof KernelError) throw error;
       const reason = isRecord(error) && typeof error.message === 'string' ? error.message : String(error);
       logger?.log?.('ask user request failed', { sessionId: id, code: errorCode(error), reason });
       throw new KernelError('ask_user_host_gone', { detail: `${id}: ${reason}` });
     } finally {
+      if (durable !== undefined && questionTaskId !== undefined) {
+        durable.abort(questionTaskId, 'ask_user_ended');
+        questionTaskId = undefined;
+      }
       endInteraction?.();
       untrackAsk(state, pendingAsk, interactionRunId);
       if (childRunId !== undefined) state.subagents?.interaction(childRunId, 'question', false);

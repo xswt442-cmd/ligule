@@ -4,6 +4,7 @@
 // 它沿用父会话的权限判定、不能递归启动其他子 Agent，且拥有独立记录以便恢复。
 //
 // 该工具通过插件注册，不属于 Kernel 内置能力。每个父会话最多同时运行三个派生任务。
+import type { DurableEngine } from '../durable/engine.js';
 import { randomUUID } from 'node:crypto';
 import { resolveSubagentSpec, type AgentPresetPreview, type PreparedSubagentRun, type SubagentCallContext, type SubagentProvider, type SubagentRunArguments } from './subagent-spec.js';
 import { opendir } from 'node:fs/promises';
@@ -100,6 +101,8 @@ export interface SubagentDeps {
   onSubrunMessageAccepted?: (runId: string) => void;
   parentSession?: SessionLog;
   extensionHooks?: () => ExtensionHookRegistry | undefined;
+  /** Optional durable task engine binding subrun lifecycles as child tasks of the parent turn. */
+  readonly durable?: DurableEngine;
 }
 
 export interface SubagentRuntime {

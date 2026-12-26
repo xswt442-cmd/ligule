@@ -804,36 +804,74 @@ if (invalidLanguage) {
     if (subcommand === 'start') {
       const detach = flags.includes('--detach');
       if (detach) {
-        const { spawn } = await import('node:child_process');
-        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'daemon', 'start', ...(jsonFlag ? ['--json'] : [])], {
-          detached: true,
-          stdio: 'ignore',
-          env: process.env,
-        });
-        child.unref();
-        const deadline = Date.now() + 5_000;
-        let ready = await readDaemonDescriptor().catch(() => undefined);
-        while (Date.now() < deadline && (ready === undefined || !isProcessAlive(ready.pid))) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-          ready = await readDaemonDescriptor().catch(() => undefined);
+        let existing;
+        let failed = false;
+        try {
+          existing = await readDaemonDescriptor();
+        } catch (error) {
+          const fields = errorFields(error);
+          printFailure(fields.code ?? 'daemon_descriptor_invalid', fields.detail);
+          failed = true;
         }
-        if (ready === undefined || !isProcessAlive(ready.pid)) {
-          printFailure('cli_daemon_start_timeout', t('后台 daemon 启动超时', 'background daemon failed to start within 5000ms'));
-        } else if (jsonFlag) {
-          console.log(JSON.stringify({
-            running: true,
-            detached: true,
-            pid: ready.pid,
-            instanceId: ready.instanceId,
-            endpoint: ready.endpoint,
-            protocolVersion: ready.protocolVersion,
-            startedAt: ready.startedAt,
-          }));
-        } else {
-          console.log(t(
-            `daemon 已在后台启动：pid=${ready.pid} endpoint=${ready.endpoint}`,
-            `daemon started in background: pid=${ready.pid} endpoint=${ready.endpoint}`,
+        if (!failed && existing !== undefined && isProcessAlive(existing.pid)) {
+          printFailure('daemon_already_running', t(
+            `daemon 已在运行：pid=${existing.pid} endpoint=${existing.endpoint}`,
+            `daemon is already running: pid=${existing.pid} endpoint=${existing.endpoint}`,
           ));
+          failed = true;
+        }
+        if (!failed) {
+          const { spawn } = await import('node:child_process');
+          const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'daemon', 'start', ...(jsonFlag ? ['--json'] : [])], {
+            detached: true,
+            stdio: 'ignore',
+            env: process.env,
+          });
+          let exitedEarly: number | null = null;
+          child.once('exit', (code) => { exitedEarly = code ?? 1; });
+          child.unref();
+          const deadline = Date.now() + 5_000;
+          let ready = await readDaemonDescriptor();
+          let pingOk = false;
+          while (Date.now() < deadline && exitedEarly === null) {
+            if (ready !== undefined && ready.pid === child.pid && isProcessAlive(ready.pid)) {
+              try {
+                const probe = await connectDaemonClient(ready, 'cli');
+                try {
+                  await probe.request('ping', {}, 1_000);
+                  pingOk = true;
+                } finally {
+                  probe.close();
+                }
+                break;
+              } catch {
+                // Daemon may still be completing listen() setup; retry until deadline.
+              }
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            ready = await readDaemonDescriptor();
+          }
+          if (!pingOk || ready === undefined || ready.pid !== child.pid || !isProcessAlive(ready.pid)) {
+            printFailure('cli_daemon_start_timeout', t(
+              `后台 daemon 启动失败${exitedEarly === null ? '（超时）' : `（退出码 ${exitedEarly}）`}`,
+              `background daemon failed to start${exitedEarly === null ? ' (timeout)' : ` (exit code ${exitedEarly})`}`,
+            ));
+          } else if (jsonFlag) {
+            console.log(JSON.stringify({
+              running: true,
+              detached: true,
+              pid: ready.pid,
+              instanceId: ready.instanceId,
+              endpoint: ready.endpoint,
+              protocolVersion: ready.protocolVersion,
+              startedAt: ready.startedAt,
+            }));
+          } else {
+            console.log(t(
+              `daemon 已在后台启动：pid=${ready.pid} endpoint=${ready.endpoint}`,
+              `daemon started in background: pid=${ready.pid} endpoint=${ready.endpoint}`,
+            ));
+          }
         }
       } else {
         const server = createDaemonServer();
@@ -872,7 +910,10 @@ if (invalidLanguage) {
               if (current === undefined || current.instanceId !== descriptor.instanceId) {
                 shutdown();
               }
-            }).catch(() => {});
+            }).catch((error) => {
+              console.error(String(error));
+              shutdown();
+            });
           }, 250);
           timer.unref();
         });

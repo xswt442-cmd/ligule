@@ -29,6 +29,7 @@ export interface DurableTurnTask {
   enterPhase(phase: TurnTaskPhase, checkpoint?: unknown): DurableTaskRecord;
   recordToolBatchStart(callIds: readonly string[], sideEffectClass: SideEffectClass): DurableTaskRecord;
   recordToolBatchSettled(callIds: readonly string[]): DurableTaskRecord;
+  recordToolOutcome(callId: string, status: 'completed' | 'failed' | 'aborted', code?: string): void;
   complete(outcome?: { readonly code?: string; readonly value?: unknown }): DurableTaskRecord;
   fail(code: string, detail?: string): DurableTaskRecord[];
   abort(reason?: string): DurableTaskRecord[];
@@ -119,6 +120,14 @@ export function createDurableTurnTask(options: {
           checkpoint: { runId: options.runId, lastSettledCallIds: [...callIds] },
         });
       });
+    },
+
+    recordToolOutcome(callId, status, code) {
+      const existingTaskId = options.engine.store.getSubmissionTaskId(toolRequestId(callId));
+      if (existingTaskId === undefined) return;
+      if (status === 'completed') options.engine.complete(existingTaskId, { code: code ?? 'settled' });
+      else if (status === 'aborted') options.engine.abort(existingTaskId, code ?? 'cancelled');
+      else options.engine.fail(existingTaskId, { code: code ?? 'tool_failed' });
     },
 
     complete(outcome) {

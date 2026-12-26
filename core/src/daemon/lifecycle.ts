@@ -43,6 +43,7 @@ export async function readDaemonDescriptor(path = daemonDescriptorPath()): Promi
     || typeof d.endpoint !== 'string'
     || typeof d.instanceId !== 'string'
     || typeof d.token !== 'string'
+    || typeof d.controlToken !== 'string'
     || typeof d.protocolVersion !== 'number'
     || typeof d.startedAt !== 'string'
   ) {

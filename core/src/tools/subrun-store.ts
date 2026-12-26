@@ -49,6 +49,7 @@ export type SubrunRecord = {
   phase: string | null;
   pendingApprovals: number;
   pendingQuestions: number;
+  durableTaskId?: string;
   errorCode?: string;
   result?: Record<string, unknown>;
   work?: Promise<Record<string, unknown>>;

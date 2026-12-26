@@ -1833,6 +1833,7 @@ export function createHost({
     // 提问属于父会话，因为派生执行没有客户端可以回答。
     // 提问和审批走不同流程；只有支持交互回答的客户端才注册提问工具。
     const subagents = createSubagentPlugin({
+      durable,
       config,
       fileWriteQueue,
       provider: live,
@@ -3459,6 +3460,38 @@ export function createHost({
             ].map((diagnostic) => ({ code: diagnostic.code, source: extensionDiagnosticSource(diagnostic.path) })),
             customToolDiagnostics: customTools.diagnostics.map((diagnostic) => ({ code: diagnostic.code, source: basename(diagnostic.path) })),
           };
+        }
+        case 'session.attach': {
+          const sid = requiredString(message.params.sessionId, 'sessionId');
+          const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
+          const pendingInteractions = durable === undefined
+            ? []
+            : durable.store.listByStatus(['waiting_signal'])
+              .filter((task) => task.ownerSessionId === sid)
+              .map((task) => task.checkpoint);
+          const sessionState = sessions.get(sid);
+          return {
+            sessionId: sid,
+            latestCursor: afterCursor,
+            frames: [],
+            truncated: false,
+            activeRunId: sessionState?.activeRunId ?? null,
+            pendingInteractions,
+          };
+        }
+        case 'session.replay': {
+          const sid = requiredString(message.params.sessionId, 'sessionId');
+          const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
+          return {
+            sessionId: sid,
+            latestCursor: afterCursor,
+            frames: [],
+            truncated: false,
+          };
+        }
+        case 'session.detach': {
+          const sid = requiredString(message.params.sessionId, 'sessionId');
+          return { detached: true, sessionId: sid };
         }
         case 'runtime.profile.inspect': {
           const env = await environmentFor(message.params.projectRoot);

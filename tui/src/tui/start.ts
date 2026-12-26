@@ -4,6 +4,7 @@
 import { createElement } from 'react';
 import { render, type RenderOptions } from 'ink';
 import { createConnection, createInteractivePermissionContext, createMemoryConnectionPair, serveHost } from '@ligule/core/tui.js';
+import { attachTuiToDaemon } from './daemon-attach.js';
 import { App } from './app.js';
 import type { TuiClient } from './app.js';
 import { flushHistory, historyPathOf, loadHistory, rememberHistory, type Locale } from '@ligule/core/tui.js';
@@ -24,13 +25,15 @@ export interface RunTuiOptions extends Omit<ServeOptions, 'input' | 'output' | '
   readonly historyFile?: string;
   readonly inputFile?: string;
   readonly keyFile?: string;
+  /** Attach to a local resident Daemon when true or when `LIGULE_DAEMON=1`. */
+  readonly daemon?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export async function runTui({ config, provider, policy, logger, modeName, modePaths, extensions, locale = 'zh', stdout = process.stdout, stdin = process.stdin, stderr = process.stderr, editor = process.env.VISUAL || process.env.EDITOR, historyFile = historyPathOf(), inputFile = inputPathOf(), keyFile = keyPathOf(), ...hostOptions }: RunTuiOptions): Promise<void> {
+export async function runTui({ config, provider, policy, logger, modeName, modePaths, extensions, locale = 'zh', stdout = process.stdout, stdin = process.stdin, stderr = process.stderr, editor = process.env.VISUAL || process.env.EDITOR, historyFile = historyPathOf(), inputFile = inputPathOf(), keyFile = keyPathOf(), daemon = process.env.LIGULE_DAEMON === '1', ...hostOptions }: RunTuiOptions): Promise<void> {
   const pair = createMemoryConnectionPair();
   const permission = await createInteractivePermissionContext({
     shellConfig: config,
@@ -48,7 +51,9 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
     const created = await client.request('session.create', {});
     if (!isRecord(created) || typeof created.sessionId !== 'string') throw new Error('tui_session_create_invalid');
     const { sessionId } = created;
-    // 启动时读取输入历史并交给界面；之后的浏览由界面处理，写入也由界面发起。
+    const daemonAttachment = daemon ? await attachTuiToDaemon(sessionId, 0) : undefined;
+    try {
+      // 启动时读取输入历史并交给界面；之后的浏览由界面处理，写入也由界面发起。
     const history = {
       entries: await loadHistory(historyFile),
       // 只提交新输入；写入时 Host 在锁内读取最新历史并合并，避免覆盖其他客户端的更新。
@@ -84,6 +89,9 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
       { stdout, stdin, stderr, exitOnCtrlC: false, interactive: Boolean(stdin.isTTY && stdout.isTTY) },
     );
     await instance.waitUntilExit();
+    } finally {
+      daemonAttachment?.close();
+    }
   } finally {
     // 退出前清除终端标题，避免关闭后仍显示过期的模型和会话信息。
     // 标题清理失败不应阻止后续资源释放。

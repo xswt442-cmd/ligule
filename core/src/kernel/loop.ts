@@ -273,12 +273,9 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
         scope: { active: true },
       };
       const runKernelCall = async () => {
-        if (durableTurn !== undefined) {
-          const readOnly = kernel.execution(call.name) === 'parallel';
-          durableTurn.recordToolBatchStart([call.id], readOnly ? 'pure' : 'external_side_effect');
-        }
+        let dispatched = false;
         try {
-          return await withKernelExecutionContext(executionContext, () => kernel.call(call.name, call.args, {
+          const result = await withKernelExecutionContext(executionContext, () => kernel.call(call.name, call.args, {
             signal,
             callId: call.id,
             ...(executionId === '' ? {} : { executionId }),
@@ -289,11 +286,27 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
             ...(parentCallId === undefined ? {} : { parentCallId }),
             ...(parentRunId === undefined ? {} : { parentRunId }),
             ...(parentExecutionId === undefined ? {} : { parentExecutionId }),
+            ...(durableTurn === undefined ? {} : {
+              onBeforeExecute: () => {
+                const readOnly = kernel.execution(call.name) === 'parallel';
+                durableTurn.recordToolBatchStart([call.id], readOnly ? 'pure' : 'external_side_effect');
+                dispatched = true;
+              },
+            }),
           }));
-        } finally {
-          if (durableTurn !== undefined) {
+          if (durableTurn !== undefined && dispatched) {
             durableTurn.recordToolBatchSettled([call.id]);
           }
+          return result;
+        } catch (error) {
+          if (durableTurn !== undefined && dispatched) {
+            const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+              ? error.code
+              : 'tool_failed';
+            durableTurn.recordToolOutcome(call.id, signal.aborted ? 'aborted' : 'failed', code);
+          }
+          throw error;
+        } finally {
           executionContext.scope.active = false;
         }
       };
@@ -375,8 +388,10 @@ export function createLoop({
             return task;
           })()
         : undefined;
+      let durableFinished = false;
       const finishDurable = (status: TurnStatus, code?: string): void => {
-        if (durableTurn === undefined) return;
+        if (durableTurn === undefined || durableFinished) return;
+        durableFinished = true;
         if (status === 'completed') durableTurn.complete({ code: 'completed' });
         else if (status === 'cancelled') durableTurn.abort(code ?? 'cancelled');
         else durableTurn.fail(code ?? 'failed');

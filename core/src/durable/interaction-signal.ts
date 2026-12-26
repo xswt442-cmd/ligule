@@ -53,10 +53,14 @@ const PERMISSION_PROFILE_RANK: Readonly<Record<string, number>> = Object.freeze(
 });
 
 function exceedsGrantCeiling(ceiling: string | undefined, requestedProfile: unknown): boolean {
-  if (ceiling === undefined || typeof requestedProfile !== 'string') return false;
+  if (ceiling === undefined) return false;
+  // Fail-closed: whenever a ceiling is recorded, unknown ceiling or missing/unknown
+  // requested profile MUST be rejected rather than silently allowed.
   const ceilingRank = PERMISSION_PROFILE_RANK[ceiling];
+  if (ceilingRank === undefined) return true;
+  if (typeof requestedProfile !== 'string') return true;
   const requestedRank = PERMISSION_PROFILE_RANK[requestedProfile];
-  if (ceilingRank === undefined || requestedRank === undefined) return false;
+  if (requestedRank === undefined) return true;
   return requestedRank > ceilingRank;
 }
 

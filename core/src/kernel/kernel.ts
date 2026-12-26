@@ -149,6 +149,8 @@ export interface Kernel {
     readonly source?: 'human' | 'controller';
     readonly executionId?: string; readonly userSeq?: number; readonly parentCallId?: string;
     readonly parentRunId?: string; readonly parentExecutionId?: string;
+    /** Invoked only after validation, permission, policy, approval, and write-queue checks pass, immediately before `tool.run`. */
+    readonly onBeforeExecute?: () => void | Promise<void>;
   }): Promise<unknown>;
 }
 
@@ -436,6 +438,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       readonly source?: 'human' | 'controller';
       readonly executionId?: string; readonly userSeq?: number; readonly parentCallId?: string;
       readonly parentRunId?: string; readonly parentExecutionId?: string;
+      readonly onBeforeExecute?: () => void | Promise<void>;
     } = {}) {
       // `options.callId` 用于将工具结果关联到模型发起的调用。
       const executionContext = currentKernelExecutionContext();
@@ -747,7 +750,9 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       let success: ReturnType<typeof resultOf>;
       try {
       const execController = name === 'exec' || name === 'exec_control' ? execControllerProvider?.() : undefined;
-      const runTool = (runPermission: PermissionContext, runArgs: unknown = args) => tool.run(runArgs, { ...context,
+      const runTool = async (runPermission: PermissionContext, runArgs: unknown = args) => {
+        if (options.onBeforeExecute !== undefined) await options.onBeforeExecute();
+        return await tool.run(runArgs, { ...context,
             permission: runPermission, signal: options.signal, target: network, shell,
             ...(fileChanges === undefined ? {} : { fileChanges }),
             ...(execController === undefined ? {} : { execController }),
@@ -761,6 +766,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
             ...(options.parentRunId === undefined ? {} : { parentRunId: options.parentRunId }),
             ...(options.parentExecutionId === undefined ? {} : { parentExecutionId: options.parentExecutionId }),
             ...(approvedScriptBinding === undefined ? {} : { scriptBinding: approvedScriptBinding }) });
+      };
           const checkLatestPermission = () => {
             // 运行时工作区信任与 Session 权限快照分开保存；重读权限时保留本次调用已确认的信任结果。
             const latestPermission = permissionWithWorkspaceTrust(currentPermission(), callPermission.workspaceTrusted);

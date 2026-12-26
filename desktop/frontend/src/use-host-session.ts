@@ -42,10 +42,17 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     const added = projectRecord(record, started === undefined ? {} : { startedAt: started });
     if (added.length > 0) setRows(current => [...current, ...added]);
   }, []);
-  const receiveDelta = useCallback((owner: string, kind: string, text: string) => {
+  const receiveDelta = useCallback((owner: string, kind: string, text: string, cursor?: number) => {
+    if (cursor !== undefined) liveBySession.rememberCursor(owner, cursor);
     const held = liveBySession.append(owner, kind, text);
     if (held !== null && active.current === owner) setLive(held);
   }, [active, liveBySession]);
+  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly truncated: boolean } | null | undefined, cursor?: number) => {
+    if (cursor !== undefined) liveBySession.rememberCursor(owner, cursor);
+    const held = liveBySession.applyProvisional(owner, provisional);
+    if (active.current === owner) setLive(held);
+  }, [active, liveBySession]);
+  const lastCursorOf = useCallback((owner: string) => liveBySession.cursor(owner), [liveBySession]);
   const settleStream = useCallback((owner: string, kind: string) => {
     const held = liveBySession.settle(owner, kind);
     if (active.current === owner) setLive(held);
@@ -143,6 +150,6 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     return Number.isSafeInteger(head) ? Math.max(0, head - sessionWindow.loadedThrough) : 0;
   }, [appendRecord, readPage, sessionWindow]);
 
-  return { rows, setRows, live, setLive, openRequest, receiveDelta, receiveRecord, settleStream, clearStream,
+  return { rows, setRows, live, setLive, openRequest, receiveDelta, applyProvisionalOutput, lastCursorOf, receiveRecord, settleStream, clearStream,
     beginOpen, invalidateOpen, abandonOpen, readPage, readInitial, readThrough, finishOpen };
 }

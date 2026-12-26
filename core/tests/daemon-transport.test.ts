@@ -63,6 +63,7 @@ test('daemon descriptor enforces single active instance and cleans stale descrip
       endpoint,
       instanceId: 'stale',
       token: 'stale-token',
+      controlToken: 'stale-control-token',
       protocolVersion: DAEMON_PROTOCOL_VERSION,
       startedAt: '2026-01-01T00:00:00.000Z',
     }), 'utf8');
@@ -72,6 +73,7 @@ test('daemon descriptor enforces single active instance and cleans stale descrip
       endpoint,
       instanceId: 'live-1',
       token: generateDaemonToken(),
+      controlToken: generateDaemonToken(),
       protocolVersion: DAEMON_PROTOCOL_VERSION,
       startedAt: new Date().toISOString(),
     }, descPath);
@@ -86,6 +88,7 @@ test('daemon descriptor enforces single active instance and cleans stale descrip
           endpoint,
           instanceId: 'conflict-2',
           token: generateDaemonToken(),
+          controlToken: generateDaemonToken(),
           protocolVersion: DAEMON_PROTOCOL_VERSION,
           startedAt: new Date().toISOString(),
         }, descPath),

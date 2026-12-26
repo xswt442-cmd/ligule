@@ -86,8 +86,8 @@ test('daemon server authenticates clients, replays missed events, and settles ap
       );
       assert.deepEqual(duplicateReply, { settled: false, duplicate: true, mayRemember: false });
 
-      // Control client cannot forge `source: 'human'` via request payload.
-      const controlClient = await connectDaemonClient(descriptor, 'control');
+      // Control client using controlToken cannot escalate to `human` even when claiming `client: 'tui'`.
+      const controlClient = await connectDaemonClient(descriptor, 'tui', { token: descriptor.controlToken });
       const controlReply = await controlClient.request<{ settled: boolean; duplicate: boolean; mayRemember: boolean }>(
         'approval.respond',
         { sessionId: 's-1', requestId: 'req-control-only', source: 'human', response: { decision: 'allow' } },

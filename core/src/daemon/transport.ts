@@ -29,6 +29,8 @@ export interface DaemonHandshakeResponse {
   readonly ok: boolean;
   readonly protocolVersion: number;
   readonly instanceId?: string;
+  /** Server-assigned trust role derived strictly from the presented credential. */
+  readonly role?: 'human' | 'controller';
   readonly error?: { readonly code: string; readonly detail: string };
 }
 
@@ -36,7 +38,10 @@ export interface DaemonDescriptor {
   readonly pid: number;
   readonly endpoint: string;
   readonly instanceId: string;
+  /** Trusted local UI credential (`tui` / `desktop`). */
   readonly token: string;
+  /** Separate lower-privilege credential for `control` / `cli` clients. */
+  readonly controlToken: string;
   readonly protocolVersion: number;
   readonly startedAt: string;
 }
@@ -103,7 +108,12 @@ const VALID_CLIENTS = new Set<string>(['cli', 'tui', 'desktop', 'control']);
 
 export function validateDaemonHandshake(
   message: unknown,
-  expected: { readonly protocolVersion: number; readonly instanceId: string; readonly token: string },
+  expected: {
+    readonly protocolVersion: number;
+    readonly instanceId: string;
+    readonly token: string;
+    readonly controlToken?: string;
+  },
 ): DaemonHandshakeResponse {
   if (typeof message !== 'object' || message === null || Array.isArray(message)) {
     return {
@@ -149,7 +159,7 @@ export function validateDaemonHandshake(
       error: { code: 'daemon_client_invalid', detail: `unsupported client kind ${String(msg.client)}` },
     };
   }
-  if (typeof msg.token !== 'string' || !verifyDaemonToken(expected.token, msg.token)) {
+  if (typeof msg.token !== 'string') {
     return {
       kind: 'handshake_ack',
       ok: false,
@@ -157,10 +167,25 @@ export function validateDaemonHandshake(
       error: { code: 'daemon_auth_failed', detail: 'invalid authentication token' },
     };
   }
+  const isUiToken = verifyDaemonToken(expected.token, msg.token);
+  const isControlToken = expected.controlToken !== undefined && verifyDaemonToken(expected.controlToken, msg.token);
+  if (!isUiToken && !isControlToken) {
+    return {
+      kind: 'handshake_ack',
+      ok: false,
+      protocolVersion: expected.protocolVersion,
+      error: { code: 'daemon_auth_failed', detail: 'invalid authentication token' },
+    };
+  }
+  // Control credential can never escalate to `human`, even if the handshake claims `client: 'tui'`.
+  const role: 'human' | 'controller' = isUiToken && (msg.client === 'tui' || msg.client === 'desktop')
+    ? 'human'
+    : 'controller';
   return {
     kind: 'handshake_ack',
     ok: true,
     protocolVersion: expected.protocolVersion,
     instanceId: expected.instanceId,
+    role,
   };
 }

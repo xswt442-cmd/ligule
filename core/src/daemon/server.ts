@@ -1,12 +1,14 @@
-/**
- * Multi-client, multi-workspace resident Daemon server with token authentication,
- * heartbeat ping/pong, session attach/replay/detach, and graceful shutdown.
- *
- * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
- */
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
 import { KernelError } from '../errors.js';
+import { createDurableEngine, type DurableEngine } from '../durable/engine.js';
+import { parkInteraction, settleInteraction } from '../durable/interaction-signal.js';
+import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
+import { openSqliteDatabase, type SqliteDatabase } from '../storage/sqlite.js';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../storage/migrations.js';
+import { createSqliteSessionBridge } from '../session/sqlite-bridge.js';
+import { workspaceIdentity } from '../workspace-identity.js';
+import type { Host } from '../host/types.js';
 import { claimDaemonDescriptor, releaseDaemonDescriptor } from './lifecycle.js';
 import { createSessionReplayBuffer, type SessionReplayBuffer } from './replay.js';
 import {
@@ -29,15 +31,33 @@ export interface DaemonServerOptions {
   readonly endpoint?: string;
   readonly descriptorPath?: string;
   readonly token?: string;
+  readonly controlToken?: string;
+  readonly sqlite?: SqliteDatabase;
+  readonly sqlitePath?: string;
+  readonly durable?: DurableEngine;
   readonly replayBuffer?: SessionReplayBuffer;
+  readonly hostFactory?: (workspaceRoot: string, runtime: RuntimeContainer, shared: {
+    readonly sqlite: SqliteDatabase;
+    readonly durable: DurableEngine;
+  }) => Promise<Host> | Host;
+  readonly idleExitMs?: number;
   readonly onCheckpoint?: () => void | Promise<void>;
 }
 
 interface ConnectedClient {
   readonly id: string;
   readonly kind: DaemonClientKind;
+  readonly role: 'human' | 'controller';
   readonly socket: Socket;
   readonly attachedSessions: Set<string>;
+}
+
+interface ManagedWorkspace {
+  readonly identity: string;
+  readonly root: string;
+  readonly container: RuntimeContainer;
+  readonly host?: Host;
+  activeRuns: number;
 }
 
 export interface DaemonStatus {
@@ -54,9 +74,11 @@ export interface DaemonStatus {
 
 export interface DaemonServer {
   readonly descriptor: DaemonDescriptor;
+  readonly runtime: RuntimeContainer;
+  readonly sqlite: SqliteDatabase;
+  readonly durable: DurableEngine;
   readonly replayBuffer: SessionReplayBuffer;
   registerWorkspace(identity: string): void;
-  setActiveRuns(count: number): void;
   publishSessionFrame(
     sessionId: string,
     kind: 'event' | 'delta' | 'approval.settled' | 'question.settled',
@@ -68,7 +90,8 @@ export interface DaemonServer {
     readonly kind: 'approval' | 'question';
     readonly source: 'human' | 'controller';
     readonly response: Record<string, unknown>;
-  }): { readonly settled: boolean; readonly duplicate: boolean; readonly mayRemember: boolean };
+    readonly requestedPermissionProfile?: string;
+  }): { readonly settled: boolean; readonly duplicate: boolean; readonly deniedCode?: string; readonly mayRemember: boolean };
   status(): DaemonStatus;
   start(): Promise<DaemonDescriptor>;
   stop(): Promise<void>;
@@ -83,6 +106,8 @@ function sendFrame(socket: Socket, frame: Record<string, unknown>): void {
 
 /**
  * Create a resident Daemon server over Unix Domain Socket or Windows Named Pipe.
+ * Hosts a root `RuntimeContainer`, shared SQLite WAL database, `DurableEngine`,
+ * and lazily instantiated per-workspace `Host` instances.
  *
  * @experimental
  */
@@ -91,8 +116,17 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   const endpoint = options.endpoint ?? resolveDaemonEndpoint(instanceId);
   const descriptorPath = options.descriptorPath ?? daemonDescriptorPath();
   const token = options.token ?? generateDaemonToken();
+  const controlToken = options.controlToken ?? generateDaemonToken();
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
+
+  const runtime = createRuntimeContainer('root');
+  const ownsSqlite = options.sqlite === undefined;
+  const sqlite = options.sqlite ?? openSqliteDatabase({ path: options.sqlitePath ?? ':memory:' });
+  applyMigrations(sqlite, CORE_SCHEMA_MIGRATIONS);
+  const ownsDurable = options.durable === undefined;
+  const durable = options.durable ?? createDurableEngine({ db: sqlite, migrate: false });
+  const sessionBridge = createSqliteSessionBridge({ db: sqlite, migrate: false });
   const replayBuffer = options.replayBuffer ?? createSessionReplayBuffer();
 
   const descriptor: DaemonDescriptor = Object.freeze({
@@ -100,16 +134,60 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     endpoint,
     instanceId,
     token,
+    controlToken,
     protocolVersion: DAEMON_PROTOCOL_VERSION,
     startedAt,
   });
 
   const clients = new Map<string, ConnectedClient>();
-  const workspaces = new Set<string>();
-  const settledInteractions = new Set<string>();
-  let activeRuns = 0;
+  const managedWorkspaces = new Map<string, ManagedWorkspace>();
   let server: Server | undefined;
   let stopping: Promise<void> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const totalActiveRuns = (): number => {
+    let total = 0;
+    for (const ws of managedWorkspaces.values()) total += ws.activeRuns;
+    return total;
+  };
+
+  const pendingInteractionCount = (): number =>
+    durable.store.listByStatus(['waiting_signal']).length;
+
+  const refreshIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    const ms = options.idleExitMs;
+    if (ms === undefined || ms <= 0 || stopping !== undefined) return;
+    if (clients.size > 0 || totalActiveRuns() > 0 || pendingInteractionCount() > 0) return;
+    idleTimer = setTimeout(() => {
+      if (clients.size === 0 && totalActiveRuns() === 0 && pendingInteractionCount() === 0) {
+        void stop();
+      }
+    }, ms);
+    idleTimer.unref();
+  };
+
+  const ensureWorkspace = async (rootOrId: string): Promise<ManagedWorkspace> => {
+    const id = workspaceIdentity(rootOrId);
+    const existing = managedWorkspaces.get(id);
+    if (existing !== undefined) return existing;
+    const container = runtime.createChild('workspace');
+    const host = options.hostFactory !== undefined
+      ? await options.hostFactory(rootOrId, container, { sqlite, durable })
+      : undefined;
+    const entry: ManagedWorkspace = {
+      identity: id,
+      root: rootOrId,
+      container,
+      host,
+      activeRuns: 0,
+    };
+    managedWorkspaces.set(id, entry);
+    return entry;
+  };
 
   const broadcastToSession = (sessionId: string, frame: Record<string, unknown>): void => {
     for (const client of clients.values()) {
@@ -121,6 +199,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
 
   const publishSessionFrame: DaemonServer['publishSessionFrame'] = (sessionId, kind, payload) => {
     const entry = replayBuffer.append(sessionId, kind, payload);
+    if (!sqlite.readOnly) {
+      sessionBridge.advanceCursor(sessionId, typeof payload.seq === 'number' ? payload.seq : -1);
+    }
     broadcastToSession(sessionId, {
       notify: kind,
       sessionId,
@@ -136,20 +217,63 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     kind,
     source,
     response,
+    requestedPermissionProfile,
   }) => {
-    const key = `${sessionId}:${kind}:${requestId}`;
-    if (settledInteractions.has(key)) {
+    const runId = 'daemon';
+    const submissionId = `daemon:interaction:${sessionId}:${kind}:${requestId}`;
+    const existingTaskId = durable.store.getSubmissionTaskId(submissionId);
+    if (existingTaskId !== undefined) {
+      const existingTask = durable.get(existingTaskId);
+      if (existingTask !== undefined && existingTask.status !== 'waiting_signal') {
+        return { settled: false, duplicate: true, mayRemember: false };
+      }
+    } else {
+      const submitted = durable.submit({
+        requestId: submissionId,
+        sessionId,
+        kind: 'interaction',
+        phase: `awaiting_${kind}`,
+        sideEffectClass: 'pure',
+        checkpoint: { requestId, kind },
+      });
+      parkInteraction({
+        engine: durable,
+        taskId: submitted.taskId,
+        metadata: {
+          kind,
+          sessionId,
+          runId,
+          requestId,
+          requestedAt: durable.clock.now(),
+        },
+      });
+    }
+    const settled = settleInteraction({
+      engine: durable,
+      sessionId,
+      runId,
+      requestId,
+      source,
+      response,
+      requestedPermissionProfile,
+    });
+    if (settled.deniedCode !== undefined) {
+      return { settled: false, duplicate: false, deniedCode: settled.deniedCode, mayRemember: false };
+    }
+    if (!settled.settled) {
       return { settled: false, duplicate: true, mayRemember: false };
     }
-    settledInteractions.add(key);
-    const mayRemember = source === 'human';
+    for (const taskId of settled.taskIds) {
+      durable.complete(taskId, { code: 'settled' });
+    }
     publishSessionFrame(sessionId, kind === 'approval' ? 'approval.settled' : 'question.settled', {
       requestId,
       source,
-      mayRemember,
+      mayRemember: settled.mayRemember,
       response,
     });
-    return { settled: true, duplicate: false, mayRemember };
+    refreshIdleTimer();
+    return { settled: true, duplicate: false, mayRemember: settled.mayRemember };
   };
 
   const status = (): DaemonStatus => ({
@@ -160,8 +284,8 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     startedAt,
     uptimeMs: Math.max(0, Date.now() - startedAtMs),
     connectedClients: clients.size,
-    workspaceCount: workspaces.size,
-    activeRuns,
+    workspaceCount: managedWorkspaces.size,
+    activeRuns: totalActiveRuns(),
   });
 
   const handleRequest = async (client: ConnectedClient, frame: Record<string, unknown>): Promise<void> => {
@@ -196,8 +320,8 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             replyErr('workspace_invalid', 'workspace identifier is required');
             return;
           }
-          workspaces.add(ws);
-          replyOk({ workspace: ws, workspaceCount: workspaces.size });
+          await ensureWorkspace(ws);
+          replyOk({ workspace: ws, workspaceCount: managedWorkspaces.size });
           return;
         }
         case 'session.attach': {
@@ -209,11 +333,16 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const afterCursor = typeof params.afterCursor === 'number' ? params.afterCursor : 0;
           client.attachedSessions.add(sessionId);
           const replay = replayBuffer.replay(sessionId, afterCursor);
+          const pendingApprovals = durable.store.listByStatus(['waiting_signal'])
+            .filter((task) => task.ownerSessionId === sessionId)
+            .map((task) => task.checkpoint);
           replyOk({
             sessionId,
             latestCursor: replay.latestCursor,
             frames: replay.frames,
             truncated: replay.truncated,
+            pendingInteractions: pendingApprovals,
+            persistedCursor: sessionBridge.currentCursor(sessionId),
           });
           return;
         }
@@ -225,7 +354,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           }
           const afterCursor = typeof params.afterCursor === 'number' ? params.afterCursor : 0;
           const limit = typeof params.limit === 'number' ? params.limit : 100;
-          replyOk(replayBuffer.replay(sessionId, afterCursor, limit));
+          replyOk({
+            ...replayBuffer.replay(sessionId, afterCursor, limit),
+            persistedCursor: sessionBridge.currentCursor(sessionId),
+          });
           return;
         }
         case 'session.detach': {
@@ -238,11 +370,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         case 'question.respond': {
           const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
           const requestId = typeof params.requestId === 'string' ? params.requestId : '';
-          // Derive identity strictly from the authenticated handshake client kind.
-          // Request payload fields (`params.source`) cannot escalate to `human`.
-          const source: 'human' | 'controller' = client.kind === 'tui' || client.kind === 'desktop'
-            ? 'human'
-            : 'controller';
+          const source: 'human' | 'controller' = client.role;
           const response = (typeof params.response === 'object' && params.response !== null && !Array.isArray(params.response)
             ? params.response
             : {}) as Record<string, unknown>;
@@ -256,12 +384,34 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             kind: method === 'approval.respond' ? 'approval' : 'question',
             source,
             response,
+            requestedPermissionProfile: typeof params.permissionProfile === 'string'
+              ? params.permissionProfile
+              : undefined,
           });
           replyOk(result);
           return;
         }
-        default:
+        default: {
+          const projectRoot = typeof params.projectRoot === 'string' ? params.projectRoot : undefined;
+          const targetWs = projectRoot !== undefined
+            ? await ensureWorkspace(projectRoot)
+            : managedWorkspaces.values().next().value;
+          if (targetWs?.host !== undefined) {
+            const response = await targetWs.host.handle(
+              { method, params },
+              {
+                notify: (payload) => {
+                  const sid = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+                  if (sid !== '') publishSessionFrame(sid, 'event', payload);
+                },
+                request: async () => ({ decision: 'unavailable', code: 'daemon_client_request_unsupported' }),
+              },
+            );
+            replyOk(response);
+            return;
+          }
           replyErr('daemon_method_unknown', `unknown method: ${method}`);
+        }
       }
     } catch (error) {
       const code = error instanceof KernelError ? error.code : 'daemon_request_failed';
@@ -277,6 +427,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     const handshakeTimer = setTimeout(() => {
       if (!authenticated && !closed) {
         sendFrame(socket, { ok: false, error: { code: 'daemon_handshake_timeout', detail: 'handshake timeout' } });
+        cleanup();
         socket.destroy();
       }
     }, DAEMON_HANDSHAKE_TIMEOUT_MS);
@@ -288,12 +439,13 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       clearTimeout(handshakeTimer);
       buffer = Buffer.alloc(0);
       if (authenticated) {
-        // Disconnect only drops client subscriptions; background runs continue unaffected.
         clients.delete(authenticated.id);
+        refreshIdleTimer();
       }
     };
 
     const handleLine = (line: string): void => {
+      if (closed) return;
       const trimmed = line.trim();
       if (trimmed === '') return;
       let parsed: unknown;
@@ -301,7 +453,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         parsed = JSON.parse(trimmed);
       } catch {
         sendFrame(socket, { ok: false, error: { code: 'daemon_frame_invalid', detail: 'invalid JSON frame' } });
-        if (!authenticated) socket.destroy();
+        if (!authenticated) {
+          cleanup();
+          socket.destroy();
+        }
         return;
       }
 
@@ -310,10 +465,13 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           protocolVersion: DAEMON_PROTOCOL_VERSION,
           instanceId,
           token,
+          controlToken,
         });
         sendFrame(socket, ack as unknown as Record<string, unknown>);
         if (!ack.ok) {
+          cleanup();
           socket.end();
+          socket.destroy();
           return;
         }
         clearTimeout(handshakeTimer);
@@ -321,10 +479,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         authenticated = {
           id: randomUUID(),
           kind,
+          role: ack.role ?? 'controller',
           socket,
           attachedSessions: new Set(),
         };
         clients.set(authenticated.id, authenticated);
+        refreshIdleTimer();
         return;
       }
 
@@ -336,24 +496,25 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     socket.on('data', (chunk: Buffer) => {
       if (closed) return;
       buffer = Buffer.concat([buffer, chunk]);
-      while (true) {
+      while (!closed) {
         const newline = buffer.indexOf(0x0a);
         if (newline < 0) {
           if (buffer.length > MAX_DAEMON_FRAME_BYTES) {
             sendFrame(socket, { ok: false, error: { code: 'daemon_frame_too_large', detail: `frame exceeds ${MAX_DAEMON_FRAME_BYTES} bytes` } });
+            cleanup();
             socket.destroy();
           }
           return;
         }
         if (newline > MAX_DAEMON_FRAME_BYTES) {
           sendFrame(socket, { ok: false, error: { code: 'daemon_frame_too_large', detail: `frame exceeds ${MAX_DAEMON_FRAME_BYTES} bytes` } });
+          cleanup();
           socket.destroy();
           return;
         }
         const line = buffer.subarray(0, newline).toString('utf8');
         buffer = buffer.subarray(newline + 1);
         handleLine(line);
-        if (closed) return;
       }
     });
 
@@ -363,6 +524,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
 
   const start = async (): Promise<DaemonDescriptor> => {
     if (server !== undefined) return descriptor;
+    durable.resume();
     await claimDaemonDescriptor(descriptor, descriptorPath);
     prepareSocketEndpoint(endpoint);
     server = createServer(handleSocket);
@@ -389,12 +551,17 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       }
       throw new KernelError('daemon_listen_failed', { cause: error, detail: endpoint });
     }
+    refreshIdleTimer();
     return descriptor;
   };
 
   const stop = (): Promise<void> => {
     if (stopping !== undefined) return stopping;
     stopping = (async () => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
       const errors: unknown[] = [];
       for (const client of clients.values()) {
         client.socket.end();
@@ -406,13 +573,24 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         server = undefined;
         await new Promise<void>((resolve) => srv.close(() => resolve()));
       }
-      if (options.onCheckpoint !== undefined) {
-        try {
-          await options.onCheckpoint();
-        } catch (error) {
-          errors.push(error);
+      for (const ws of managedWorkspaces.values()) {
+        if (ws.host !== undefined) {
+          try { await ws.host.release(); } catch (error) { errors.push(error); }
         }
+        try { ws.container.dispose(); } catch (error) { errors.push(error); }
       }
+      managedWorkspaces.clear();
+      if (options.onCheckpoint !== undefined) {
+        try { await options.onCheckpoint(); } catch (error) { errors.push(error); }
+      }
+      try {
+        if (!sqlite.readOnly && sqlite.path !== ':memory:') sqlite.checkpoint('TRUNCATE');
+      } catch (error) {
+        errors.push(error);
+      }
+      if (ownsDurable) durable.close();
+      if (ownsSqlite) sqlite.close();
+      try { runtime.dispose(); } catch (error) { errors.push(error); }
       cleanupSocketEndpoint(endpoint);
       try {
         await releaseDaemonDescriptor(instanceId, descriptorPath);
@@ -427,9 +605,20 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
 
   return {
     descriptor,
+    runtime,
+    sqlite,
+    durable,
     replayBuffer,
-    registerWorkspace(identity) { workspaces.add(identity); },
-    setActiveRuns(count) { activeRuns = count; },
+    registerWorkspace(identity) {
+      if (!managedWorkspaces.has(workspaceIdentity(identity))) {
+        managedWorkspaces.set(workspaceIdentity(identity), {
+          identity: workspaceIdentity(identity),
+          root: identity,
+          container: runtime.createChild('workspace'),
+          activeRuns: 0,
+        });
+      }
+    },
     publishSessionFrame,
     settleInteractionOnce,
     status,
