@@ -13,6 +13,8 @@ import { HOST_CONNECTION_TRUST } from '../dist/host/types.js';
 import { editTomlValue } from '../dist/kernel/config-edit.js';
 import { resolveModel } from '../dist/kernel/model-services.js';
 import { createPromptAssembly } from '../dist/kernel/prompt.js';
+import { createRuntimeContainer, MODEL_SERVICE, type ModelService } from '../dist/runtime/index.js';
+import { createSqliteSessionBridge } from '../dist/session/sqlite-bridge.js';
 import { consolidateMemories, forgetMemoryItem, listMemoryItems } from '../dist/memory/consolidate.js';
 import { runMemoryExtractionTask } from '../dist/memory/extract.js';
 import { mountMemoryIndexFragment } from '../dist/memory/prompt-index.js';
@@ -565,5 +567,168 @@ test('P11 follow-up: recovery-bridge isolates session_locked, compact search sho
     engine.close();
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P11 follow-up: worker regex enforces timeout, daemon disk replay paginates cleanly, and host retire closes unshared provider', async () => {
+  const dir = tempDir('ligule-p11-ext-');
+  const prevHome = process.env.LIGULE_HOME;
+  process.env.LIGULE_HOME = join(dir, 'home');
+  try {
+    // 1. Worker regex search enforces time budget on quadratic (a)+$ without blocking.
+    const rLog = createSessionLog({ directory: dir, id: 's-regex-to' });
+    await rLog.acquire();
+    for (let i = 0; i < 8; i += 1) {
+      await rLog.append({ kind: 'user', text: `${'a'.repeat(32_768)}!` });
+    }
+    await rLog.close();
+    const dummyProvider = {
+      name: 'mock',
+      model: 'mock',
+      withModel: () => dummyProvider,
+      withGeneration: () => dummyProvider,
+      async *stream() { yield { type: 'finish' as const, reason: 'stop' as const }; },
+    };
+    const comp = createCompaction({
+      directory: dir,
+      id: 's-regex-to',
+      provider: dummyProvider,
+      session: createSessionLog({ directory: dir, id: 's-regex-to' }),
+      limits: { contextTokens: 4000, compactThresholdRatio: 0.75, compactRetainRatio: 0.25, resultBytes: 2048 },
+    });
+    await assert.rejects(
+      () => comp.searchContextDetailed({ query: '(a)+$', regex: true, regexTimeoutMs: 10 }),
+      { code: 'compact_range_invalid' },
+    );
+
+    // 2. Host retire() closes unshared session provider while preserving shared host provider.
+    const ws = join(dir, 'ws-close');
+    mkdirSync(ws, { recursive: true });
+    let closedSessionProviders = 0;
+    let closedSharedProviders = 0;
+    const makeSpyProvider = (onClose: () => void) => {
+      const p = {
+        name: 'mock',
+        model: 'mock',
+        withModel: () => p,
+        withGeneration: () => p,
+        async *stream() { yield { type: 'finish' as const, reason: 'stop' as const }; },
+        close: onClose,
+      };
+      return p;
+    };
+    const sharedProvider = makeSpyProvider(() => { closedSharedProviders += 1; });
+    const runtime = createRuntimeContainer();
+    const fakeModelService: ModelService = {
+      resolveProvider: () => makeSpyProvider(() => { closedSessionProviders += 1; }) as never,
+      resolveRoleProvider: () => makeSpyProvider(() => { closedSessionProviders += 1; }) as never,
+      discoverModels: async () => [],
+    };
+    runtime.register(MODEL_SERVICE, fakeModelService);
+    const cfg = createConfig({
+      user: {
+        boundary: ws,
+        workspaceRoot: ws,
+        model: {
+          services: [{ id: 's1', name: 'S1', api: 'messages', baseURL: 'http://127.0.0.1:1', apiKeyEnv: 'LIGULE_API_KEY', models: ['m1'] }],
+          selection: { provider: 's1', model: 'm1' },
+        },
+      },
+    });
+    const host = createHost({ config: cfg, provider: sharedProvider, permissionControl: true, runtime });
+    const conn = { notify() {}, request: async () => ({ decision: 'deny' }) };
+    const created = await host.handle({
+      method: 'session.create',
+      params: { projectRoot: ws, initialProvider: 's1', initialModel: 'm1' },
+    }, conn) as { sessionId: string };
+    await host.handle({ method: 'session.close', params: { sessionId: created.sessionId } }, conn);
+    assert.equal(closedSessionProviders, 1, 'unshared session provider must be closed on retire');
+    assert.equal(closedSharedProviders, 0, 'shared host provider must stay open on session close');
+    await host.release();
+
+    // 3. Daemon disk-fallback session.replay paginates with afterCursor alone AND with explicit afterEventSeq.
+    const daemonDir = join(dir, 'daemon');
+    const wsD = join(daemonDir, 'ws');
+    const sessDir = join(wsD, '.ligule', 'sessions');
+    mkdirSync(sessDir, { recursive: true });
+    const sid = 'disk-page-s1';
+    const dLog = createSessionLog({ directory: sessDir, id: sid });
+    await dLog.acquire();
+    for (let i = 0; i < 4; i += 1) await dLog.append({ kind: 'user', text: `msg-${i}` });
+    await dLog.close();
+    const sqlitePath = join(daemonDir, 'state.sqlite');
+    const server = createDaemonServer({
+      instanceId: `p11-disk-${process.pid}-${Date.now()}`,
+      descriptorPath: join(daemonDir, 'runtime.json'),
+      sqlitePath,
+      endpoint: process.platform === 'win32' ? undefined : join(daemonDir, 'daemon.sock'),
+      hostFactory: (workspaceRoot, container, shared) => createHost({
+        config: createConfig({
+          user: {
+            boundary: workspaceRoot,
+            workspaceRoot,
+            host: { sessionDirectory: sessDir },
+            model: { api: 'messages', baseURL: 'http://127.0.0.1:1', model: 'mock' },
+          },
+        }),
+        provider: hostProviderFromConfig(createConfig({ user: { boundary: workspaceRoot, workspaceRoot, model: { api: 'messages', baseURL: 'http://127.0.0.1:1', model: 'mock' } } })),
+        permissionControl: true,
+        runtime: container,
+        sqlite: shared.sqlite,
+        durable: shared.durable,
+      }),
+    });
+    const desc = await server.start();
+    try {
+      const ui = await connectDaemonClient(desc, 'tui', { token: desc.token });
+      try {
+        await ui.request('workspace.register', { workspace: wsD });
+        // Seed persistedCursor > event count while leaving memory replay buffer empty.
+        const bridgeDb = openSqliteDatabase({ path: sqlitePath });
+        try {
+          const bridge = createSqliteSessionBridge({ db: bridgeDb });
+          for (let i = 0; i < 10; i += 1) bridge.advanceCursor(sid);
+        } finally {
+          bridgeDb.close();
+        }
+        const p1 = await ui.request<{ frames: { cursor: number; payload: { seq: number } }[]; truncated: boolean; recoveredFromDisk: boolean; nextEventSeq: number }>('session.replay', {
+          sessionId: sid,
+          afterCursor: 0,
+          limit: 2,
+          projectRoot: wsD,
+        });
+        assert.equal(p1.recoveredFromDisk, true);
+        assert.equal(p1.truncated, true);
+        assert.deepEqual(p1.frames.map((f) => f.payload.seq), [0, 1]);
+        assert.equal(p1.nextEventSeq, 1);
+
+        const p2ByCursor = await ui.request<{ frames: { cursor: number; payload: { seq: number } }[]; recoveredFromDisk: boolean }>('session.replay', {
+          sessionId: sid,
+          afterCursor: p1.frames[p1.frames.length - 1]!.cursor,
+          limit: 2,
+          projectRoot: wsD,
+        });
+        assert.equal(p2ByCursor.recoveredFromDisk, true);
+        assert.deepEqual(p2ByCursor.frames.map((f) => f.payload.seq), [2, 3]);
+
+        const p2BySeq = await ui.request<{ frames: { cursor: number; payload: { seq: number } }[]; recoveredFromDisk: boolean }>('session.replay', {
+          sessionId: sid,
+          afterCursor: 0,
+          afterEventSeq: p1.nextEventSeq,
+          limit: 2,
+          projectRoot: wsD,
+        });
+        assert.equal(p2BySeq.recoveredFromDisk, true);
+        assert.deepEqual(p2BySeq.frames.map((f) => f.payload.seq), [2, 3]);
+      } finally {
+        ui.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.LIGULE_HOME;
+    else process.env.LIGULE_HOME = prevHome;
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* NTFS */ }
   }
 });
