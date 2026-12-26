@@ -103,3 +103,33 @@ test('service and default selection use versioned TOML writes and preserve unrel
     assert.equal(await readFile(file, 'utf8'), commented);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('responses and gemini services validate responsesWebSocket only on responses api', () => {
+  const responsesWs = {
+    id: 'openai-resp',
+    name: 'OpenAI Responses',
+    api: 'responses' as const,
+    baseURL: 'https://api.example.test/v1',
+    apiKeyEnv: 'OPENAI_KEY',
+    models: ['gpt-5'],
+    responsesWebSocket: true,
+  };
+  const gemini = {
+    id: 'google-gemini',
+    name: 'Gemini',
+    api: 'gemini' as const,
+    baseURL: 'https://gemini.example.test',
+    apiKeyEnv: 'GEMINI_KEY',
+    models: ['gemini-2.5-pro'],
+  };
+  assert.deepEqual(modelServices([responsesWs, gemini]), [responsesWs, gemini]);
+  assert.equal(resolveModel({ services: [responsesWs, gemini] }, { provider: 'openai-resp', model: 'gpt-5' }).responsesWebSocket, true);
+  assert.equal(resolveModel({ services: [responsesWs, gemini], responsesWebSocket: true }, { provider: 'google-gemini', model: 'gemini-2.5-pro' }).responsesWebSocket, undefined);
+  for (const invalid of [
+    [{ ...service, responsesWebSocket: true }],
+    [{ ...gemini, responsesWebSocket: false }],
+    [{ ...responsesWs, responsesWebSocket: 'true' }],
+  ]) {
+    assert.throws(() => modelServices(invalid), (error) => hasCode(error, 'model_service_invalid'));
+  }
+});
