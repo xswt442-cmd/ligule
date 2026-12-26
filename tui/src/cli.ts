@@ -802,46 +802,81 @@ if (invalidLanguage) {
       readDaemonDescriptor,
     } = await import('@ligule/core/daemon.js');
     if (subcommand === 'start') {
-      const server = createDaemonServer();
-      const descriptor = await server.start();
-      if (jsonFlag) {
-        console.log(JSON.stringify({
-          running: true,
-          pid: descriptor.pid,
-          instanceId: descriptor.instanceId,
-          endpoint: descriptor.endpoint,
-          protocolVersion: descriptor.protocolVersion,
-          startedAt: descriptor.startedAt,
-        }));
+      const detach = flags.includes('--detach');
+      if (detach) {
+        const { spawn } = await import('node:child_process');
+        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'daemon', 'start', ...(jsonFlag ? ['--json'] : [])], {
+          detached: true,
+          stdio: 'ignore',
+          env: process.env,
+        });
+        child.unref();
+        const deadline = Date.now() + 5_000;
+        let ready = await readDaemonDescriptor().catch(() => undefined);
+        while (Date.now() < deadline && (ready === undefined || !isProcessAlive(ready.pid))) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          ready = await readDaemonDescriptor().catch(() => undefined);
+        }
+        if (ready === undefined || !isProcessAlive(ready.pid)) {
+          printFailure('cli_daemon_start_timeout', t('后台 daemon 启动超时', 'background daemon failed to start within 5000ms'));
+        } else if (jsonFlag) {
+          console.log(JSON.stringify({
+            running: true,
+            detached: true,
+            pid: ready.pid,
+            instanceId: ready.instanceId,
+            endpoint: ready.endpoint,
+            protocolVersion: ready.protocolVersion,
+            startedAt: ready.startedAt,
+          }));
+        } else {
+          console.log(t(
+            `daemon 已在后台启动：pid=${ready.pid} endpoint=${ready.endpoint}`,
+            `daemon started in background: pid=${ready.pid} endpoint=${ready.endpoint}`,
+          ));
+        }
       } else {
-        console.log(t(
-          `daemon 已启动：pid=${descriptor.pid} endpoint=${descriptor.endpoint}`,
-          `daemon started: pid=${descriptor.pid} endpoint=${descriptor.endpoint}`,
-        ));
+        const server = createDaemonServer();
+        const descriptor = await server.start();
+        if (jsonFlag) {
+          console.log(JSON.stringify({
+            running: true,
+            pid: descriptor.pid,
+            instanceId: descriptor.instanceId,
+            endpoint: descriptor.endpoint,
+            protocolVersion: descriptor.protocolVersion,
+            startedAt: descriptor.startedAt,
+          }));
+        } else {
+          console.log(t(
+            `daemon 已启动：pid=${descriptor.pid} endpoint=${descriptor.endpoint}`,
+            `daemon started: pid=${descriptor.pid} endpoint=${descriptor.endpoint}`,
+          ));
+        }
+        await new Promise<void>((resolve) => {
+          let closing = false;
+          let timer: ReturnType<typeof setInterval> | undefined;
+          const onSignal = () => { shutdown(); };
+          const shutdown = () => {
+            if (closing) return;
+            closing = true;
+            if (timer !== undefined) clearInterval(timer);
+            process.off('SIGINT', onSignal);
+            process.off('SIGTERM', onSignal);
+            void server.stop().finally(() => resolve());
+          };
+          process.once('SIGINT', onSignal);
+          process.once('SIGTERM', onSignal);
+          timer = setInterval(() => {
+            void readDaemonDescriptor().then((current) => {
+              if (current === undefined || current.instanceId !== descriptor.instanceId) {
+                shutdown();
+              }
+            }).catch(() => {});
+          }, 250);
+          timer.unref();
+        });
       }
-      await new Promise<void>((resolve) => {
-        let closing = false;
-        let timer: ReturnType<typeof setInterval> | undefined;
-        const onSignal = () => { shutdown(); };
-        const shutdown = () => {
-          if (closing) return;
-          closing = true;
-          if (timer !== undefined) clearInterval(timer);
-          process.off('SIGINT', onSignal);
-          process.off('SIGTERM', onSignal);
-          void server.stop().finally(() => resolve());
-        };
-        process.once('SIGINT', onSignal);
-        process.once('SIGTERM', onSignal);
-        timer = setInterval(() => {
-          void readDaemonDescriptor().then((current) => {
-            if (current === undefined || current.instanceId !== descriptor.instanceId) {
-              shutdown();
-            }
-          }).catch(() => {});
-        }, 250);
-        timer.unref();
-      });
     } else if (subcommand === 'status') {
       const descriptor = await readDaemonDescriptor();
       if (descriptor === undefined || !isProcessAlive(descriptor.pid)) {
