@@ -1070,7 +1070,11 @@ export function App({ transport }: { transport: Transport }) {
     let observing = false;
     const requestedRoot = askedRoot === undefined || askedRoot === '' ? projectRoot : askedRoot;
     try {
-      const initial = await readInitial(id, requestedRoot, request);
+      const initial = await readInitial(id, requestedRoot, request, (interactions) => {
+        for (const item of interactions) {
+          receiveInteraction(item, notify);
+        }
+      });
       if (initial === null || openRequest.current !== request) return;
       observing = initial.observing;
       const newest = initial.page;
@@ -1129,7 +1133,7 @@ export function App({ transport }: { transport: Transport }) {
     if (openRequest.current !== request) return;
     if (!observing) void refreshStatus(id);
     return true;
-  }, [abandonOpen, applyProvisionalOutput, beginOpen, finishOpen, lastCursorOf, liveGenerationOf, projectRoot, readInitial, readThrough, refreshStatus, restoreInputs, takeEchoes]);
+  }, [abandonOpen, applyProvisionalOutput, beginOpen, finishOpen, lastCursorOf, liveGenerationOf, notify, projectRoot, readInitial, readThrough, receiveInteraction, refreshStatus, restoreInputs, takeEchoes]);
 
   // Side chat 的选区捕获、确认框与创建流程由 use-side-chat 持有；App 只传入当前会话与打开方式。
   const sideChat = useSideChat({

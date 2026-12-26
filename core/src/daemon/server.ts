@@ -170,24 +170,30 @@ function fitReplayFramesToByteBudget<T extends { cursor: number; kind: string; p
   frames: readonly T[],
   byteBudget = REPLAY_RESPONSE_BYTE_BUDGET,
 ): { readonly frames: T[]; readonly truncated: boolean } {
+  const maxSingleFrameBytes = Math.max(byteBudget, MAX_DAEMON_FRAME_BYTES - 4096);
   const kept: T[] = [];
   let used = 0;
   let truncated = false;
-  for (const frame of frames) {
+  for (let i = 0; i < frames.length; i += 1) {
+    const frame = frames[i]!;
     const serialized = JSON.stringify(frame);
     const bytes = Buffer.byteLength(serialized, 'utf8') + 1;
     if (kept.length > 0 && used + bytes > byteBudget) {
       truncated = true;
       break;
     }
-    if (bytes > byteBudget) {
-      const compactPayload = truncateOversizedStrings(frame.payload, Math.floor(byteBudget / 4)) as Record<string, unknown>;
+    if (bytes > maxSingleFrameBytes) {
+      const compactPayload = truncateOversizedStrings(frame.payload, Math.floor(maxSingleFrameBytes / 4)) as Record<string, unknown>;
       kept.push({ ...frame, payload: { ...compactPayload, truncated: true } });
       truncated = true;
       break;
     }
     kept.push(frame);
     used += bytes;
+    if (bytes > byteBudget) {
+      truncated = i < frames.length - 1;
+      break;
+    }
   }
   return { frames: kept, truncated };
 }
@@ -277,6 +283,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let memoryWakeRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let reconcileRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let inFlightReconcile: Promise<unknown> | undefined;
 
   const lastEventSeqOf = (frames: readonly { readonly payload: Record<string, unknown> }[]): number | null => {
     const last = frames[frames.length - 1];
@@ -1029,21 +1036,36 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       }
       return undefined;
     };
+    const runReconcilePass = async (resumeReport: Parameters<typeof reconcileUnknownOutcomesToSessionLogs>[0]['resumeReport']) => {
+      if (inFlightReconcile !== undefined) {
+        await inFlightReconcile.catch(() => undefined);
+      }
+      const task = reconcileUnknownOutcomesToSessionLogs({
+        engine: durable,
+        resumeReport,
+        resolveSessionDirectory: resolveReconcileDir,
+        onTaskError: ({ taskId, sessionId, error }) => {
+          process.stderr.write(`daemon reconcile deferred (${taskId}/${sessionId}): ${error instanceof Error ? error.message : String(error)}\n`);
+        },
+      });
+      inFlightReconcile = task;
+      try {
+        return await task;
+      } finally {
+        if (inFlightReconcile === task) inFlightReconcile = undefined;
+      }
+    };
     const scheduleReconcileRetry = (): void => {
       if (stopping !== undefined || reconcileRetryTimer !== undefined) return;
       reconcileRetryTimer = setTimeout(() => {
         reconcileRetryTimer = undefined;
         if (stopping !== undefined) return;
-        void reconcileUnknownOutcomesToSessionLogs({
-          engine: durable,
-          resumeReport: {
-            requeuedTaskIds: [],
-            unknownOutcomeTaskIds: [],
-            failedMaxAttemptTaskIds: [],
-            timedOutSignalTaskIds: [],
-            wokenTaskIds: [],
-          },
-          resolveSessionDirectory: resolveReconcileDir,
+        void runReconcilePass({
+          requeuedTaskIds: [],
+          unknownOutcomeTaskIds: [],
+          failedMaxAttemptTaskIds: [],
+          timedOutSignalTaskIds: [],
+          wokenTaskIds: [],
         }).then((outcomes) => {
           if (outcomes.some((item) => item.deferred === true)) scheduleReconcileRetry();
         }).catch(() => {
@@ -1054,11 +1076,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     };
     try {
       const resumeReport = durable.resume();
-      const reconciled = await reconcileUnknownOutcomesToSessionLogs({
-        engine: durable,
-        resumeReport,
-        resolveSessionDirectory: resolveReconcileDir,
-      });
+      const reconciled = await runReconcilePass(resumeReport);
       if (reconciled.some((item) => item.deferred === true)) {
         scheduleReconcileRetry();
       }
@@ -1116,6 +1134,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       unregisterDaemonMemoryWake();
       if (inFlightWorkspaces.size > 0) {
         await Promise.allSettled([...inFlightWorkspaces.values()]);
+      }
+      if (inFlightReconcile !== undefined) {
+        await inFlightReconcile.catch(() => undefined);
       }
       for (const pending of pendingHostInteractions.values()) {
         pending.resolve({ decision: 'cancelled', code: 'daemon_stopping' });

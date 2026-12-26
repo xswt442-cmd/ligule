@@ -21,23 +21,30 @@ export function useApprovalsAndQuestions(
 
   const receive = useCallback((message: Frame, notify: (kind: NotificationKind, owner: string, root: string) => void) => {
     if (message.method === 'question.request') {
-      const asked = message.params as { sessionId?: string; projectRoot?: string; questions?: QuestionAsk['questions'] };
+      const asked = message.params as { sessionId?: string; requestId?: string; projectRoot?: string; questions?: QuestionAsk['questions'] };
       if (typeof asked?.sessionId !== 'string' || asked.sessionId === '' || !Array.isArray(asked.questions)) return;
       const id = message.id ?? '';
+      const requestId = typeof asked.requestId === 'string' && asked.requestId !== '' ? asked.requestId : undefined;
       const owner = asked.sessionId;
       const project = asked.projectRoot ?? '';
       const questions = asked.questions;
-      if (!queriesLeft.current.some(one => one.id === id)) notify('question', owner, project);
-      setQueries(current => current.some(one => one.id === id) ? current : [...current, { id, sessionId: owner, project, questions }]);
+      const exists = queriesLeft.current.some(one => one.id === id || (requestId !== undefined && (one.requestId === requestId || one.id === requestId)));
+      if (!exists) notify('question', owner, project);
+      setQueries(current => current.some(one => one.id === id || (requestId !== undefined && (one.requestId === requestId || one.id === requestId)))
+        ? current
+        : [...current, { id, ...(requestId === undefined ? {} : { requestId }), sessionId: owner, project, questions }]);
       return;
     }
     if (message.method !== 'approval.request') return;
     const params = message.params as ApprovalRequestParams | undefined;
     const owner = approvalSession(params);
     if (owner === null || params === undefined) return;
-    notify('approval', approvalDisplaySession(params) ?? owner, params.projectRoot ?? '');
     const ask = toApprovalAsk(message.id ?? '', params);
-    setAsks(current => [...current, ask]);
+    const exists = asksLeft.current.some(one => one.id === ask.id || (ask.requestId !== undefined && (one.requestId === ask.requestId || one.id === ask.requestId)));
+    if (!exists) notify('approval', approvalDisplaySession(params) ?? owner, params.projectRoot ?? '');
+    setAsks(current => current.some(one => one.id === ask.id || (ask.requestId !== undefined && (one.requestId === ask.requestId || one.id === ask.requestId)))
+      ? current
+      : [...current, ask]);
   }, []);
 
   const keepQuestionDraft = useCallback((id: string, drafts: QuestionDrafts) => {
@@ -52,12 +59,25 @@ export function useApprovalsAndQuestions(
   const dropAsksOf = useCallback((id: string) => setAsks(current => current.filter(ask => ask.sessionId !== id)), []);
   const settleInteraction = useCallback((kind: 'approval' | 'question', owner: string, requestId: string) => {
     if (requestId === '') return;
+    const matchesOwner = (session: string, display?: string): boolean =>
+      owner === '' || session === owner || display === owner;
     if (kind === 'approval') {
-      setAsks(current => current.filter(ask => !(ask.id === requestId && (owner === '' || ask.sessionId === owner || ask.displaySessionId === owner))));
+      setAsks(current => current.filter(ask => !(
+        (ask.id === requestId || ask.requestId === requestId)
+        && matchesOwner(ask.sessionId, ask.displaySessionId)
+      )));
       return;
     }
+    for (const one of queriesLeft.current) {
+      if ((one.id === requestId || one.requestId === requestId) && matchesOwner(one.sessionId)) {
+        questionDrafts.current.delete(one.id);
+      }
+    }
     questionDrafts.current.delete(requestId);
-    setQueries(current => current.filter(one => !(one.id === requestId && (owner === '' || one.sessionId === owner))));
+    setQueries(current => current.filter(one => !(
+      (one.id === requestId || one.requestId === requestId)
+      && matchesOwner(one.sessionId)
+    )));
   }, []);
   const dropQueriesOf = useCallback((id: string, reason: string) => {
     const left = queriesLeft.current.filter(one => one.sessionId === id);

@@ -3,7 +3,7 @@ import { useText } from '../locale';
 
 export type QuestionOption = { label: string; description?: string };
 export type Question = { id: string; question: string; header?: string; options: QuestionOption[]; multiSelect: boolean };
-export type QuestionAsk = { id: string; sessionId: string; project: string; questions: Question[] };
+export type QuestionAsk = { id: string; requestId?: string; sessionId: string; project: string; questions: Question[] };
 /** 保存卡片中的已输入答案；关闭卡片时由父级写入会话记录。 */
 export type QuestionDrafts = Record<string, { picked: string[]; extra: string }>;
 

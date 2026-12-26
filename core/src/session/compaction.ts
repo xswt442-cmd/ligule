@@ -987,6 +987,7 @@ export function createCompaction({
     if (regex) {
       const candidateIndices: number[] = [];
       const candidateSamples: string[] = [];
+      const candidateTruncated: boolean[] = [];
       for (; index < totalItems; index += 1) {
         if (totalScanned >= MAX_SEARCH_TOTAL_CHARS) {
           hitBudget = true;
@@ -995,11 +996,13 @@ export function createCompaction({
         const rawText = index < blocks.length
           ? blocks[index]!.text
           : eventTextOf(projectedEvents[index - blocks.length]!, acceptedInputs);
-        if (rawText.length > MAX_SEARCH_TEXT_CHARS) truncatedItems += 1;
-        const sample = rawText.length > MAX_SEARCH_TEXT_CHARS ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
+        const isTruncated = rawText.length > MAX_SEARCH_TEXT_CHARS;
+        if (isTruncated) truncatedItems += 1;
+        const sample = isTruncated ? rawText.slice(0, MAX_SEARCH_TEXT_CHARS) : rawText;
         totalScanned += sample.length;
         candidateIndices.push(index);
         candidateSamples.push(sample);
+        candidateTruncated.push(isTruncated);
       }
       const regexResult = regexSearch !== undefined
         ? await regexSearch(query, candidateSamples, maxHits, {
@@ -1014,6 +1017,13 @@ export function createCompaction({
       }
       if (hits.length >= maxHits && regexResult.scanned < candidateIndices.length) {
         index = candidateIndices[regexResult.scanned]!;
+        hitBudget = false;
+        totalScanned = 0;
+        truncatedItems = 0;
+        for (let k = 0; k < regexResult.scanned; k += 1) {
+          totalScanned += candidateSamples[k]!.length;
+          if (candidateTruncated[k]) truncatedItems += 1;
+        }
       }
     } else {
       const needle = query.toLowerCase();

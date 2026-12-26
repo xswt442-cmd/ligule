@@ -4,6 +4,8 @@ export interface ProvisionalStreamSnapshot {
   readonly responseId: string;
   readonly text: string;
   readonly reasoning: string;
+  readonly textCharacters?: number;
+  readonly reasoningCharacters?: number;
   readonly truncated: boolean;
 }
 
@@ -12,11 +14,19 @@ export interface StreamSettleWatermarks {
   readonly reasoning: number;
 }
 
-function mergeProvisionalChannel(provisional: string, current: string): string {
+function mergeProvisionalChannel(
+  provisional: string,
+  current: string,
+  options?: { readonly truncated?: boolean; readonly totalCharacters?: number },
+): string {
   if (provisional === '') return current;
   if (current === '') return provisional;
-  if (current.startsWith(provisional)) return current;
+  if (options?.truncated === true && typeof options.totalCharacters === 'number' && current.length >= options.totalCharacters) {
+    return current;
+  }
+  if (current.startsWith(provisional) || current.includes(provisional)) return current;
   if (provisional.endsWith(current)) return provisional;
+  if (options?.truncated === true && provisional.includes(current)) return provisional;
   const maxOverlap = Math.min(provisional.length, current.length);
   for (let k = maxOverlap; k >= 1; k -= 1) {
     if (provisional.slice(-k) === current.slice(0, k)) {
@@ -70,10 +80,16 @@ export class SessionStreamBuffer {
     const nowWatermarks = this.settleWatermarks(sessionId);
     const stream: SessionStream = {
       text: expectedWatermarks === undefined || nowWatermarks.text === expectedWatermarks.text
-        ? mergeProvisionalChannel(provisional.text, current.text)
+        ? mergeProvisionalChannel(provisional.text, current.text, {
+            truncated: provisional.truncated,
+            totalCharacters: provisional.textCharacters,
+          })
         : current.text,
       reasoning: expectedWatermarks === undefined || nowWatermarks.reasoning === expectedWatermarks.reasoning
-        ? mergeProvisionalChannel(provisional.reasoning, current.reasoning)
+        ? mergeProvisionalChannel(provisional.reasoning, current.reasoning, {
+            truncated: provisional.truncated,
+            totalCharacters: provisional.reasoningCharacters,
+          })
         : current.reasoning,
     };
     if (stream.text === '' && stream.reasoning === '') this.sessions.delete(sessionId);

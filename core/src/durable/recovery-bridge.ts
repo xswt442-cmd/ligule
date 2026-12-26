@@ -70,17 +70,10 @@ export async function reconcileUnknownOutcomesToSessionLogs(
     }
 
     const log = createSessionLog({ directory, id: task.ownerSessionId });
+    let acquired = false;
     try {
       await log.acquire();
-    } catch (error) {
-      if ((error as { code?: string })?.code === 'session_locked') {
-        options.onTaskError?.({ taskId, sessionId: task.ownerSessionId, error });
-        results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false, deferred: true });
-        continue;
-      }
-      throw error;
-    }
-    try {
+      acquired = true;
       const events = await log.read();
       const hasMatchingToolCall = task.kind !== 'subrun' && events.some((event) => (
         event.kind === 'assistant'
@@ -132,8 +125,15 @@ export async function reconcileUnknownOutcomesToSessionLogs(
         options.engine.store.markReconciled(taskId, options.engine.clock.now());
         results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: true });
       }
+    } catch (error) {
+      // Isolate per-session lock, parse, or write failures so unrelated workspaces still recover.
+      options.onTaskError?.({ taskId, sessionId: task.ownerSessionId, error });
+      results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false, deferred: true });
+      continue;
     } finally {
-      await log.close();
+      if (acquired) {
+        await log.close();
+      }
     }
   }
   return results;

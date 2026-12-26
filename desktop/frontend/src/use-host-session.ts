@@ -16,6 +16,8 @@ interface SessionPage {
     readonly responseId: string;
     readonly text: string;
     readonly reasoning: string;
+    readonly textCharacters?: number;
+    readonly reasoningCharacters?: number;
     readonly truncated: boolean;
   } | null;
 }
@@ -53,7 +55,7 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     const held = liveBySession.append(owner, kind, text);
     if (held !== null && active.current === owner) setLive(held);
   }, [active, liveBySession]);
-  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly truncated: boolean } | null | undefined, cursor?: number, expectedWatermarks?: StreamSettleWatermarks) => {
+  const applyProvisionalOutput = useCallback((owner: string, provisional: { readonly responseId: string; readonly text: string; readonly reasoning: string; readonly textCharacters?: number; readonly reasoningCharacters?: number; readonly truncated: boolean } | null | undefined, cursor?: number, expectedWatermarks?: StreamSettleWatermarks) => {
     if (cursor !== undefined) liveBySession.rememberCursor(owner, cursor);
     const held = liveBySession.applyProvisional(owner, provisional, expectedWatermarks);
     if (active.current === owner) setLive(held);
@@ -97,27 +99,103 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
       ? await client.call('session.observe', { ...params, projectRoot: root }, timeout) as SessionPage
       : await client.call('session.read', params, timeout) as SessionPage;
   }, [client]);
-  const readInitial = useCallback(async (id: string, root: string, request: number) => {
+  const readInitial = useCallback(async (
+    id: string,
+    root: string,
+    request: number,
+    onInteractions?: (interactions: readonly { readonly method: 'approval.request' | 'question.request'; readonly id: string; readonly params: Record<string, unknown> }[]) => void,
+  ) => {
+    const attachAndRestore = async (): Promise<void> => {
+      type ReplayFrame = { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> };
+      type AttachResponse = {
+        readonly latestCursor?: number;
+        readonly frames?: readonly ReplayFrame[];
+        readonly truncated?: boolean;
+        readonly recoveredFromDisk?: boolean;
+        readonly nextEventSeq?: number | null;
+        readonly pendingInteractions?: readonly Record<string, unknown>[];
+      };
+      const since = liveBySession.cursor(id);
+      const attached = await client.call('session.attach', {
+        sessionId: id,
+        afterCursor: since,
+        ...(root === '' ? {} : { projectRoot: root }),
+      }, 15_000).catch(() => undefined) as AttachResponse | undefined;
+      if (attached === undefined || openRequest.current !== request) return;
+      const frames: ReplayFrame[] = [...(attached.frames ?? [])];
+      let truncated = attached.truncated === true;
+      let recoveredFromDisk = attached.recoveredFromDisk === true;
+      let nextEventSeq = attached.nextEventSeq ?? null;
+      let pageCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : since;
+      let latestCursor = typeof attached.latestCursor === 'number' ? attached.latestCursor : since;
+      for (let i = 0; truncated && i < 64; i += 1) {
+        const page = await client.call('session.replay', {
+          sessionId: id,
+          afterCursor: pageCursor,
+          ...(recoveredFromDisk && typeof nextEventSeq === 'number' ? { afterEventSeq: nextEventSeq } : {}),
+          ...(root === '' ? {} : { projectRoot: root }),
+        }, 15_000).catch(() => undefined) as AttachResponse | undefined;
+        if (page === undefined || openRequest.current !== request) return;
+        if (typeof page.latestCursor === 'number') latestCursor = Math.max(latestCursor, page.latestCursor);
+        truncated = page.truncated === true;
+        if (!Array.isArray(page.frames) || page.frames.length === 0) break;
+        frames.push(...page.frames);
+        pageCursor = page.frames[page.frames.length - 1]!.cursor;
+        if (page.recoveredFromDisk === true) {
+          recoveredFromDisk = true;
+          nextEventSeq = page.nextEventSeq ?? nextEventSeq;
+        }
+      }
+      if (openRequest.current !== request) return;
+      const settledIds = new Set<string>();
+      for (const frame of frames) {
+        const inner = typeof frame.payload?.notify === 'string' ? frame.payload.notify : frame.kind;
+        if ((inner === 'approval.settled' || inner === 'question.settled') && typeof frame.payload?.requestId === 'string') {
+          settledIds.add(frame.payload.requestId);
+        }
+      }
+      const pending: { readonly method: 'approval.request' | 'question.request'; readonly id: string; readonly params: Record<string, unknown> }[] = [];
+      const seenReqIds = new Set<string>();
+      const pushInteraction = (kind: 'approval' | 'question', raw: Record<string, unknown>, fallbackId: string): void => {
+        const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : fallbackId;
+        if (settledIds.has(reqId) || seenReqIds.has(reqId)) return;
+        seenReqIds.add(reqId);
+        const owner = typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : id;
+        pending.push({
+          method: kind === 'question' ? 'question.request' : 'approval.request',
+          id: reqId,
+          params: { ...raw, sessionId: owner, requestId: reqId },
+        });
+      };
+      for (const frame of frames) {
+        const inner = typeof frame.payload?.notify === 'string' ? frame.payload.notify : frame.kind;
+        if (inner === 'approval.request' || inner === 'question.request') {
+          pushInteraction(inner === 'question.request' ? 'question' : 'approval', frame.payload, `attach-${frame.cursor}`);
+        }
+      }
+      for (const item of attached.pendingInteractions ?? []) {
+        if (item !== null && typeof item === 'object') {
+          const kind = item.kind === 'question' ? 'question' : 'approval';
+          pushInteraction(kind, item, '');
+        }
+      }
+      if (pending.length > 0 && onInteractions !== undefined) {
+        onInteractions(pending);
+      }
+      if (!truncated && openRequest.current === request) {
+        liveBySession.rememberCursor(id, latestCursor);
+      }
+    };
     try {
       await client.call('session.open', root === '' ? { sessionId: id } : { sessionId: id, projectRoot: root }, 60_000);
       if (openRequest.current !== request) return null;
-      const attached = await client.call('session.attach', {
-        sessionId: id,
-        afterCursor: liveBySession.cursor(id),
-        ...(root === '' ? {} : { projectRoot: root }),
-      }, 15_000).catch(() => undefined) as { latestCursor?: number } | undefined;
-      if (typeof attached?.latestCursor === 'number') liveBySession.rememberCursor(id, attached.latestCursor);
+      await attachAndRestore();
       if (openRequest.current !== request) return null;
       return { observing: false, page: await readPage({ id, root, observing: false }, undefined, 60_000) };
     } catch (error) {
       if (openRequest.current !== request) return null;
       if (code(error) !== 'session_locked') throw error;
-      const attached = await client.call('session.attach', {
-        sessionId: id,
-        afterCursor: liveBySession.cursor(id),
-        ...(root === '' ? {} : { projectRoot: root }),
-      }, 15_000).catch(() => undefined) as { latestCursor?: number } | undefined;
-      if (typeof attached?.latestCursor === 'number') liveBySession.rememberCursor(id, attached.latestCursor);
+      await attachAndRestore();
       if (openRequest.current !== request) return null;
       return { observing: true, page: await readPage({ id, root, observing: true }, undefined, 60_000) };
     }

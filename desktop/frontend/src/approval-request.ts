@@ -44,8 +44,10 @@ export function toApprovalAsk(id: string, params: ApprovalRequestParams): Ask {
         english: `Arguments ${params.argumentBytes ?? 0} bytes · SHA-256 ${params.argumentSha256}\n\n`,
       }
       : { chinese: '', english: '' };
+  const requestId = (params as { requestId?: unknown }).requestId;
   return {
     id,
+    ...(typeof requestId === 'string' && requestId !== '' ? { requestId } : {}),
     sessionId: params.sessionId ?? '',
     displaySessionId: approvalDisplaySession(params) ?? params.sessionId ?? '',
     project: params.projectRoot ?? '',

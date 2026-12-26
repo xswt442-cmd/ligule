@@ -406,7 +406,7 @@ test('P11 follow-up: durable lease fencing rolls back stale extraction, contenti
     assert.equal(processed, 0);
     assert.equal(engine1.get(sub2.taskId)?.status, 'running');
 
-    // 3. Stale extraction attempt whose lease was reclaimed throws and rolls back its memory_extractions insert.
+    // 3. Stale extraction attempt with a VALID extraction payload whose lease was reclaimed throws and rolls back its succeeded insert.
     const sub3 = engine1.submit({
       requestId: 'stale-ext-1',
       sessionId: 's-stale',
@@ -414,6 +414,7 @@ test('P11 follow-up: durable lease fencing rolls back stale extraction, contenti
       checkpoint: { sessionId: 's-stale', workspaceIdentity: 'ws-c', sourceLastSeq: 1 },
       maxAttempts: 2,
     });
+    const validPayload = JSON.stringify({ status: 'memory', scope: 'workspace', slug: 'stale-slug', rawMemory: 'secret old', rolloutSummary: 'old summary' });
     const staleProvider = {
       name: 'mock',
       model: 'mock',
@@ -422,7 +423,7 @@ test('P11 follow-up: durable lease fencing rolls back stale extraction, contenti
       async *stream() {
         // Simulate another engine reclaiming and failing the task while this attempt is awaiting the model.
         engine2.fail(sub3.taskId, { code: 'reclaimed_and_failed' });
-        yield { type: 'text' as const, text: JSON.stringify({ status: 'ok', scope: 'ws-c', slug: 'stale-slug', rawMemory: 'secret old', rolloutSummary: 'old' }) };
+        yield { type: 'text' as const, text: validPayload };
         yield { type: 'finish' as const, reason: 'stop' as const };
       },
     };
@@ -440,6 +441,36 @@ test('P11 follow-up: durable lease fencing rolls back stale extraction, contenti
     );
     const staleRows = db.prepare('SELECT id FROM memory_extractions WHERE task_id = ?;').all(sub3.taskId);
     assert.equal(staleRows.length, 0);
+
+    // Same valid extraction payload commits cleanly when lease is intact.
+    const sub3Ok = engine1.submit({
+      requestId: 'valid-ext-1',
+      sessionId: 's-valid',
+      kind: 'memory_extract',
+      checkpoint: { sessionId: 's-valid', workspaceIdentity: 'ws-c', sourceLastSeq: 1 },
+      maxAttempts: 2,
+    });
+    const okProvider = {
+      name: 'mock',
+      model: 'mock',
+      withModel: () => okProvider,
+      withGeneration: () => okProvider,
+      async *stream() {
+        yield { type: 'text' as const, text: validPayload };
+        yield { type: 'finish' as const, reason: 'stop' as const };
+      },
+    };
+    const okRes = await runMemoryExtractionTask({
+      task: sub3Ok.task,
+      durable: engine1,
+      sqlite: db,
+      config: cfg,
+      provider: okProvider,
+      events: [{ seq: 0, kind: 'user', text: 'hi' }, { seq: 1, kind: 'turn', status: 'completed' }] as never,
+      isSessionActive: () => false,
+    });
+    assert.equal(okRes.status, 'succeeded');
+    assert.equal(db.prepare('SELECT id FROM memory_extractions WHERE task_id = ?;').all(sub3Ok.taskId).length, 1);
 
     // 4. Tombstone excludes old forgotten extraction BEFORE grouping so a fresh extraction on same scope/slug cannot resurrect it.
     const t0 = Date.now() - 10_000;

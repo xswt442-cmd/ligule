@@ -1881,7 +1881,7 @@ export function createHost({
             if (entry.inFlight === 0) {
               entry.inFlight += 1;
               try {
-                yield* entry.instance.stream(request, options);
+                yield* currentProvider(() => entry.instance, () => {}, () => state.taskBudget).stream(request, options);
               } finally {
                 entry.inFlight -= 1;
                 if (entry.retired && entry.inFlight === 0) entry.instance.close?.();
@@ -1895,7 +1895,7 @@ export function createHost({
             };
             roleProviderClosers.add(closeOverflow);
             try {
-              yield* overflow.stream(request, options);
+              yield* currentProvider(() => overflow, () => {}, () => state.taskBudget).stream(request, options);
             } finally {
               closeOverflow();
             }

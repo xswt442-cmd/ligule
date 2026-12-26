@@ -5,6 +5,7 @@ import { useText } from '../locale';
 
 export type Ask = {
   id: string;
+  requestId?: string;
   sessionId: string;
   displaySessionId?: string;
   project: string;
