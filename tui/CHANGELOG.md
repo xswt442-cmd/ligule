@@ -6,25 +6,41 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-26
+
 ### 简体中文
 
 **新增（实验性）**
 
 - 模型协议扩展至 OpenAI Responses API（HTTP SSE/JSON 与 Node.js 24 原生 WebSocket）及原生 Gemini API（`v1beta`，`x-goog-api-key` 请求头鉴权）。
-- 新增 `[model.routing]` 五角色多模型路由（`primary`、`compaction`、`memory`、`subagent`、`reviewer`）与五类用途用量分账。
-- 新增 SQLite `v016_cache_and_memory` v2 迁移、Messages `cache_control` 断点、会话级 `prompt_cache_key`、`cache_ledger` 缓存命中归因与 `usage.diagnostics` 的 `cacheHealth` 摘要。
+- 新增 `[model.routing]` 五角色多模型路由（`primary`、`compaction`、`memory`、`subagent`、`reviewer`）与五类用途用量分账，TUI `/usage` 展示全部五个分账桶。
+- 新增 SQLite v2–v4 迁移（`cache_ledger`、`memory_extractions`、`memory_tombstones` 与跨进程租约字段）、Messages `cache_control` 断点、会话级 `prompt_cache_key` 与 `usage.diagnostics` 的 `cacheHealth` 摘要。
 - 压缩引擎升级至 Checkpoint v3（无损兼容 v1/v2），支持 `mNNNN` 短引用、任意不相邻区间折叠、`young → old` 晋升合并、按需解压与跨摘要/原文检索；`compact` 工具新增 `decompress` 与 `search`。
-- 新增默认关闭的两阶段跨会话长期记忆管线（`[memory]` 配置、fail-closed 脱敏、Durable 空闲抽取、巩固衰减、独立 Git 基线、`PROMPT_BOUNDARY` 后有界动态索引、`memory` 工具、`memory.list`/`memory.forget`/`memory.consolidate` 协议方法与 `ligule memory` 命令）。
+- 新增默认关闭的两阶段跨会话长期记忆管线（`[memory]` 配置、fail-closed 脱敏、Durable 空闲抽取、巩固衰减、墓碑防复活、独立 Git 基线、`PROMPT_BOUNDARY` 后有界动态索引、`memory` 工具、`memory.list`/`memory.forget`/`memory.consolidate` 协议方法与 `ligule memory` 命令）。
+
+**安全与可靠性**
+
+- 非回环模型请求强制 HTTPS/WSS 传输校验，后台记忆提取与 `memory.consolidate` 统一校验可信凭据绑定；`session.create` 强制按连接级信任校验初始权限与工作区信任。
+- Durable 任务增加跨进程租约、心跳与 `ownerId`/`attempt` 写入围栏，崩溃恢复按任务隔离单会话错误并保留重试责任；`previousResponseId` 续接前校验完整历史前缀哈希与 `system`/`tools` 摘要。
+- Host/Runtime 正则上下文搜索在带超时与取消信号的独立 Worker 线程中执行；Gemini 3 工具续接支持 `parametersJsonSchema` 与 `thoughtSignature` 往返。
+- Daemon 强制 `tokenKind`（`ui`/`control`）权限隔离、连接级磁盘回放续页游标与单帧大消息无损下发；TUI 附加期间缓冲实时帧、分页续拉、统一事件结构并防止截断时越界推进游标。
 
 ### English
 
 **Added (experimental)**
 
 - Added OpenAI Responses API (HTTP SSE/JSON and Node.js 24 native WebSocket) and native Gemini API (`v1beta` with `x-goog-api-key` header auth).
-- Added `[model.routing]` five-role model routing (`primary`, `compaction`, `memory`, `subagent`, `reviewer`) and five-purpose usage accounting.
-- Added SQLite `v016_cache_and_memory` v2 migration, Messages `cache_control` breakpoints, session `prompt_cache_key`, `cache_ledger` hit/miss attribution, and `cacheHealth` in `usage.diagnostics`.
+- Added `[model.routing]` five-role model routing (`primary`, `compaction`, `memory`, `subagent`, `reviewer`) and five-purpose usage accounting, with all five buckets shown in TUI `/usage`.
+- Added SQLite v2–v4 migrations (`cache_ledger`, `memory_extractions`, `memory_tombstones`, and cross-process lease columns), Messages `cache_control` breakpoints, session `prompt_cache_key`, and `cacheHealth` in `usage.diagnostics`.
 - Upgraded compaction to Checkpoint v3 (compatible with v1/v2) with `mNNNN` short refs, non-adjacent range folding, `young → old` promotion and merging, decompression, and cross-summary/raw search; added `decompress` and `search` actions to `compact`.
-- Added opt-in two-phase cross-session long-term memory (`[memory]` config, fail-closed redaction, Durable idle extraction, consolidation with decay pruning, isolated Git baseline, dynamic index after `PROMPT_BOUNDARY`, `memory` tool, `memory.list`/`memory.forget`/`memory.consolidate` protocol methods, and `ligule memory` CLI commands).
+- Added opt-in two-phase cross-session long-term memory (`[memory]` config, fail-closed redaction, Durable idle extraction, consolidation with decay pruning, tombstone source exclusion, isolated Git baseline, dynamic index after `PROMPT_BOUNDARY`, `memory` tool, `memory.list`/`memory.forget`/`memory.consolidate` protocol methods, and `ligule memory` CLI commands).
+
+**Security and reliability**
+
+- Enforced HTTPS/WSS transport checks for non-loopback model requests, credential-binding authorization for background memory extraction and `memory.consolidate`, and connection-level trust checks during `session.create`.
+- Added cross-process Durable leases, heartbeats, and `ownerId`/`attempt` ownership fencing; isolated per-session recovery errors during startup; validated full history prefix hashes and `system`/`tools` digests before reusing `previousResponseId`.
+- Executed Host/Runtime regex context searches in a cancellable, time-bounded worker thread, and preserved `parametersJsonSchema` and `thoughtSignature` round-trips for Gemini 3 tool calls.
+- Enforced `tokenKind` (`ui`/`control`) authorization, per-connection disk replay continuation cursors, and full single-frame replay within transport limits on Daemon; buffered live frames, paginated replay, normalized disk event shapes, and prevented advancing past truncation gaps in TUI attach.
 
 ## [0.1.5] - 2026-12-26
 

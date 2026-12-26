@@ -6,6 +6,36 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-26
+
+### 简体中文
+
+**新增（实验性）**
+
+- 随共享 Core 支持 OpenAI Responses API（含原生 WebSocket）和原生 Gemini API（`v1beta`）。同时新增 `[model.routing]` 五角色路由与五类用途用量分账。
+- 随共享 Core 升级 Checkpoint v3 压缩引擎，支持 `mNNNN` 短引用、区间合并、按需解压与检索。同时新增 SQLite v2–v4 迁移与默认关闭的两阶段长期记忆管线。
+
+**安全与修复**
+
+- Electron 主进程在 `LIGULE_DAEMON=1` 下加固握手超时与帧上限校验，启动前注册默认工作区。同时转发双向 `approval`/`question` 交互及结算通知。
+- 渲染进程消费 `approval.settled`、`question.settled` 与 `interaction.cancelled` 并移除卡片与草稿。取消匹配兼容业务 `requestId` 与传输帧 ID。
+- 打开与重连会话时先分页恢复挂起交互，再推进游标。同时按通道水位与字符数合并 `provisionalOutput` 与实时 delta。
+- 随共享 Core 强制非回环 HTTPS/WSS 校验，并校验记忆与路由的凭据绑定。同时补齐连接级 `session.create` 信任检查、Worker 限时正则搜索与 Durable 写入围栏。
+
+### English
+
+**Added (experimental)**
+
+- Added support via shared Core for the OpenAI Responses API (HTTP SSE/JSON and Node.js 24 native WebSocket), native Gemini API (`v1beta` with `x-goog-api-key` header auth), `[model.routing]` five-role routing, and five-purpose usage accounting.
+- Added Checkpoint v3 compaction (`mNNNN` short refs, merging, decompression, and search), SQLite v2–v4 migrations (cache ledger, long-term memory, and cross-process leases), and the opt-in two-phase memory pipeline via shared Core.
+
+**Security and fixed**
+
+- Hardened Electron Main `LIGULE_DAEMON=1` handshakes with timeouts and frame limits, registered the default workspace before ready, and bridged bidirectional `approval`/`question` requests and settlement notifications.
+- Updated the renderer to remove settled or cancelled interaction cards and drafts on `approval.settled`, `question.settled`, and `interaction.cancelled`, matching both business `requestId` and transport frame IDs.
+- Paginated `session.attach` and restored pending interactions before advancing cursors, and merged `provisionalOutput` with live deltas using per-channel settle watermarks and character coverage to avoid dropped prefixes or duplicated truncated snapshots.
+- Inherited HTTPS/WSS enforcement, memory and routing credential-binding authorization, connection-level `session.create` trust checks, worker-bounded regex search, and cross-process Durable ownership fencing from shared Core.
+
 ## [0.1.5] - 2026-12-26
 
 ### 简体中文

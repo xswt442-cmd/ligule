@@ -16,7 +16,8 @@
 ## 主要功能
 
 - **工作区与会话**：通过图形界面新建、继续、查看和导出对话，并由 Host 管理会话记录。
-- **模型与工具**：在「设置 → 模型服务」管理 Provider 与模型。可在会话中选择工具模式、Permission 和 Policy，并查看审批与运行进度。
+- **模型与工具**：在「设置 → 模型服务」管理 Provider 与模型，支持多协议与 `[model.routing]` 路由。可在会话中选择工具模式、Permission 和 Policy，并查看审批与进度。
+- **压缩、长期记忆与 Daemon（实验性）**：支持 Checkpoint v3 压缩检索和默认关闭的长期记忆。设置 `LIGULE_DAEMON=1` 后可附着本地 Daemon 并恢复挂起交互。
 - **Agent Control（外部控制）**：在「设置 → 外部控制」为**本地 stdio MCP** 创建或撤销项目专属 Grant，定义权限、网络和 Policy 上限，供其他 Agent 控制 Ligule 会话。
 
 ## 权限与执行
