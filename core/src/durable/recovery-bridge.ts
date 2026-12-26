@@ -17,6 +17,8 @@ export interface ReconcileUnknownOutcomesOptions {
   readonly resumeReport: DurableResumeSummary;
   /** Resolve the on-disk session directory for a given session ID. Return undefined to skip. */
   readonly resolveSessionDirectory: (sessionId: string) => string | undefined | Promise<string | undefined>;
+  /** Optional hook notified when reconciling an individual task is deferred (e.g. `session_locked`). */
+  readonly onTaskError?: (info: { readonly taskId: string; readonly sessionId: string; readonly error: unknown }) => void;
 }
 
 export interface ReconciledUnknownOutcome {
@@ -25,6 +27,7 @@ export interface ReconciledUnknownOutcome {
   readonly callId: string;
   readonly tool: string;
   readonly written: boolean;
+  readonly deferred?: boolean;
 }
 
 /**
@@ -67,7 +70,16 @@ export async function reconcileUnknownOutcomesToSessionLogs(
     }
 
     const log = createSessionLog({ directory, id: task.ownerSessionId });
-    await log.acquire();
+    try {
+      await log.acquire();
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'session_locked') {
+        options.onTaskError?.({ taskId, sessionId: task.ownerSessionId, error });
+        results.push({ taskId, sessionId: task.ownerSessionId, callId, tool, written: false, deferred: true });
+        continue;
+      }
+      throw error;
+    }
     try {
       const events = await log.read();
       const hasMatchingToolCall = task.kind !== 'subrun' && events.some((event) => (

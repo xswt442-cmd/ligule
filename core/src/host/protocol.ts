@@ -143,6 +143,7 @@ export const METHODS = Object.freeze({
         sessionId: { type: 'string', description: 'the session to attach to' },
         afterCursor: { type: 'integer', minimum: 0, description: 'last acknowledged monotonic cursor' },
         afterEventSeq: { type: 'integer', minimum: -1, description: 'JSONL event sequence filter for disk fallback' },
+        limit: { type: 'integer', minimum: 1, description: 'maximum number of frames to return' },
       },
       required: ['sessionId'],
     },

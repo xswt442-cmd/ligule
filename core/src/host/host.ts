@@ -4009,7 +4009,8 @@ export function createHost({
             }
           }
           const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
-          const frames = events
+          const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : undefined;
+          const allFrames = events
             .map((event, idx) => ({
               cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
               kind: 'event',
@@ -4022,6 +4023,10 @@ export function createHost({
               }
               return frame.cursor > afterCursor;
             });
+          const frames = limit === undefined ? allFrames : allFrames.slice(0, limit);
+          const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
+            ? (frames[frames.length - 1]!.payload.seq as number)
+            : (afterEventSeq ?? null);
           const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           const pendingInteractions = durable === undefined
             ? []
@@ -4045,7 +4050,8 @@ export function createHost({
             sessionId: sid,
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
-            truncated: false,
+            truncated: allFrames.length > frames.length,
+            nextEventSeq: lastSeq,
             activeRunId: sessionState?.activeRunId ?? null,
             pendingInteractions,
             provisionalOutput,
@@ -4084,6 +4090,9 @@ export function createHost({
               return frame.cursor > afterCursor;
             });
           const frames = allAfter.slice(0, limit);
+          const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
+            ? (frames[frames.length - 1]!.payload.seq as number)
+            : (afterEventSeq ?? null);
           const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
           let persistedCursor: number | undefined;
           if (sqlite !== undefined) {
@@ -4095,6 +4104,7 @@ export function createHost({
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
             truncated: allAfter.length > frames.length,
+            nextEventSeq: lastSeq,
             ...(persistedCursor === undefined ? {} : { persistedCursor }),
           };
         }
