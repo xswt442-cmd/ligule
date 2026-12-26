@@ -1,12 +1,18 @@
 import { KernelError } from './error.js';
 import { trimTrailingSeparators } from './workspace.js';
 
+/** @experimental Supported model wire API identifiers. */
+export const MODEL_SERVICE_APIS = Object.freeze(['messages', 'chat-completions', 'responses', 'gemini'] as const);
+
 /** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export const MODEL_ROLES = ['primary', 'compaction', 'memory', 'subagent', 'reviewer'] as const;
+/** @experimental */
 export type ModelRole = typeof MODEL_ROLES[number];
+/** @experimental */
 export type ModelRouting = Partial<Record<ModelRole, ModelSelection>>;
 
-export type ModelServiceApi = 'messages' | 'chat-completions' | 'responses' | 'gemini';
+/** @experimental */
+export type ModelServiceApi = typeof MODEL_SERVICE_APIS[number];
 
 export type ModelService = {
   id: string;
@@ -157,11 +163,11 @@ export function resolveModel(model: Record<string, unknown>, selection?: ModelSe
   delete baseModel.serviceContextTokens;
   delete baseModel.serviceImageInput;
   const chosen = selection ?? (model.selection === undefined ? undefined : modelSelection(model.selection));
-  if (chosen !== undefined) delete baseModel.responsesWebSocket;
   const services = modelServices(model.services);
   if (model.routing !== undefined) modelRouting(model.routing, services);
   const legacyReady = typeof model.api === 'string' && typeof model.baseURL === 'string' && typeof model.model === 'string';
   const selected = chosen ?? (!legacyReady && services.length > 0 ? { provider: services[0].id, model: services[0].models[0] } : undefined);
+  if (selected !== undefined) delete baseModel.responsesWebSocket;
   if (selected === undefined || selected.provider === 'legacy') return { ...baseModel, ...(selected === undefined ? {} : { model: selected.model }), serviceId: 'legacy' };
   const service = services.find((entry) => entry.id === selected.provider);
   if (service === undefined) throw new KernelError('model_service_not_found', { detail: selected.provider });

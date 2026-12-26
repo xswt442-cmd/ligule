@@ -110,10 +110,26 @@ function isSafeRegexPattern(pattern: string): boolean {
   if (pattern.length === 0 || pattern.length > 256) return false;
   // Reject backreferences which enable exponential backtracking.
   if (/\\[1-9]/u.test(pattern)) return false;
-  // Parse parenthesized groups and reject any group containing quantifiers or alternation
-  // that is itself quantified (catches ((a+))+, (a|a)+, (a{1,5})+, etc.).
-  const stack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
+  // Parse parenthesized groups and reject:
+  // 1) any group containing quantifiers (+, *, ?, {) or alternation that is itself quantified (e.g. ((a+))+, (a|a)+, (a?)+);
+  // 2) multiple adjacent/overlapping unbounded quantifiers at the same nesting level (e.g. a+a+a+b, .*.*.*x).
+  const stack: { hasQuantifier: boolean; hasAlternation: boolean; unboundedCount: number }[] = [
+    { hasQuantifier: false, hasAlternation: false, unboundedCount: 0 },
+  ];
   let inClass = false;
+  const isQuantifier = (ch: string | undefined): boolean =>
+    ch === '+' || ch === '*' || ch === '?' || ch === '{';
+  const isUnboundedAt = (idx: number): boolean => {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') return true;
+    if (ch === '{') {
+      const close = pattern.indexOf('}', idx + 1);
+      if (close < 0) return false;
+      const body = pattern.slice(idx + 1, close);
+      return /^\d+,\d*$/u.test(body);
+    }
+    return false;
+  };
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
     if (ch === '\\') {
@@ -133,29 +149,37 @@ function isSafeRegexPattern(pattern: string): boolean {
         const mode = pattern[i + 2];
         if (mode === '=' || mode === '!' || mode === '<') return false;
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false });
+      stack.push({ hasQuantifier: false, hasAlternation: false, unboundedCount: 0 });
       continue;
     }
     if (ch === ')') {
-      const frame = stack.pop();
-      if (frame === undefined) return false;
-      const next = pattern[i + 1];
-      const quantified = next === '+' || next === '*' || next === '{';
+      if (stack.length <= 1) return false;
+      const frame = stack.pop()!;
+      const quantified = isQuantifier(pattern[i + 1]);
       if (quantified && (frame.hasQuantifier || frame.hasAlternation)) return false;
-      if (stack.length > 0) {
-        const parent = stack[stack.length - 1];
-        if (quantified || frame.hasQuantifier) parent.hasQuantifier = true;
-        if (frame.hasAlternation) parent.hasAlternation = true;
+      const parent = stack[stack.length - 1];
+      if (quantified || frame.hasQuantifier) parent.hasQuantifier = true;
+      if (frame.hasAlternation) parent.hasAlternation = true;
+      if (isUnboundedAt(i + 1)) {
+        parent.unboundedCount += 1;
+        if (parent.unboundedCount >= 2) return false;
       }
       continue;
     }
-    if (stack.length > 0) {
-      const top = stack[stack.length - 1];
-      if (ch === '+' || ch === '*' || ch === '{') top.hasQuantifier = true;
-      if (ch === '|') top.hasAlternation = true;
+    const top = stack[stack.length - 1];
+    if (isQuantifier(ch)) {
+      top.hasQuantifier = true;
+      if (isUnboundedAt(i)) {
+        top.unboundedCount += 1;
+        if (top.unboundedCount >= 2) return false;
+      }
+    }
+    if (ch === '|') {
+      top.hasAlternation = true;
+      top.unboundedCount = 0;
     }
   }
-  return !inClass && stack.length === 0;
+  return !inClass && stack.length === 1;
 }
 
 function hasNoProjectedEventsBetween(events: readonly SessionEvent[], prevToSeq: number, nextFromSeq: number): boolean {
@@ -240,8 +264,10 @@ function fitExcerpt(text: string, budgetTokens: number): string {
   const bytes = Buffer.from(text, 'utf8');
   const limit = budgetTokens * 4;
   if (bytes.length <= limit) return text;
-  // 字节截断可能切开多字节字符；使用解码后的文本继续处理，避免返回无效编码。
-  return `[earlier turns dropped from this excerpt]\n${bytes.subarray(bytes.length - limit).toString('utf8')}`;
+  // Align start index to a UTF-8 character boundary so multi-byte characters never yield U+FFFD.
+  let start = bytes.length - limit;
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1;
+  return `[earlier turns dropped from this excerpt]\n${bytes.subarray(start).toString('utf8')}`;
 }
 
 /**

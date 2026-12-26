@@ -33,6 +33,7 @@ import {
 import { imageInputOf, resolveRequestImages } from './images.js';
 import { outputTokenCeiling, resolveOutputTokens } from './output-budget.js';
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export interface ResponsesCapabilities extends ProviderCapabilities {
   readonly streaming: boolean;
   readonly parallelToolCalls: boolean;
@@ -40,6 +41,7 @@ export interface ResponsesCapabilities extends ProviderCapabilities {
   readonly webSocket: boolean;
 }
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export interface ResponsesProviderOptions {
   readonly imageInput?: boolean;
   readonly baseUrl?: unknown;
@@ -630,12 +632,25 @@ export function createResponsesProvider({
   async function* stream(request: ModelRequest, options?: ResponsesStreamOptions): AsyncGenerator<ProviderEvent> {
     const signal = options?.signal;
     const toolNames = toolNameMapping(request);
-    assertAllAnswered(request.messages ?? []);
+    const allMessages = request.messages ?? [];
+    assertAllAnswered(allMessages);
     const images = await resolveRequestImages(request, imageInput, signal);
     const previousResponseId = resolvePreviousResponseId(request, options);
+    let wireMessages = allMessages;
+    if (previousResponseId !== undefined) {
+      const start = request.previousResponseDeltaStart;
+      if (typeof start === 'number' && Number.isSafeInteger(start) && start >= 0 && start <= allMessages.length) {
+        wireMessages = allMessages.slice(start);
+      } else {
+        const lastAssistantIndex = allMessages.findLastIndex((msg) => msg.role === 'assistant');
+        if (lastAssistantIndex >= 0) {
+          wireMessages = allMessages.slice(lastAssistantIndex + 1);
+        }
+      }
+    }
     const body: Record<string, unknown> = {
       model,
-      input: toWireInput(request.messages ?? [], toolNames, images),
+      input: toWireInput(wireMessages, toolNames, images),
       max_output_tokens: budget,
       parallel_tool_calls: effective.parallelToolCalls,
       ...(typeof request.cacheAffinityKey === 'string' && request.cacheAffinityKey !== '' ? { prompt_cache_key: request.cacheAffinityKey } : {}),

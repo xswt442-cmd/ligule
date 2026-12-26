@@ -30,12 +30,14 @@ import {
 import { imageInputOf, resolveRequestImages } from './images.js';
 import { outputTokenCeiling, resolveOutputTokens } from './output-budget.js';
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export interface GeminiCapabilities extends ProviderCapabilities {
   readonly streaming: boolean;
   readonly parallelToolCalls: boolean;
   readonly maxOutputTokens: number;
 }
 
+/** @experimental Introduced in v0.1.6; contract may evolve before v0.2.0. */
 export interface GeminiProviderOptions {
   readonly imageInput?: boolean;
   readonly baseUrl?: unknown;

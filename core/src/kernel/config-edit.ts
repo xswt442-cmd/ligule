@@ -8,7 +8,7 @@ import { getStaticTOMLValue, parseTOML, traverseNodes, VisitorKeys, type AST } f
 import { isDeepStrictEqual } from 'node:util';
 import { KernelError, KernelRuntimeError } from './error.js';
 import { isPolicyRule, POLICY_MODES, POLICY_SEMANTICS, type PolicyRule } from './policy.js';
-import { MODEL_ROLES, modelSelection, modelServices, routingLiteral, selectionLiteral, servicesLiteral, type ModelRouting } from './model-services.js';
+import { MODEL_ROLES, MODEL_SERVICE_APIS, modelSelection, modelServices, routingLiteral, selectionLiteral, servicesLiteral, type ModelRouting } from './model-services.js';
 import { errorCode, isPortableAbsolutePath } from '../shared/guards.js';
 import { withLockedAtomicFile } from '../storage/locked-file.js';
 
@@ -34,7 +34,7 @@ export type EditableField = {
 
 // Host 维护可写字段白名单；客户端不能指定其他键或文件路径。
 export const EDITABLE: Readonly<Record<string, EditableField>> = {
-  'model.api': { path: ['model', 'api'], kind: 'enum', oneOf: ['messages', 'chat-completions', 'responses', 'gemini'] },
+  'model.api': { path: ['model', 'api'], kind: 'enum', oneOf: MODEL_SERVICE_APIS },
   'model.model': { path: ['model', 'model'], kind: 'string' },
   'model.baseURL': { path: ['model', 'baseURL'], kind: 'url' },
   'model.apiKeyEnv': { path: ['model', 'apiKeyEnv'], kind: 'envName' },

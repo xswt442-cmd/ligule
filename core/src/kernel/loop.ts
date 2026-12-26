@@ -47,8 +47,12 @@ export interface ModelRequest {
   readonly messages: readonly ModelMessage[];
   readonly resolveImage?: (reference: ImageReference, signal?: AbortSignal) => Promise<Buffer>;
   readonly cacheAffinityKey?: string;
+  /** @experimental */
   readonly previousResponseId?: string;
+  /** @experimental */
   readonly previousResponseScope?: { readonly baseUrl: string; readonly model: string };
+  /** @experimental Index in `messages` where new delta items begin when `previousResponseId` is set. */
+  readonly previousResponseDeltaStart?: number;
 }
 
 export type ProviderEvent =
@@ -82,8 +86,8 @@ export interface LoopLimits {
 }
 
 export interface LoopCompaction {
-  prepare(request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean): Promise<unknown[]>;
-  recover(error: unknown, request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean): Promise<unknown[] | null>;
+  prepare(request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean, runId?: string): Promise<unknown[]>;
+  recover(error: unknown, request: LoopCompactionRequest, signal?: AbortSignal, collectDiagnostics?: boolean, runId?: string): Promise<unknown[] | null>;
   observe(
     request: LoopCompactionRequest,
     events: ProviderEvent[],
@@ -123,7 +127,14 @@ export interface LoopOptions {
   readonly onModelUsage?: (
     request: LoopCompactionRequest,
     events: ProviderEvent[],
-    meta: { readonly sessionId?: string; readonly runId?: string; readonly seq?: number; readonly purpose: UsagePurpose },
+    meta: {
+      readonly sessionId?: string;
+      readonly runId?: string;
+      readonly seq?: number;
+      readonly purpose: UsagePurpose;
+      readonly providerName?: string;
+      readonly modelName?: string;
+    },
   ) => void | Promise<void>;
   /** Optional durable task engine binding Turn phases and tool batches to SQLite checkpoints (experimental, v0.1.5). */
   readonly durable?: {
@@ -639,6 +650,12 @@ export function createLoop({
         }
         let turnPreviousResponseId: string | undefined;
         let turnPreviousResponseScope: { readonly baseUrl: string; readonly model: string } | undefined;
+        let turnPreviousMessageCount: number | undefined;
+        const resetPreviousResponse = (): void => {
+          turnPreviousResponseId = undefined;
+          turnPreviousResponseScope = undefined;
+          turnPreviousMessageCount = undefined;
+        };
         runLoop: for (let iteration = 1; iteration <= limits.iterations; iteration += 1) {
           if (controller.signal.aborted) throw cancelled();
           reportPhase('preparing');
@@ -738,8 +755,9 @@ export function createLoop({
               const beforeMessages = prepared;
               try {
                 prepared = await compaction.prepare({ system, tools, messages: prepared }, controller.signal,
-                  requestDiagnosticsEnabled?.() === true);
+                  requestDiagnosticsEnabled?.() === true, runOptions.runId);
                 const changed = prepared.length !== beforeMessages.length || prepared.some((message, index) => message !== beforeMessages[index]);
+                if (changed) resetPreviousResponse();
                 messagesBeforePreparation = beforeMessages.length;
                 messagesAfterPreparation = prepared.length;
                 preparationChangedProjection = changed;
@@ -791,11 +809,12 @@ export function createLoop({
                 const resolvedImages = { count: 0, bytes: 0 };
                 const matchingScope = turnPreviousResponseId !== undefined
                   && turnPreviousResponseScope !== undefined
+                  && turnPreviousMessageCount !== undefined
+                  && modelMessages.length > turnPreviousMessageCount
                   && provider.baseUrl === turnPreviousResponseScope.baseUrl
                   && provider.model === turnPreviousResponseScope.model;
                 if (!matchingScope) {
-                  turnPreviousResponseId = undefined;
-                  turnPreviousResponseScope = undefined;
+                  resetPreviousResponse();
                 }
                 const request: ModelRequest = {
                   system,
@@ -805,6 +824,7 @@ export function createLoop({
                   ...(matchingScope ? {
                     previousResponseId: turnPreviousResponseId,
                     previousResponseScope: turnPreviousResponseScope,
+                    previousResponseDeltaStart: turnPreviousMessageCount,
                   } : {}),
                   ...(resolveImage === undefined ? {} : {
                     resolveImage: !diagnosticEnabled ? resolveImage : async (reference, signal) => {
@@ -914,7 +934,7 @@ export function createLoop({
                 const finishCompaction = startCompactionTelemetry('recover', messages.length);
                 try {
                   retried = await compaction.recover(error, { system, tools, messages }, controller.signal,
-                    requestDiagnosticsEnabled?.() === true);
+                    requestDiagnosticsEnabled?.() === true, runOptions.runId);
                   finishCompaction?.(retried === null ? 'unchanged' : 'completed', retried?.length);
                 } catch (recoverError) {
                   finishCompaction?.(controller.signal.aborted ? 'cancelled' : 'failed', undefined, recoverError);
@@ -943,6 +963,7 @@ export function createLoop({
               const cleanup = await draft?.discard();
               if (cleanup !== undefined && session !== undefined) await session.append({ kind: 'streamDiagnostic', ignorable: true, code: cleanup.code });
               events.length = 0;
+              resetPreviousResponse();
               messages = await prepareMessages(retried);
             }
           }
@@ -952,9 +973,11 @@ export function createLoop({
             && typeof provider.model === 'string' && provider.model !== '') {
             turnPreviousResponseId = finish.responseId;
             turnPreviousResponseScope = { baseUrl: provider.baseUrl, model: provider.model };
+            // Next step's `modelMessages` appends the assistant message produced here plus tool results;
+            // delta items start right after that assistant message.
+            turnPreviousMessageCount = modelMessagesOf(messages).length + 1;
           } else {
-            turnPreviousResponseId = undefined;
-            turnPreviousResponseScope = undefined;
+            resetPreviousResponse();
           }
           // 使用服务端报告的真实用量校准本地估算，并将用量事件写入记录供界面和恢复读取。
           if (compaction !== null) {

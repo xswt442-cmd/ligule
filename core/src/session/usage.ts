@@ -6,8 +6,16 @@ export interface ModelRequest {
   readonly messages: unknown[];
 }
 
+/** @experimental Supported provider cache usage source identifiers. */
+export const PROVIDER_CACHE_SOURCES = Object.freeze([
+  'chat-completions',
+  'anthropic-messages',
+  'openai-responses',
+  'gemini',
+] as const);
+
 export interface ProviderCacheUsage {
-  readonly source: 'chat-completions' | 'anthropic-messages' | 'openai-responses' | 'gemini';
+  readonly source: (typeof PROVIDER_CACHE_SOURCES)[number];
   // Exact response field paths and values prevent an OpenAI-compatible endpoint from being mislabeled as DeepSeek.
   readonly sourceFields: readonly { readonly field: string; readonly tokens: number | null }[];
   readonly hitInputTokens: number | null;
