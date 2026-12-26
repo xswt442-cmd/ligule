@@ -266,6 +266,26 @@ export async function verifyDependencyFixtures({ repositoryRoot, config, tempRoo
     ], fixtureRoot);
     assertStatus(sessionRuntime, 1, 'capability_session_runtime_negative_fixture', 'capability-no-kernel-or-session-runtime-imports');
 
+    await writeFixture(fixtureRoot, 'core/src/memory/memory-fixture.ts', "export const mem = 1;\n");
+    await writeFixture(fixtureRoot, 'core/src/capability/memory-runtime.ts', "export { mem } from '../memory/memory-fixture.js';\n");
+    const capabilityMemory = dependencyCruiser([
+      '--config', config, '--output-type', 'err', 'core/src/capability/memory-runtime.ts',
+    ], fixtureRoot);
+    assertStatus(capabilityMemory, 1, 'capability_memory_runtime_negative_fixture', 'capability-no-kernel-or-session-runtime-imports');
+
+    await writeFixture(fixtureRoot, 'core/src/daemon/daemon-fixture.ts', "export const d = 1;\n");
+    await writeFixture(fixtureRoot, 'core/src/memory/daemon-leak.ts', "export { d } from '../daemon/daemon-fixture.js';\n");
+    const memoryDaemon = dependencyCruiser([
+      '--config', config, '--output-type', 'err', 'core/src/memory/daemon-leak.ts',
+    ], fixtureRoot);
+    assertStatus(memoryDaemon, 1, 'memory_daemon_negative_fixture', 'memory-no-host-or-daemon-imports');
+
+    await writeFixture(fixtureRoot, 'core/src/model/daemon-leak.ts', "export { d } from '../daemon/daemon-fixture.js';\n");
+    const modelDaemon = dependencyCruiser([
+      '--config', config, '--output-type', 'err', 'core/src/model/daemon-leak.ts',
+    ], fixtureRoot);
+    assertStatus(modelDaemon, 1, 'model_daemon_negative_fixture', 'model-no-host-or-daemon-imports');
+
     process.stdout.write('dependency guard fixtures passed: Core -> TUI, Core/TUI/Desktop runtime npm-dev, renderer runtime Core imports via TypeScript AST (value, mixed, side-effect, dynamic, computed, relative core/src and core/dist), client deep core imports, internal host imports, domain imports of an assembly entry, wire imports of product assembly, runtime cycles and Core type cycles rejected; Electron host API, Core entry -> host, the @ligule/core entry, renderer type-only imports of @ligule/core, type-only npm-dev imports/references and non-Core type cycles allowed\n');
   } finally {
     const currentTempRoot = await realpath(tempRoot);
