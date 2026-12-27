@@ -18,6 +18,7 @@ import {
 } from '../memory/index.js';
 import { codemodeConfigOf } from '../codemode/config.js';
 import { lspConfigOf } from '../lsp/config.js';
+import { createLspService } from '../lsp/manager.js';
 import { collectPostEditDiagnostics } from '../tools/lsp.js';
 import { CORE_DIRECT_TOOLS, createDeferredToolState } from '../tools/tool-search.js';
 import { toolsDeferThresholdOf } from '../config.js';
@@ -421,6 +422,18 @@ export function createHost({
   const runtime = externalRuntime !== undefined
     ? externalRuntime.createChild('workspace')
     : createRuntimeContainer('root');
+  const hostLspConfig = (() => {
+    const base = lspConfigOf(config);
+    if (base.enabled || configLayers === undefined) return base;
+    let trustedEnabled = true;
+    for (const layerName of ['user', 'flag'] as const) {
+      const layer = configLayers[layerName];
+      if (isRecord(layer) && isRecord(layer.lsp) && typeof layer.lsp.enabled === 'boolean') {
+        trustedEnabled = layer.lsp.enabled;
+      }
+    }
+    return trustedEnabled ? { ...base, enabled: true } : base;
+  })();
   registerDefaultRuntimeServices(runtime, {
     skipExisting: true,
     model: {
@@ -437,6 +450,7 @@ export function createHost({
     ...(durable === undefined ? {} : { durable }),
     config,
     memoryConfig: memoryConfigOf(config),
+    ...(externalRuntime === undefined ? { lsp: createLspService({ config: hostLspConfig }) } : {}),
   });
   const modelService = runtime.resolve(MODEL_SERVICE);
   const fsService = runtime.resolve(FS_SERVICE);
@@ -446,6 +460,7 @@ export function createHost({
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
   const memoryService = runtime.resolve(MEMORY_SERVICE);
   const lspService = runtime.resolve(LSP_SERVICE);
+  const lspOwnerId = randomUUID();
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
   const resolveHostRoleProvider = (
@@ -1397,9 +1412,15 @@ export function createHost({
         ['assemblyDisposed', async () => { try { await state.subagents.close(); } finally { await state.assembly.dispose(); } }],
         ['lspClosed', async () => {
           const identity = workspaceIdentity(state.environment.projectRoot);
-          const hasOtherOpenSession = [...sessions.values()].some((other) => other !== state && workspaceIdentity(other.environment.projectRoot) === identity);
+          const hasOtherOpenSession = [...sessions.values()].some(
+            (other) => other !== state && !retiringSessions.has(other.id) && workspaceIdentity(other.environment.projectRoot) === identity,
+          );
           if (!hasOtherOpenSession) {
-            await lspService.closeWorkspace(state.environment.projectRoot);
+            if (lspService.releaseWorkspace !== undefined) {
+              await lspService.releaseWorkspace(state.environment.projectRoot, lspOwnerId);
+            } else {
+              await lspService.closeWorkspace(state.environment.projectRoot);
+            }
           }
         }],
         ['providersClosed', () => {
@@ -1948,6 +1969,7 @@ export function createHost({
     };
     if (recover) {
       const events = await session.read();
+      deferredTools.hydrateFromEvents(events);
       state.sessionPolicyRules = events.filter((item) => item.kind === 'sessionPolicyRule').map((item) => item.rule as PolicyRule);
       for (const event of events.filter((item) => item.kind === 'sessionMcpTrust')) {
         state.mcpTrust.set(mcpTrustKey(event.server as string, event.identityDigest as string), {
@@ -2168,6 +2190,7 @@ export function createHost({
       postEditDiagnostics: () => {
         const currentLspConfig = lspConfigOf(env.config);
         if (!lspService.enabled || !currentLspConfig.enabled) return undefined;
+        if (permissionDenial(state.permission, 'external') !== undefined) return undefined;
         return (input) => collectPostEditDiagnostics(lspService, {
           ...input,
           timeoutMs: currentLspConfig.postEditTimeoutMs,
@@ -2765,6 +2788,7 @@ export function createHost({
     if (closing !== undefined) throw new KernelError('host_closed');
     const pending = build(id, connection, recover, mode, env, workspaceOrigin, initial).then((state) => {
       sessions.set(id, state);
+      lspService.retainWorkspace?.(env.projectRoot, lspOwnerId);
       return { sessionId: id };
     });
     building.add(pending);
@@ -3127,11 +3151,16 @@ export function createHost({
         const identity = workspaceIdentity(state.environment.projectRoot);
         const hasOtherPermitted = [...sessions.values()].some((other) =>
           other !== state
+          && !retiringSessions.has(other.id)
           && workspaceIdentity(other.environment.projectRoot) === identity
           && permissionDenial(other.permission, 'read') === undefined
           && permissionDenial(other.permission, 'external') === undefined);
         if (!hasOtherPermitted) {
-          await lspService.closeWorkspace(state.environment.projectRoot);
+          if (lspService.releaseWorkspace !== undefined) {
+            await lspService.releaseWorkspace(state.environment.projectRoot, lspOwnerId);
+          } else {
+            await lspService.closeWorkspace(state.environment.projectRoot);
+          }
         }
       }
       return { sessionId: state.id, permission: sessionPermissionView(state, mayChangePermission(bridge)), applies: 'now' };
@@ -4335,7 +4364,11 @@ export function createHost({
             const roots = new Set<string>([defaultEnvironment.projectRoot]);
             for (const env of environments.values()) roots.add(env.projectRoot);
             for (const root of roots) {
-              await lspService.closeWorkspace(root);
+              if (lspService.releaseWorkspace !== undefined) {
+                await lspService.releaseWorkspace(root, lspOwnerId);
+              } else {
+                await lspService.closeWorkspace(root);
+              }
             }
           } else {
             await lspService.close();

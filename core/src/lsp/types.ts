@@ -102,6 +102,8 @@ export interface LspQueryInput {
   readonly workspaceRoot: string;
   readonly boundary: string;
   readonly signal?: AbortSignal;
+  readonly requestTimeoutMs?: number;
+  readonly initTimeoutMs?: number;
 }
 
 /**
@@ -133,6 +135,8 @@ export interface LspSyncFileInput {
   readonly boundary: string;
   readonly text?: string;
   readonly signal?: AbortSignal;
+  readonly requestTimeoutMs?: number;
+  readonly initTimeoutMs?: number;
 }
 
 /**
@@ -159,6 +163,7 @@ export interface LspDiagnosticsResult {
   readonly path: string;
   readonly languageId?: string;
   readonly version?: number;
+  readonly total?: number;
   readonly diagnostics: readonly LspDiagnostic[];
   readonly truncated: boolean;
   readonly unavailableReason?: string;
@@ -175,6 +180,8 @@ export interface LspService {
   syncFile(input: LspSyncFileInput): Promise<{ readonly languageId: string; readonly version: number; readonly started: boolean }>;
   hasActiveSession(workspaceRoot: string, filePath: string): boolean;
   getDiagnostics(filePath: string, options?: LspDiagnosticsOptions): Promise<LspDiagnosticsResult>;
+  retainWorkspace?(workspaceRoot: string, ownerId: string): void;
+  releaseWorkspace?(workspaceRoot: string, ownerId: string): Promise<void>;
   closeWorkspace(workspaceRoot: string): Promise<void>;
   close(): Promise<void>;
 }

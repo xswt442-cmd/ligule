@@ -193,7 +193,7 @@ export function createConfig(layers: unknown): ConfigSnapshot {
   }
   // 不可信的项目配置层禁止隐式声明可执行 LSP 命令或参数，也不能把可信层禁用的 `[lsp].enabled` 重新开启。
   let trustedLspEnabled = true;
-  for (const name of ['defaults', 'user', 'cli'] as const) {
+  for (const name of ['user', 'flag', 'managed'] as const) {
     const layer = layers[name];
     if (isPlainObject(layer) && isPlainObject(layer.lsp) && typeof layer.lsp.enabled === 'boolean') {
       trustedLspEnabled = layer.lsp.enabled;

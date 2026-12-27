@@ -104,14 +104,14 @@ export async function collectPostEditDiagnostics(
   },
 ): Promise<PostEditDiagnosticsResult | undefined> {
   if (!lspService.enabled) return undefined;
-  if (!lspService.hasActiveSession(input.workspaceRoot, input.filePath)) {
-    return undefined;
-  }
 
   const maxItems = input.maxItems ?? DEFAULT_LSP_CONFIG.maxDiagnosticsPerFile;
   const timeoutMs = input.timeoutMs ?? DEFAULT_LSP_CONFIG.postEditTimeoutMs;
 
   try {
+    if (!lspService.hasActiveSession(input.workspaceRoot, input.filePath)) {
+      return undefined;
+    }
     const synced = await lspService.syncFile({
       filePath: input.filePath,
       workspaceRoot: input.workspaceRoot,
@@ -138,9 +138,9 @@ export async function collectPostEditDiagnostics(
       };
     }
     const sorted = sortDiagnostics(diagResult.diagnostics);
-    const total = sorted.length;
+    const total = Math.max(diagResult.total ?? sorted.length, sorted.length);
     const shownItems = sorted.slice(0, maxItems).map(formatDiagnosticItem);
-    const truncated = total > maxItems;
+    const truncated = diagResult.truncated || total > maxItems;
     return {
       status: total === 0 ? 'clean' : 'ok',
       total,
@@ -175,7 +175,7 @@ export function createLspTool(deps: LspToolDeps): ToolDefinition {
 
   return {
     name: 'lsp',
-    access: 'read',
+    access: 'external',
     readOnly: true,
     execution: 'serial',
     description: 'Query language server intelligence for a workspace file. '
@@ -235,6 +235,8 @@ export function createLspTool(deps: LspToolDeps): ToolDefinition {
           workspaceRoot,
           boundary,
           signal: context.signal,
+          requestTimeoutMs: lspConfig.requestTimeoutMs,
+          initTimeoutMs: lspConfig.initTimeoutMs,
         });
         const diagResult = await deps.lspService.getDiagnostics(args.filePath, {
           workspaceRoot,
@@ -250,10 +252,10 @@ export function createLspTool(deps: LspToolDeps): ToolDefinition {
           });
         }
         const sorted = sortDiagnostics(diagResult.diagnostics);
-        const total = sorted.length;
+        const total = Math.max(diagResult.total ?? sorted.length, sorted.length);
         const limit = lspConfig.maxDiagnosticsPerFile;
         const items = sorted.slice(0, limit).map(formatDiagnosticItem);
-        const truncated = total > limit;
+        const truncated = diagResult.truncated || total > limit;
         const text = total === 0
           ? `${diagResult.path}: 0 diagnostics`
           : [
@@ -280,6 +282,8 @@ export function createLspTool(deps: LspToolDeps): ToolDefinition {
         workspaceRoot,
         boundary,
         signal: context.signal,
+        requestTimeoutMs: lspConfig.requestTimeoutMs,
+        initTimeoutMs: lspConfig.initTimeoutMs,
       });
 
       if (result.operation === 'hover') {

@@ -47,10 +47,17 @@ interface ManagedServer {
   readonly config: LspServerConfig;
   readonly client: LspStdioClient;
   readonly docVersions: Map<string, number>;
-  readonly diagnostics: Map<string, { readonly diagnostics: LspDiagnostic[]; readonly version: number }>;
+  readonly diagnostics: Map<string, { readonly diagnostics: LspDiagnostic[]; readonly version: number | undefined }>;
   readonly waiters: Map<string, DiagnosticsWaiter[]>;
   lastUsedAt: number;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
+}
+
+interface StartingServer {
+  readonly workspaceKey: string;
+  readonly generation: number;
+  readonly controller: AbortController;
+  readonly promise: Promise<ManagedServer>;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -167,13 +174,40 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
   const config = options.config ?? DEFAULT_LSP_CONFIG;
   const checkTrust = options.isTrusted ?? isTrusted;
   const servers = new Map<string, ManagedServer>();
-  const starting = new Map<string, Promise<ManagedServer>>();
+  const starting = new Map<string, StartingServer>();
+  const workspaceGenerations = new Map<string, number>();
+  const workspaceOwners = new Map<string, Set<string>>();
   let closed = false;
 
-  const serverKey = (realWorkspaceRoot: string, languageId: string): string => {
-    const normalized = process.platform === 'win32' ? realWorkspaceRoot.toLowerCase() : realWorkspaceRoot;
-    return `${normalized}\0${languageId}`;
+  const normalizeRootKey = (pathValue: string): string =>
+    process.platform === 'win32' ? pathValue.toLowerCase() : pathValue;
+
+  const resolveRootKeySync = (workspaceRoot: string): string => {
+    let resolvedRoot: string;
+    try {
+      resolvedRoot = realpathSync.native(resolve(workspaceRoot));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        resolvedRoot = resolve(workspaceRoot);
+      } else {
+        throw error;
+      }
+    }
+    return normalizeRootKey(resolvedRoot);
   };
+
+  const resolveRootKey = async (workspaceRoot: string): Promise<string> => {
+    let realRoot: string;
+    try {
+      realRoot = await realpath(resolve(workspaceRoot));
+    } catch {
+      realRoot = resolve(workspaceRoot);
+    }
+    return normalizeRootKey(realRoot);
+  };
+
+  const serverKey = (realWorkspaceRoot: string, languageId: string): string =>
+    `${normalizeRootKey(realWorkspaceRoot)}\0${languageId}`;
 
   const resetIdleTimer = (entry: ManagedServer): void => {
     if (entry.idleTimer !== undefined) {
@@ -208,36 +242,66 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
     workspaceRoot: string,
     realWorkspaceRoot: string,
     serverConfig: LspServerConfig,
-    signal?: AbortSignal,
+    launchOptions: {
+      readonly signal?: AbortSignal;
+      readonly requestTimeoutMs?: number;
+      readonly initTimeoutMs?: number;
+    } = {},
   ): Promise<{ readonly server: ManagedServer; readonly started: boolean }> => {
     if (closed) {
       throw new KernelError('lsp_service_closed', { detail: 'LSP service has been closed' });
     }
+    const wsKey = normalizeRootKey(realWorkspaceRoot);
     const key = serverKey(realWorkspaceRoot, serverConfig.languageId);
     const existing = servers.get(key);
     if (existing !== undefined && existing.client.alive) {
-      resetIdleTimer(existing);
-      return { server: existing, started: false };
+      const trusted = await checkTrust(workspaceRoot);
+      if (!trusted) {
+        if (servers.get(key) === existing) {
+          if (existing.idleTimer !== undefined) clearTimeout(existing.idleTimer);
+          servers.delete(key);
+        }
+        await existing.client.close();
+        throw new KernelError('lsp_workspace_untrusted', {
+          detail: `workspace "${workspaceRoot}" must be trusted before using LSP server "${serverConfig.languageId}"`,
+        });
+      }
+      if (servers.get(key) === existing && existing.client.alive) {
+        resetIdleTimer(existing);
+        return { server: existing, started: false };
+      }
     }
-    if (existing !== undefined) {
+    if (existing !== undefined && servers.get(key) === existing) {
       servers.delete(key);
       if (existing.idleTimer !== undefined) clearTimeout(existing.idleTimer);
     }
 
     const inFlight = starting.get(key);
     if (inFlight !== undefined) {
-      return { server: await inFlight, started: false };
+      const server = await inFlight.promise;
+      launchOptions.signal?.throwIfAborted();
+      if (closed || (workspaceGenerations.get(wsKey) ?? 0) !== inFlight.generation) {
+        throw new KernelError('lsp_service_closed', { detail: 'LSP workspace was closed during initialization' });
+      }
+      return { server, started: false };
     }
 
-    const trusted = await checkTrust(workspaceRoot);
-    if (!trusted) {
-      throw new KernelError('lsp_workspace_untrusted', {
-        detail: `workspace "${workspaceRoot}" must be trusted before starting LSP server "${serverConfig.languageId}"`,
-      });
-    }
+    const launchGen = workspaceGenerations.get(wsKey) ?? 0;
+    const launchAbort = new AbortController();
+    const isStale = (): boolean => closed || (workspaceGenerations.get(wsKey) ?? 0) !== launchGen;
 
     const launchPromise = (async () => {
-      const diagnostics = new Map<string, { readonly diagnostics: LspDiagnostic[]; readonly version: number }>();
+      const trusted = await checkTrust(workspaceRoot);
+      if (!trusted) {
+        throw new KernelError('lsp_workspace_untrusted', {
+          detail: `workspace "${workspaceRoot}" must be trusted before starting LSP server "${serverConfig.languageId}"`,
+        });
+      }
+      if (isStale()) {
+        throw new KernelError('lsp_service_closed', { detail: 'LSP workspace closed during trust check' });
+      }
+
+      const diagnostics = new Map<string, { readonly diagnostics: LspDiagnostic[]; readonly version: number | undefined }>();
       const waiters = new Map<string, DiagnosticsWaiter[]>();
       const docVersions = new Map<string, number>();
 
@@ -246,7 +310,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
         args: serverConfig.args,
         cwd: realWorkspaceRoot,
         ...(serverConfig.env === undefined ? {} : { env: serverConfig.env }),
-        requestTimeoutMs: config.requestTimeoutMs,
+        requestTimeoutMs: launchOptions.requestTimeoutMs ?? config.requestTimeoutMs,
         onNotification(method, params) {
           if (method !== 'textDocument/publishDiagnostics' || !isObjectRecord(params)) return;
           if (typeof params.uri !== 'string') return;
@@ -255,8 +319,9 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
             : [];
           const docVer = typeof params.version === 'number' && Number.isSafeInteger(params.version)
             ? params.version
-            : (docVersions.get(params.uri) ?? 0);
+            : undefined;
           diagnostics.set(params.uri, { diagnostics: items, version: docVer });
+          if (docVer === undefined) return;
           const pendingWaiters = waiters.get(params.uri);
           if (pendingWaiters !== undefined) {
             const remaining: DiagnosticsWaiter[] = [];
@@ -276,6 +341,11 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
           }
         },
       });
+
+      if (isStale()) {
+        await client.close();
+        throw new KernelError('lsp_service_closed', { detail: 'LSP workspace closed during spawn' });
+      }
 
       const entry: ManagedServer = {
         key,
@@ -309,7 +379,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
               },
             },
           },
-          { timeoutMs: config.initTimeoutMs, signal },
+          { timeoutMs: launchOptions.initTimeoutMs ?? config.initTimeoutMs, signal: launchAbort.signal },
         );
         client.notify('initialized', {});
       } catch (error) {
@@ -317,7 +387,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
         throw error;
       }
 
-      if (closed) {
+      if (isStale()) {
         await client.close();
         throw new KernelError('lsp_service_closed', { detail: 'LSP service closed during initialization' });
       }
@@ -326,11 +396,15 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
       return entry;
     })();
 
-    starting.set(key, launchPromise);
+    starting.set(key, { workspaceKey: wsKey, generation: launchGen, controller: launchAbort, promise: launchPromise });
     try {
-      return { server: await launchPromise, started: true };
+      const server = await launchPromise;
+      launchOptions.signal?.throwIfAborted();
+      return { server, started: true };
     } finally {
-      starting.delete(key);
+      if (starting.get(key)?.promise === launchPromise) {
+        starting.delete(key);
+      }
     }
   };
 
@@ -343,7 +417,6 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
     const text = explicitText ?? (await readFile(realFile, 'utf8'));
     const prevVersion = server.docVersions.get(uri);
     if (prevVersion === undefined) {
-      server.docVersions.set(uri, 1);
       server.client.notify('textDocument/didOpen', {
         textDocument: {
           uri,
@@ -352,14 +425,15 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
           text,
         },
       });
+      server.docVersions.set(uri, 1);
       return 1;
     }
     const nextVersion = prevVersion + 1;
-    server.docVersions.set(uri, nextVersion);
     server.client.notify('textDocument/didChange', {
       textDocument: { uri, version: nextVersion },
       contentChanges: [{ text }],
     });
+    server.docVersions.set(uri, nextVersion);
     return nextVersion;
   };
 
@@ -385,7 +459,11 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
         throw new KernelError('lsp_server_unavailable', { detail: `no LSP server configured for "${input.filePath}"` });
       }
       const { realWorkspaceRoot, realFile, uri } = await validatePaths(input.workspaceRoot, input.boundary, input.filePath);
-      const { server, started } = await getOrStartServer(input.workspaceRoot, realWorkspaceRoot, serverConfig, input.signal);
+      const { server, started } = await getOrStartServer(input.workspaceRoot, realWorkspaceRoot, serverConfig, {
+        signal: input.signal,
+        requestTimeoutMs: input.requestTimeoutMs,
+        initTimeoutMs: input.initTimeoutMs,
+      });
       const version = await syncDocumentOnServer(server, uri, realFile, input.text);
       resetIdleTimer(server);
       return { languageId: server.languageId, version, started };
@@ -404,16 +482,21 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
         input.boundary,
         input.filePath,
       );
-      const { server } = await getOrStartServer(input.workspaceRoot, realWorkspaceRoot, serverConfig, input.signal);
+      const { server } = await getOrStartServer(input.workspaceRoot, realWorkspaceRoot, serverConfig, {
+        signal: input.signal,
+        requestTimeoutMs: input.requestTimeoutMs,
+        initTimeoutMs: input.initTimeoutMs,
+      });
       await syncDocumentOnServer(server, uri, realFile);
       resetIdleTimer(server);
 
       const textDocument = { uri };
       const position = { line: input.position.line, character: input.position.character };
+      const reqTimeout = input.requestTimeoutMs ?? config.requestTimeoutMs;
 
       if (input.operation === 'goToDefinition') {
         const raw = await server.client.request('textDocument/definition', { textDocument, position }, {
-          timeoutMs: config.requestTimeoutMs,
+          timeoutMs: reqTimeout,
           signal: input.signal,
         });
         return {
@@ -432,7 +515,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
             context: { includeDeclaration: true },
           },
           {
-            timeoutMs: config.requestTimeoutMs,
+            timeoutMs: reqTimeout,
             signal: input.signal,
           },
         );
@@ -445,7 +528,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
 
       if (input.operation === 'goToImplementation') {
         const raw = await server.client.request('textDocument/implementation', { textDocument, position }, {
-          timeoutMs: config.requestTimeoutMs,
+          timeoutMs: reqTimeout,
           signal: input.signal,
         });
         return {
@@ -456,7 +539,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
       }
 
       const raw = await server.client.request('textDocument/hover', { textDocument, position }, {
-        timeoutMs: config.requestTimeoutMs,
+        timeoutMs: reqTimeout,
         signal: input.signal,
       });
       if (!isObjectRecord(raw)) {
@@ -474,18 +557,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
     hasActiveSession(workspaceRoot: string, filePath: string): boolean {
       const matched = matchLspServer(filePath, config.servers);
       if (matched === undefined) return false;
-      let resolvedRoot: string;
-      try {
-        resolvedRoot = realpathSync(resolve(workspaceRoot));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          resolvedRoot = resolve(workspaceRoot);
-        } else {
-          throw error;
-        }
-      }
-      const normalized = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-      const entry = servers.get(`${normalized}\0${matched.languageId}`);
+      const entry = servers.get(`${resolveRootKeySync(workspaceRoot)}\0${matched.languageId}`);
       return entry !== undefined && entry.client.alive;
     },
 
@@ -527,7 +599,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
       const targetVersion = diagOptions.waitForUpdateAfterVersion;
       if (targetVersion !== undefined) {
         const existing = server.diagnostics.get(uri);
-        if (existing === undefined || existing.version < targetVersion) {
+        if (existing === undefined || existing.version === undefined || existing.version < targetVersion) {
           const timeoutMs = diagOptions.timeoutMs ?? config.postEditTimeoutMs;
           const gotUpdate = await new Promise<boolean>((resolveWait) => {
             let settled = false;
@@ -583,49 +655,90 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
           available: true,
           path: relPath,
           languageId: server.languageId,
+          total: 0,
           diagnostics: [],
           truncated: false,
         };
       }
-      const truncated = cached.diagnostics.length > maxItems;
+      const total = cached.diagnostics.length;
+      const truncated = total > maxItems;
       return {
         available: true,
         path: relPath,
         languageId: server.languageId,
-        version: cached.version,
+        ...(cached.version === undefined ? {} : { version: cached.version }),
+        total,
         diagnostics: truncated ? cached.diagnostics.slice(0, maxItems) : [...cached.diagnostics],
         truncated,
       };
     },
 
+    retainWorkspace(workspaceRoot: string, ownerId: string): void {
+      const wsKey = resolveRootKeySync(workspaceRoot);
+      let owners = workspaceOwners.get(wsKey);
+      if (owners === undefined) {
+        owners = new Set<string>();
+        workspaceOwners.set(wsKey, owners);
+      }
+      owners.add(ownerId);
+    },
+
+    async releaseWorkspace(workspaceRoot: string, ownerId: string): Promise<void> {
+      const wsKey = await resolveRootKey(workspaceRoot);
+      const owners = workspaceOwners.get(wsKey);
+      if (owners !== undefined) {
+        owners.delete(ownerId);
+        if (owners.size > 0) return;
+        workspaceOwners.delete(wsKey);
+      }
+      await closeWorkspaceKey(wsKey);
+    },
+
     async closeWorkspace(workspaceRoot: string): Promise<void> {
-      let realRoot: string;
-      try {
-        realRoot = await realpath(resolve(workspaceRoot));
-      } catch {
-        realRoot = resolve(workspaceRoot);
-      }
-      const target = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
-      const toClose: ManagedServer[] = [];
-      for (const [key, entry] of servers.entries()) {
-        const entryRoot = process.platform === 'win32' ? entry.realWorkspaceRoot.toLowerCase() : entry.realWorkspaceRoot;
-        if (entryRoot === target) {
-          if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
-          servers.delete(key);
-          toClose.push(entry);
-        }
-      }
-      await Promise.all(toClose.map((entry) => entry.client.close()));
+      const wsKey = await resolveRootKey(workspaceRoot);
+      workspaceOwners.delete(wsKey);
+      await closeWorkspaceKey(wsKey);
     },
 
     async close(): Promise<void> {
       closed = true;
+      workspaceOwners.clear();
+      const pendingLaunches = [...starting.values()];
+      for (const launch of pendingLaunches) {
+        launch.controller.abort();
+      }
       const toClose = [...servers.values()];
       servers.clear();
       for (const entry of toClose) {
         if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
       }
-      await Promise.all(toClose.map((entry) => entry.client.close()));
+      await Promise.all([
+        ...toClose.map((entry) => entry.client.close()),
+        ...pendingLaunches.map((launch) => launch.promise.catch(() => undefined)),
+      ]);
     },
   };
+
+  async function closeWorkspaceKey(target: string): Promise<void> {
+    workspaceGenerations.set(target, (workspaceGenerations.get(target) ?? 0) + 1);
+    const pendingLaunches: StartingServer[] = [];
+    for (const launch of starting.values()) {
+      if (launch.workspaceKey === target) {
+        launch.controller.abort();
+        pendingLaunches.push(launch);
+      }
+    }
+    const toClose: ManagedServer[] = [];
+    for (const [key, entry] of servers.entries()) {
+      if (normalizeRootKey(entry.realWorkspaceRoot) === target) {
+        if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
+        servers.delete(key);
+        toClose.push(entry);
+      }
+    }
+    await Promise.all([
+      ...toClose.map((entry) => entry.client.close()),
+      ...pendingLaunches.map((launch) => launch.promise.catch(() => undefined)),
+    ]);
+  }
 }

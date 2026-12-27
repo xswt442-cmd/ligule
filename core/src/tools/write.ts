@@ -46,12 +46,12 @@ async function attachPostEditDiagnostics(
   base: { text: string },
   config: ToolContext['config'],
   context: Pick<ToolContext, 'signal' | 'postEditDiagnostics'>,
-  relativePath: string,
+  targetPath: string,
   text: string,
 ) {
   if (context.postEditDiagnostics === undefined) return base;
   const diagnostics = await context.postEditDiagnostics({
-    filePath: relativePath,
+    filePath: targetPath,
     workspaceRoot: workingDirectoryOf(config),
     boundary: boundaryOf(config),
     text,
@@ -387,7 +387,7 @@ export const writeTool = {
       { text: `wrote ${relativePath} (${Buffer.byteLength(args.content, 'utf8')} bytes)` },
       config,
       context,
-      relativePath,
+      target,
       args.content,
     );
   },
@@ -509,7 +509,7 @@ export const editTool = {
       await recordFileChange(context, { path: relativePath, target, operation: 'edit', outcome: 'written',
         beforeExists: true, beforeBytes: before, expectedAfterExists: true, expectedAfterBytes: expected });
       observations?.observe(target, versionOf(expected));
-      return await attachPostEditDiagnostics({ text: `edited ${relativePath}` }, config, context, relativePath, updated);
+      return await attachPostEditDiagnostics({ text: `edited ${relativePath}` }, config, context, target, updated);
     }
 
     const matched = matchEdits(text, args.changes!, args.path);
@@ -533,7 +533,7 @@ export const editTool = {
     await recordFileChange(context, { path: relativePath, target, operation: 'edit', outcome: 'written',
       beforeExists: true, beforeBytes: before, expectedAfterExists: true, expectedAfterBytes: expected });
     observations?.observe(target, versionOf(expected));
-    return await attachPostEditDiagnostics(result, config, context, relativePath, updated);
+    return await attachPostEditDiagnostics(result, config, context, target, updated);
   },
 } satisfies ToolDefinition<EditArguments>;
 

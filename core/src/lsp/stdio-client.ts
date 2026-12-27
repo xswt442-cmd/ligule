@@ -181,6 +181,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
 
   let closed = false;
   let exited = false;
+  let posixGroupKilled = false;
   let nextId = 1;
   let closePromise: Promise<void> | undefined;
   const pending = new Map<number, PendingRequest>();
@@ -194,11 +195,12 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
       winJob = undefined;
       return;
     }
-    if (child.pid !== undefined && !exited) {
+    if (child.pid !== undefined && !posixGroupKilled) {
+      posixGroupKilled = true;
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH' && !exited) {
           child.kill('SIGKILL');
         }
       }
@@ -270,6 +272,15 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     options.onFatalError?.(error);
   };
 
+  child.stdin.on('error', (error) => {
+    if (closed) return;
+    const wrapped = new KernelError('lsp_server_error', {
+      cause: error,
+      detail: `LSP server stdin error: ${error.message}`,
+    });
+    terminateForProtocolError(wrapped);
+  });
+
   child.stdout.on('data', (chunk: Buffer) => {
     try {
       const messages = decoder.push(chunk);
@@ -302,8 +313,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
         cause: error,
         detail,
       }));
-      winJob?.close();
-      winJob = undefined;
+      killProcessTree();
       resolve();
     });
     child.once('exit', (code, signal) => {
@@ -314,8 +324,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
           detail: `LSP server exited (code=${String(code)}, signal=${String(signal)})${stderrTail ? `: ${stderrTail}` : ''}`,
         }));
       }
-      winJob?.close();
-      winJob = undefined;
+      killProcessTree();
       resolve();
     });
   });
@@ -408,12 +417,9 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
         ]);
         if (graceTimer !== undefined) clearTimeout(graceTimer);
       }
+      killProcessTree();
       if (!exited) {
-        killProcessTree();
         await exitPromise;
-      } else {
-        winJob?.close();
-        winJob = undefined;
       }
     })();
     return await closePromise;
