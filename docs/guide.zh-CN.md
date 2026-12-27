@@ -20,6 +20,7 @@ Ligule 提供命令行、终端界面和桌面界面。三种入口使用同一�
 - [语言、外观和快捷键](#语言外观和快捷键)
 - [本地 MCP 与权限范围](#本地-mcp-与权限范围)
 - [托管浏览器](#托管浏览器)
+- [Web 访问与执行宿主](#web-访问与执行宿主)
 - [常见问题](#常见问题)
 
 ## 开始第一次对话
@@ -470,6 +471,21 @@ maxCallsPerRun = 64
 `lsp` 工具提供 `goToDefinition`、`findReferences`、`goToImplementation`、`hover` 与 `diagnostics` 操作，输入与返回均使用 1-based 行列号。由于语言服务器以 Host 身份运行且不受会话沙箱限制，`lsp` 与改后诊断均要求会话具备 `external` 权限（`full-access` 且 `unrestricted` 网络）。启用开关 `[lsp].enabled` 与语言服务器命令 `[lsp].servers` 由可信用户配置控制，不可信项目层与本地层不能重新开启 `[lsp].enabled` 或声明命令，Ligule 也不会自动下载语言服务器。
 
 当可信工作区已有对应语言服务器处于运行态且会话具备 `external` 权限时，`edit` 与 `write` 会附带有界增量诊断。超时由 `[lsp].postEditTimeoutMs` 控制（默认 `2000 ms`），每文件默认最多 `20` 条，可通过 `[lsp].maxDiagnosticsPerFile` 配置至 `200` 条。诊断超时或异常不会阻塞或回滚已成功的文件修改。工作区服务器按共享语义回收：退休时仅在无其他同工作区会话且无其他外部 Runtime 持有者时关闭，权限收窄仅在失去 `read` 或 `external` 权限且无其他获准会话时关闭，撤销工作区信任时会立即关闭。
+
+## Web 访问与执行宿主
+
+运行 `ligule web` 可在本地提供浏览器界面。默认仅绑定 `127.0.0.1:3080` 并输出一次性登录链接（`authUrl`）；首次打开该链接会交换为 `HttpOnly`、`SameSite=Strict` 的会话 Cookie，重复使用同一令牌会返回 `401`。
+
+- `--host <addr>` / `--port <n>`：指定监听地址与端口（绑定非回环地址需要显式传入 `--allow-non-loopback`）。
+- `--no-open`：关闭自动打开浏览器（检测到 SSH 会话时也会自动关闭）。
+- `--daemon`：接入当前正在运行的 Ligule Daemon，而不是在进程内启动独立 Host。
+- `--static-dir <dir>`：指定自定义前端静态资源目录（默认自动使用构建后的 `desktop/frontend/dist`）。
+
+使用 `ligule exec-host` 查看和探测已配置的执行宿主（`local`、`ssh` 与 `container` 仅允许在可信用户配置层声明）：
+
+- `ligule exec-host list`：列出已配置的执行宿主句柄与类型。
+- `ligule exec-host show <handle>`：查看指定宿主的元数据与能力声明。
+- `ligule exec-host check <handle>`：对指定宿主执行真实 `probe()` 探测（SSH 覆盖连接、平台、Node.js、Daemon、ripgrep 与启动 6 个阶段；Container 校验 Docker 可用性与镜像存在性）。
 
 ## 常见问题
 

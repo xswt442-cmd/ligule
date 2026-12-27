@@ -294,6 +294,14 @@ CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面�
 - 延迟工具搜索（`core/src/tools/tool-search.ts`、`core/src/kernel/kernel.ts`）：可延迟工具（如 MCP 与自定义工具）超过 `[tools].deferThreshold`（默认 `16`，`0` 关闭）时，首轮仅暴露核心工具、固定披露工具与 `tool_search`。激活工具按字典序追加以稳定 `tools_hash` 并通过 `toolSearchActivated` JSONL 事件在重开会话时恢复，盲调返回 `tool_not_loaded`，Mode 或 Permission 隐藏工具不可搜出。
 - 内置 stdio LSP 与改后增量诊断（`core/src/lsp/`、`core/src/tools/lsp.ts`、`LSP_SERVICE`）：采用 `8 MiB` 单帧上限的 `Content-Length` JSON-RPC 2.0 传输，复用 `win32-job.ts` 与 `mcp-posix.ts` 回收进程树，并由不可信层守卫阻止重开 `[lsp].enabled` 或声明 `lsp.servers` 命令。`lsp` 与改后诊断均要求 `external` 权限；工具按 `[lsp].postEditTimeoutMs`（默认 `2_000 ms`）和 `[lsp].maxDiagnosticsPerFile`（默认最多 `20` 条，可配置至 `200` 条）返回诊断，Host 仅在无其他会话或外部持有者时按退休或权限收窄关闭进程，并在取消信任时立即关闭。
 
+`v0.1.8` 在此基础上新增以下标注 `@experimental` 的跨环境执行与多端渲染模块：
+
+- 统一 `ExecHost`（`core/src/exec-host/`、`EXEC_HOST_SERVICE`）：覆盖 `local`、`ssh` 与 `container`，采用 4 字节长度前缀分帧、防重放 RPC 与实时 `probe()`。不可信配置层不可声明 `[exec_host.ssh]` 或 `[exec_host.container]`；`EXEC_HOST_SERVICE` 通过异步 `spawnProcess` 回调接入 `LSP_SERVICE`。
+- SSH 与 Container 边界：SSH 强制 `StrictHostKeyChecking=yes`、`BatchMode=yes`、`--` 参数分隔和 `stdin` 正文传输。Container 拒绝危险挂载与越界符号链接，非 `unrestricted` 网络强制 `--network none`，`read-only` 模式为全部挂载加 `:ro`。
+- 本地 Web-First 网关（`core/src/web/`、`ligule web`）：默认仅绑定回环地址，用一次性令牌换取 `HttpOnly` + `SameSite=Strict` 会话 Cookie。静态资源、API 与 WebSocket（128 KiB 上限，拒绝二进制帧）均执行 Host、Origin 与认证校验，支持进程内 `serveHost` 与 `--daemon` 模式。
+- 共享 Desktop/Web `ClientTransport`（`desktop/frontend/src/transport/`）：将 Electron IPC 与浏览器 WebSocket 统一到同一协议接口并显式暴露能力位。重连时发送标准 `session.attach` 游标回放，断线期间的新请求立即失败。
+- 零依赖差分 TUI 渲染器（`tui/src/tui/renderer/`）：替换 React/Ink，实现按实例隔离的 Hooks 与 `CSI ? 2026` 原子帧提交。主屏采用相对移动保留滚动历史，并支持 Bracketed Paste、ANSI/CJK 分词换行与截断、`NO_COLOR` 及 `suspendTerminal()`。
+
 ## 相关文档
 
 [术语表](GLOSSARY.zh-CN.md)定义项目用语，[贡献指南](../../.github/CONTRIBUTING.md)与[测试说明](TESTING.zh-CN.md)列出开发命令和检查范围，[使用手册](../guide.zh-CN.md)说明 CLI、TUI 和 Desktop 的用户操作。

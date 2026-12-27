@@ -20,6 +20,7 @@ ligule provides a command line, a terminal UI, and a desktop UI. All three use t
 - [Language, appearance, and shortcuts](#language-appearance-and-shortcuts)
 - [Local MCP and permissions](#local-mcp-and-permissions)
 - [Managed browser](#managed-browser)
+- [Web access and execution hosts](#web-access-and-execution-hosts)
 - [Common errors](#common-errors)
 
 ## Start your first conversation
@@ -466,6 +467,21 @@ When deferrable tools (e.g. MCP and custom tools) exceed `[tools].deferThreshold
 The `lsp` tool exposes `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, and `diagnostics` using 1-based line and column inputs. Because language servers run as Host processes outside the session sandbox, both `lsp` and post-edit diagnostics require `external` permission (`full-access` with `unrestricted` network). Both `[lsp].enabled` and stdio server commands in `[lsp].servers` are governed by trusted user configuration; untrusted project and local layers cannot re-enable `[lsp].enabled` or declare server commands, and Ligule never downloads language server binaries automatically.
 
 When a matching server is already running for a trusted workspace and the session has `external` permission, `edit` and `write` attach bounded incremental diagnostics governed by `[lsp].postEditTimeoutMs` (default `2000 ms`) with a default limit of `20` items per file (configurable up to `200` via `[lsp].maxDiagnosticsPerFile`), without blocking or reverting successful file writes. Shared workspace servers follow distinct shutdown rules: retiring a session closes them only when no other session or external runtime owner remains for that workspace, permission narrowing closes them only when `read` or `external` access is lost and no other permitted session remains, and revoking workspace trust closes them immediately.
+
+## Web access and execution hosts
+
+Run `ligule web` to serve the browser UI locally. By default, it binds to `127.0.0.1:3080` and prints a single-use launch URL (`authUrl`). Opening that URL exchanges the one-time token for an `HttpOnly`, `SameSite=Strict` session cookie; reusing the same token returns `401`.
+
+- `--host <addr>` / `--port <n>`: override the bind address and port (non-loopback binds require `--allow-non-loopback`).
+- `--no-open`: disable automatic browser opening (also disabled automatically over SSH sessions).
+- `--daemon`: attach the Web gateway to the running Ligule Daemon instead of starting an in-process Host.
+- `--static-dir <dir>`: serve a custom built frontend directory instead of the default bundled `desktop/frontend/dist`.
+
+Use `ligule exec-host` to inspect configured execution worlds (`local`, `ssh`, and `container` declared in trusted user configuration):
+
+- `ligule exec-host list`: list configured execution host handles and kinds.
+- `ligule exec-host show <handle>`: print capabilities and metadata for a host.
+- `ligule exec-host check <handle>`: run a live `probe()` against the host (SSH verifies connect, platform, Node.js, Daemon, ripgrep, and start stages; Container verifies Docker availability and the configured image).
 
 ## Common errors
 

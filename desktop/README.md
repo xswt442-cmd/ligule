@@ -19,6 +19,7 @@
 - **模型与工具**：在「设置 → 模型服务」管理 Provider 与模型，支持多协议与 `[model.routing]` 路由。可在会话中选择工具模式、Permission 和 Policy，并查看审批与进度。
 - **压缩、长期记忆与 Daemon（实验性）**：支持 Checkpoint v3 压缩检索和默认关闭的长期记忆。设置 `LIGULE_DAEMON=1` 后可附着本地 Daemon 并恢复挂起交互。
 - **Code Mode、延迟工具搜索与 LSP（实验性）**：通过共享 Core 支持隔离 QuickJS-WASM `run_code` 脚本编排、`tool_search` 延迟工具搜索，以及面向可信工作区的内置 stdio `lsp` 工具与改后增量诊断。
+- **共享传输与执行宿主（实验性）**：前端通过 `ClientTransport` 统一 Electron IPC 与 WebSocket，构建产物可由 `ligule web` 托管；共享 Core 提供 `local`、`ssh`、`container` 执行宿主。
 - **Agent Control（外部控制）**：在「设置 → 外部控制」为**本地 stdio MCP** 创建或撤销项目专属 Grant，定义权限、网络和 Policy 上限，供其他 Agent 控制 Ligule 会话。
 
 ## 权限与执行
