@@ -459,7 +459,7 @@ maxCallsPerRun = 64
 
 Untrusted project configuration can disable or tighten `[codemode]` limits, but cannot raise them. Scripts can start with an optional single-line directive `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}` and persist up to 1 MiB of session state via `store(key, value)` / `load(key)` when the run succeeds.
 
-When eligible tools exceed `[tools].deferThreshold` (default `16`), Ligule exposes core tools plus `tool_search` on the first turn. Calling `tool_search` discovers and deterministically appends matching tool schemas while keeping Mode-hidden tools unreachable. Set `deferThreshold = 0` to expose all tools directly.
+When deferrable tools (e.g. MCP and custom tools) exceed `[tools].deferThreshold` (default `16`), Ligule exposes core tools plus `tool_search` on the first turn. Calling `tool_search` discovers and deterministically appends matching tool schemas while keeping Mode-hidden tools unreachable. Set `deferThreshold = 0` to expose all tools directly.
 
 The `lsp` tool exposes `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, and `diagnostics` using 1-based line and column inputs. Configure stdio language servers only in trusted user configuration (`[lsp].servers`); project and local layers cannot declare executable server commands. Ligule never downloads language server binaries automatically. When a matching server is already running for a trusted workspace, `edit` and `write` attach bounded incremental diagnostics (default `2000 ms` timeout, up to `20` items) without blocking or reverting successful file writes.
 

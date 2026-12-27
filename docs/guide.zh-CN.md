@@ -463,7 +463,7 @@ maxCallsPerRun = 64
 
 不可信项目配置只能禁用或收紧 `[codemode]` 上限，不能调高上限。脚本首行可选写 `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}`，执行成功时可通过 `store(key, value)` / `load(key)` 原子保存最多 1 MiB 的会话状态。
 
-当可用工具数量超过 `[tools].deferThreshold`（默认 `16`）时，首轮仅暴露核心工具与 `tool_search`，模型按需搜索并按字典序追加工具参数定义，被 Mode 隐藏的工具不可被搜索或激活。设为 `0` 可直接全量暴露工具。
+当可延迟工具（如 MCP 与自定义工具）数量超过 `[tools].deferThreshold`（默认 `16`）时，首轮仅暴露核心工具与 `tool_search`，模型按需搜索并按字典序追加工具参数定义，被 Mode 隐藏的工具不可被搜索或激活。设为 `0` 可直接全量暴露工具。
 
 `lsp` 工具提供 `goToDefinition`、`findReferences`、`goToImplementation`、`hover` 与 `diagnostics` 操作，输入与返回均使用 1-based 行列号。只能在可信用户配置的 `[lsp].servers` 中声明 stdio 语言服务器命令，项目层与本地层禁止声明可执行命令，Ligule 也不会自动从网络下载语言服务器。当可信工作区已有对应语言服务器处于运行态时，`edit` 与 `write` 会附带有界增量诊断（默认超时 `2000 ms`，最多 `20` 条），诊断超时或异常不会阻塞或回滚已成功的文件修改。
 
