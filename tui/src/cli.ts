@@ -880,6 +880,74 @@ if (invalidLanguage) {
       printFailure(fields.code ?? 'cli_policy_failed', fields.detail);
     }
   }
+} else if (command === 'exec-host') {
+  const subcommand = rest[0];
+  try {
+    const {
+      asExecHostHandle,
+      createContainerExecHost,
+      createExecHostRegistry,
+      createLocalExecHost,
+      createSshExecHost,
+      parseContainerExecHostConfigs,
+      parseSshExecHostConfigs,
+    } = await import('@ligule/core/exec-host.js');
+    const { loadConfigLayers } = await import('@ligule/core/tui.js');
+    const layers = await loadConfigLayers({ projectRoot: projectFlag ?? process.cwd(), flags });
+    const registry = createExecHostRegistry();
+    const localHost = await createLocalExecHost({ cwd: projectFlag ?? process.cwd() });
+    registry.register(localHost);
+    for (const sshCfg of parseSshExecHostConfigs(layers.user)) {
+      registry.register(createSshExecHost(sshCfg));
+    }
+    for (const containerCfg of parseContainerExecHostConfigs(layers.user)) {
+      registry.register(createContainerExecHost(containerCfg));
+    }
+    try {
+      if (subcommand === 'list') {
+        const list = registry.list();
+        if (jsonFlag) console.log(JSON.stringify(list, null, 2));
+        else {
+          for (const item of list) {
+            console.log(`${item.handle}\t${item.kind}\t${item.displayName}`);
+          }
+        }
+      } else if (subcommand === 'check') {
+        const handleArg = rest[1];
+        if (!handleArg) {
+          printFailure('cli_exec_host_handle_required', t('exec-host check 需要指定 <handle>', 'exec-host check requires <handle>'));
+        } else {
+          const startedAt = Date.now();
+          const targetHandle = asExecHostHandle(handleArg);
+          const caps = registry.capabilities(targetHandle);
+          const elapsedMs = Date.now() - startedAt;
+          const payload = {
+            handle: targetHandle,
+            protocol: `${caps.protocol.major}.${caps.protocol.minor}`,
+            platform: caps.platform,
+            runners: caps.sandbox.runners,
+            enforcement: caps.sandbox.enforcement,
+            capabilities: caps.capabilities,
+            elapsedMs,
+          };
+          if (jsonFlag) console.log(JSON.stringify(payload, null, 2));
+          else {
+            console.log(`${payload.handle}: protocol=${payload.protocol} platform=${payload.platform} enforcement=${payload.enforcement} runners=${payload.runners.join(',') || 'none'} elapsedMs=${payload.elapsedMs}`);
+          }
+        }
+      } else {
+        printFailure(
+          'cli_exec_host_subcommand_invalid',
+          t('exec-host 需要子命令：list 或 check <handle>', 'exec-host requires a subcommand: list or check <handle>'),
+        );
+      }
+    } finally {
+      await registry.dispose();
+    }
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_exec_host_failed', fields.detail);
+  }
 } else if (command === 'daemon') {
   const [subcommand] = rest;
   try {
@@ -1165,7 +1233,7 @@ if (invalidLanguage) {
     try { setLocale((await configSnapshot()).config); } catch { setLocale(undefined); }
   }
   console.log(t(`ligule ${pkg.version} - 开发版本，请勿用于正式环境。`, `ligule ${pkg.version} - development build; do not use in production.`));
-  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
+  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
