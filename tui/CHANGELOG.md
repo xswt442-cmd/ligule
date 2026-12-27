@@ -6,6 +6,8 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-27
+
 ### 简体中文
 
 **新增（实验性）**
