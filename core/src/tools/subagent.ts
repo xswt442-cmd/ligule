@@ -17,7 +17,8 @@ import { codemodeConfigOf } from '../codemode/config.js';
 import { lspConfigOf } from '../lsp/config.js';
 import type { LspService } from '../lsp/types.js';
 import { createCodeModePlugin } from './code-mode.js';
-import { createLspPlugin } from './lsp.js';
+import { createLspPlugin, collectPostEditDiagnostics } from './lsp.js';
+import { permissionDenial } from '../kernel/permission.js';
 import type { FileWriteQueue } from '../kernel/file-write-queue.js';
 import { createLoop, type LoopLimits, type LoopProgressEvent } from '../kernel/loop.js';
 import { createPromptAssembly } from '../kernel/prompt.js';
@@ -649,6 +650,7 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
       register(tool: unknown): () => void;
       manifest(): readonly { readonly name: string }[];
       selectable(): string[];
+      searchable?(): readonly { readonly name: string }[];
     }) {
       parentKernel = kernel;
       const subagentTool = {
@@ -736,6 +738,12 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           }
           const childPermission = prepared.permission;
           const parentTools = new Set(kernel.manifest().map(({ name }) => name));
+          if (prepared.preset !== undefined && prepared.resolvedMode !== undefined && prepared.resolvedMode.application.tools !== '*') {
+            const searchableNames = new Set((kernel.searchable?.() ?? kernel.selectable().map((name) => ({ name }))).map(({ name }) => name));
+            for (const toolName of prepared.resolvedMode.application.tools) {
+              if (searchableNames.has(toolName)) parentTools.add(toolName);
+            }
+          }
           if (lifecycle === undefined) releaseLocal();
           else lifecycle.onSlotAcquired?.();
           active += 1;
@@ -793,6 +801,16 @@ const { session, acceptance, steering } = beginChildRun({
                 ...(deps.createExecController === undefined ? {} : {
                   execController: () => deps.createExecController!(id, session),
                 }),
+                postEditDiagnostics: () => {
+                  const currentLspConfig = lspConfigOf(deps.config);
+                  if (deps.lspService === undefined || !deps.lspService.enabled || !currentLspConfig.enabled) return undefined;
+                  if (permissionDenial(childPermission, 'external') !== undefined) return undefined;
+                  return (input) => collectPostEditDiagnostics(deps.lspService!, {
+                    ...input,
+                    timeoutMs: currentLspConfig.postEditTimeoutMs,
+                    maxItems: currentLspConfig.maxDiagnosticsPerFile,
+                  });
+                },
               });
               // 派生执行继承父会话的插件工具，但不注册 `subagent`，从而禁止递归派生。
               const media = createMediaStore({ boundary: boundaryOf(deps.config),

@@ -14,11 +14,23 @@ export function marker(detail: string): string {
 }
 
 export function truncateUtf8(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+  const limit = Math.max(0, maxBytes);
+  if (Buffer.byteLength(text, 'utf8') <= limit) {
     return { text, truncated: false };
   }
+  if (limit === 0) {
+    return { text: '', truncated: true };
+  }
   const suffix = '\n...[truncated]';
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  if (limit < suffixBytes) {
+    let sliced = Buffer.from(text, 'utf8').subarray(0, limit).toString('utf8');
+    while (Buffer.byteLength(sliced, 'utf8') > limit) {
+      sliced = sliced.slice(0, -1);
+    }
+    return { text: sliced, truncated: true };
+  }
+  const budget = limit - suffixBytes;
   let sliced = Buffer.from(text, 'utf8').subarray(0, budget).toString('utf8');
   while (Buffer.byteLength(sliced, 'utf8') > budget) {
     sliced = sliced.slice(0, -1);

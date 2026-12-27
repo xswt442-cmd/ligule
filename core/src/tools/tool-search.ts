@@ -213,18 +213,23 @@ export function createToolSearchTool(deps: ToolSearchDeps): ToolDefinition {
       }
 
       const matchedNames = matches.map((item) => item.entry.name);
-      const newlyActivated = activate ? deps.state.activate(matchedNames) : [];
+      const pendingNames = activate
+        ? [...new Set(matchedNames.filter((name) => typeof name === 'string' && name !== '' && !deps.state.isActivated(name)))]
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        : [];
 
-      if (deps.session !== undefined && newlyActivated.length > 0) {
+      if (deps.session !== undefined && pendingNames.length > 0) {
         await deps.session.append({
           kind: 'toolSearchActivated',
           ignorable: true,
           query: args.query.trim(),
-          names: newlyActivated,
-          totalActivated: deps.state.list().length,
+          names: pendingNames,
+          totalActivated: deps.state.list().length + pendingNames.length,
           at: new Date().toISOString(),
         });
       }
+
+      const newlyActivated = pendingNames.length > 0 ? deps.state.activate(pendingNames) : [];
 
       const newlySet = new Set(newlyActivated);
       const lines = matches.map(({ entry }) => {

@@ -109,6 +109,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const EXECUTION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/u;
+const CALL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/u;
 const ERROR_CODE = /^[a-z][a-z0-9_]{0,79}$/u;
 const EXECUTION_LOG_NAME = /^execution-[0-9a-f-]{36}\.log\.json$/u;
 const EXECUTION_STATES = ['accepted', 'started', 'exited', 'cancelled', 'failed'] as const;
@@ -121,7 +122,7 @@ export function checkedExecution(event: SessionEvent): ExportExecution | undefin
   if (!(EXECUTION_STATES as readonly string[]).includes(state)) return undefined;
   if (typeof event.executionId !== 'string' || !EXECUTION_ID.test(event.executionId)) return undefined;
   if (typeof event.runId !== 'string' || !EXECUTION_ID.test(event.runId)) return undefined;
-  if (typeof event.callId !== 'string' || !EXECUTION_ID.test(event.callId)) return undefined;
+  if (typeof event.callId !== 'string' || !CALL_ID.test(event.callId)) return undefined;
   const startedAt = typeof event.startedAt === 'string' ? event.startedAt : event.acceptedAt;
   if (typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return undefined;
   const terminal = TERMINAL_STATES.includes(state);
@@ -343,6 +344,48 @@ export function exportMarkdown(
       runCodeCallIds.add(record.callId);
     }
   }
+  const fallbackNestedStats = new Map<string, { total: number; tools: Map<string, { calls: number; ok: number; failed: number }> }>();
+  for (const record of events) {
+    if (record.kind !== 'tool' || typeof record.parentCallId !== 'string' || !runCodeCallIds.has(record.parentCallId)) {
+      continue;
+    }
+    let parentStats = fallbackNestedStats.get(record.parentCallId);
+    if (parentStats === undefined) {
+      parentStats = { total: 0, tools: new Map() };
+      fallbackNestedStats.set(record.parentCallId, parentStats);
+    }
+    parentStats.total += 1;
+    const toolName = record.tool ?? 'unknown';
+    let entry = parentStats.tools.get(toolName);
+    if (entry === undefined) {
+      entry = { calls: 0, ok: 0, failed: 0 };
+      parentStats.tools.set(toolName, entry);
+    }
+    entry.calls += 1;
+    if (record.result?.failed === true) entry.failed += 1;
+    else entry.ok += 1;
+  }
+  const pushFileChanges = (changes: readonly FileChangeFact[] | undefined): void => {
+    for (const change of changes ?? []) {
+      lines.push(`- 文件变化：${change.operation} ${change.path}（${change.outcome}）`);
+      lines.push(`- 前版本：${change.beforeVersion ?? '未知'}；预期后版本：${change.expectedAfterVersion ?? '未知'}；采样后版本：${change.observedAfterVersion ?? '未知'}`);
+      lines.push(`- 基线：${change.baselineStatus}${change.baselineReason === undefined ? '' : `（${change.baselineReason}）`}`
+        + `；写后采样：${change.observedStatus}${change.observedReason === undefined ? '' : `（${change.observedReason}）`}`);
+      lines.push(`- 相对基线变化：${change.changedFromBaseline === null ? '未知' : change.changedFromBaseline ? '有变化' : '未变化'}`);
+      if (change.baselineRef !== undefined) {
+        if (evidence === undefined) {
+          lines.push(`- Session 私有基线引用：${change.baselineRef.bytes} 字节，SHA-256 ${change.baselineRef.sha256}；内容未嵌入这份导出。`);
+        } else {
+          // 有证据通道时按同一访问规则给出有界正文，读不到就写明原因，不再统一写成“未嵌入”。
+          lines.push(`- Session 私有基线引用：${change.baselineRef.bytes} 字节，SHA-256 ${change.baselineRef.sha256}。`);
+          lines.push(...excerptLines('基线正文', 'baseline', evidence.baselines?.get(change.baselineRef.name)));
+        }
+      } else if (change.baselineStatus !== 'available') {
+        lines.push('- 基线正文未保存；本项仅包含可观察的版本和状态。');
+      }
+      lines.push('');
+    }
+  };
   for (const record of events) {
     if (record.kind === 'user') lines.push(`## 第 ${record.seq} 条 · 你说`, '', record.raw ?? record.text ?? '', '');
     else if (record.kind === 'reasoning') lines.push(`## 第 ${record.seq} 条 · 推理`, '', record.text ?? '', '');
@@ -354,43 +397,40 @@ export function exportMarkdown(
       }
     } else if (record.kind === 'tool') {
       if (typeof record.parentCallId === 'string' && runCodeCallIds.has(record.parentCallId)) {
+        if ((record.fileChanges?.length ?? 0) > 0) {
+          lines.push(`### 第 ${record.seq} 条 · ${record.tool} 的文件变化（来自 run_code）`, '');
+          pushFileChanges(record.fileChanges);
+        }
         continue;
       }
       lines.push(`### 第 ${record.seq} 条 · ${record.tool} 的结果`);
       if (record.result?.failed === true) lines.push(`（这一次没做成）${record.result.code === undefined ? '' : ` ${record.result.code}`}`);
       lines.push('', resultBody(record), '');
-      if (record.tool === 'run_code' && isRecord(record.result?.content) && isRecord(record.result.content.callsSummary)) {
-        const summary = record.result.content.callsSummary;
-        const totalCalls = typeof summary.totalCalls === 'number' ? summary.totalCalls : 0;
-        const durationMs = typeof summary.durationMs === 'number' ? summary.durationMs : 0;
-        lines.push(`- 嵌套调用摘要：共 ${totalCalls} 次，耗时 ${durationMs} ms`);
-        if (Array.isArray(summary.tools)) {
-          for (const item of summary.tools) {
-            if (!isRecord(item) || typeof item.tool !== 'string') continue;
-            lines.push(`  - ${item.tool}：${String(item.calls ?? 0)} 次（成功 ${String(item.ok ?? 0)}，失败 ${String(item.failed ?? 0)}，拒绝 ${String(item.denied ?? 0)}）`);
+      if (record.tool === 'run_code') {
+        if (isRecord(record.result?.content) && isRecord(record.result.content.callsSummary)) {
+          const summary = record.result.content.callsSummary;
+          const totalCalls = typeof summary.totalCalls === 'number' ? summary.totalCalls : 0;
+          const durationMs = typeof summary.durationMs === 'number' ? summary.durationMs : 0;
+          lines.push(`- 嵌套调用摘要：共 ${totalCalls} 次，耗时 ${durationMs} ms`);
+          if (Array.isArray(summary.tools)) {
+            for (const item of summary.tools) {
+              if (!isRecord(item) || typeof item.tool !== 'string') continue;
+              lines.push(`  - ${item.tool}：${String(item.calls ?? 0)} 次（成功 ${String(item.ok ?? 0)}，失败 ${String(item.failed ?? 0)}，拒绝 ${String(item.denied ?? 0)}）`);
+            }
+          }
+          lines.push('');
+        } else if (typeof record.callId === 'string') {
+          const fallback = fallbackNestedStats.get(record.callId);
+          if (fallback !== undefined && fallback.total > 0) {
+            lines.push(`- 嵌套调用摘要：共 ${fallback.total} 次`);
+            for (const [toolName, stat] of [...fallback.tools.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+              lines.push(`  - ${toolName}：${stat.calls} 次（成功 ${stat.ok}，失败 ${stat.failed}）`);
+            }
+            lines.push('');
           }
         }
-        lines.push('');
       }
-      for (const change of record.fileChanges ?? []) {
-        lines.push(`- 文件变化：${change.operation} ${change.path}（${change.outcome}）`);
-        lines.push(`- 前版本：${change.beforeVersion ?? '未知'}；预期后版本：${change.expectedAfterVersion ?? '未知'}；采样后版本：${change.observedAfterVersion ?? '未知'}`);
-        lines.push(`- 基线：${change.baselineStatus}${change.baselineReason === undefined ? '' : `（${change.baselineReason}）`}`
-          + `；写后采样：${change.observedStatus}${change.observedReason === undefined ? '' : `（${change.observedReason}）`}`);
-        lines.push(`- 相对基线变化：${change.changedFromBaseline === null ? '未知' : change.changedFromBaseline ? '有变化' : '未变化'}`);
-        if (change.baselineRef !== undefined) {
-          if (evidence === undefined) {
-            lines.push(`- Session 私有基线引用：${change.baselineRef.bytes} 字节，SHA-256 ${change.baselineRef.sha256}；内容未嵌入这份导出。`);
-          } else {
-            // 有证据通道时按同一访问规则给出有界正文，读不到就写明原因，不再统一写成“未嵌入”。
-            lines.push(`- Session 私有基线引用：${change.baselineRef.bytes} 字节，SHA-256 ${change.baselineRef.sha256}。`);
-            lines.push(...excerptLines('基线正文', 'baseline', evidence.baselines?.get(change.baselineRef.name)));
-          }
-        } else if (change.baselineStatus !== 'available') {
-          lines.push('- 基线正文未保存；本项仅包含可观察的版本和状态。');
-        }
-        lines.push('');
-      }
+      pushFileChanges(record.fileChanges);
       for (const image of record.result?.images ?? []) lines.push(...imageMarkdown(image, imageUrls));
     } else if (record.kind === 'execution') {
       // 记录损坏或形状不认识时同样留一段说明，绝不静默丢掉一条执行事实。
