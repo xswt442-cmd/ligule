@@ -63,30 +63,43 @@ describe('frontend ClientTransport adapters', () => {
     assert.equal(transport.capabilities.nativeFileDialog, false);
     assert.equal(transport.capabilities.nativeNotifications, false);
 
-    sockets[0].open();
-    assert.ok(states.includes('connected'));
+    try {
+      sockets[0].open();
+      assert.ok(states.includes('connected'));
 
-    const reqPromise = transport.request('session.list', { limit: 10 });
-    const outgoing = JSON.parse(sockets[0].sent[0]);
-    assert.equal(outgoing.method, 'session.list');
-    sockets[0].receiveJson({ id: outgoing.id, result: { sessions: ['s1'] } });
-    assert.deepEqual(await reqPromise, { sessions: ['s1'] });
+      const reqPromise = transport.request('session.list', { limit: 10 });
+      const outgoing = JSON.parse(sockets[0].sent[0]);
+      assert.equal(outgoing.method, 'session.list');
+      sockets[0].receiveJson({ id: outgoing.id, result: { sessions: ['s1'] } });
+      assert.deepEqual(await reqPromise, { sessions: ['s1'] });
 
-    sockets[0].receiveJson({ notify: 'session.event', sessionId: 'sess-1', cursor: 42 });
-    assert.equal(notifications.length, 1);
-    assert.equal(notifications[0].notify, 'session.event');
+      sockets[0].receiveJson({ notify: 'session.event', sessionId: 'sess-1', cursor: 42 });
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0].notify, 'session.event');
 
-    // Simulate disconnect and reconnect
-    sockets[0].close();
-    await new Promise((r) => setTimeout(r, 35));
-    assert.ok(sockets.length >= 2);
-    sockets[1].open();
+      // Simulate disconnect and reconnect
+      sockets[0].close();
+      // Outbound request while disconnected must fail immediately instead of replaying as a ghost.
+      await assert.rejects(
+        () => transport.request('run.submit', { text: 'should-not-replay' }),
+        /ws_disconnected/,
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      assert.ok(sockets.length >= 2);
+      sockets[1].open();
 
-    const replayMessages = sockets[1].sent.map((raw) => JSON.parse(raw));
-    assert.equal(replayMessages.some((m) => m.type === 'session.attach' && m.sessionId === 'sess-1'), true);
-    assert.equal(replayMessages.some((m) => m.type === 'session.replay' && m.cursor === 42), true);
-
-    transport.close();
+      const replayMessages = sockets[1].sent.map((raw) => JSON.parse(raw));
+      assert.equal(
+        replayMessages.some(
+          (m) => typeof m.id === 'string' && m.method === 'session.attach' && m.params?.sessionId === 'sess-1' && m.params?.afterCursor === 42,
+        ),
+        true,
+      );
+      assert.equal(replayMessages.some((m) => m.method === 'run.submit'), false);
+      assert.equal(replayMessages.some((m) => m.type === 'session.replay'), false);
+    } finally {
+      transport.close();
+    }
   });
 
   it('ipc-transport wraps window.liguleDesktop with full native capabilities', async () => {

@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { request as httpRequest } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -107,6 +108,9 @@ describe('Ligule Web gateway', () => {
       const unauth = await httpGet(server.port, '/api/health');
       assert.equal(unauth.status, 401);
 
+      const unauthStatic = await httpGet(server.port, '/');
+      assert.equal(unauthStatic.status, 401);
+
       const badHost = await httpGet(server.port, '/api/health', { Host: 'evil.example:9999' });
       assert.equal(badHost.status, 403);
 
@@ -119,6 +123,9 @@ describe('Ligule Web gateway', () => {
       const badToken = await httpGet(server.port, '/auth?token=wrong-token');
       assert.equal(badToken.status, 401);
 
+      const headerToken = await httpGet(server.port, '/api/health', { 'x-ligule-token': server.launchToken });
+      assert.equal(headerToken.status, 401);
+
       const authRes = await httpGet(server.port, `/auth?token=${encodeURIComponent(server.launchToken)}`);
       assert.equal(authRes.status, 303);
       assert.equal(authRes.headers.location, '/');
@@ -127,16 +134,53 @@ describe('Ligule Web gateway', () => {
       assert.ok(setCookie.includes('HttpOnly'));
       assert.ok(setCookie.includes('SameSite=Strict'));
 
+      const reusedToken = await httpGet(server.port, `/auth?token=${encodeURIComponent(server.launchToken)}`);
+      assert.equal(reusedToken.status, 401);
+      assert.match(reusedToken.body, /web_token_used/);
+
       const cookiePair = setCookie.split(';')[0]!;
+      const badHealthOrigin = await httpGet(server.port, '/api/health', { Cookie: cookiePair, Origin: 'http://evil.example' });
+      assert.equal(badHealthOrigin.status, 403);
+
       const authed = await httpGet(server.port, '/api/health', { Cookie: cookiePair });
       assert.equal(authed.status, 200);
       assert.deepEqual(JSON.parse(authed.body), { ok: true, clientKind: 'web' });
       assert.equal(authed.headers['x-content-type-options'], 'nosniff');
       assert.equal(authed.headers['referrer-policy'], 'no-referrer');
 
-      const spa = await httpGet(server.port, '/sessions/abc');
+      const spa = await httpGet(server.port, '/sessions/abc', { Cookie: cookiePair });
       assert.equal(spa.status, 200);
       assert.match(spa.body, /ligule-spa/);
+
+      // Malformed upgrade URL must return 400 without crashing the server.
+      const malformedStatus = await new Promise<number>((resolve, reject) => {
+        const socket = netConnect({ host: '127.0.0.1', port: server.port }, () => {
+          socket.write(
+            `GET http://[invalid HTTP/1.1\r\n`
+            + `Host: 127.0.0.1:${server.port}\r\n`
+            + `Upgrade: websocket\r\n`
+            + `Connection: Upgrade\r\n`
+            + `Origin: http://127.0.0.1:${server.port}\r\n`
+            + `Sec-WebSocket-Version: 13\r\n`
+            + `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\n`
+            + `Cookie: ${cookiePair}\r\n\r\n`,
+          );
+        });
+        let raw = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk) => {
+          raw += chunk;
+          const match = raw.match(/^HTTP\/1\.1 (\d{3})/);
+          if (match) {
+            socket.destroy();
+            resolve(Number(match[1]));
+          }
+        });
+        socket.on('error', reject);
+      });
+      assert.equal(malformedStatus, 400);
+      const stillAlive = await httpGet(server.port, '/api/health', { Cookie: cookiePair });
+      assert.equal(stillAlive.status, 200);
     } finally {
       await server.close();
     }
@@ -238,6 +282,7 @@ describe('Ligule Web gateway', () => {
         req.on('upgrade', (_res, socket) => {
           socket.on('error', () => resolve(true));
           socket.on('close', () => resolve(true));
+          socket.resume();
           const tooBig = JSON.stringify({ type: 'huge', pad: 'a'.repeat(WEB_WS_MAX_FRAME_BYTES + 64) });
           socket.write(encodeMaskedClientText(tooBig));
         });

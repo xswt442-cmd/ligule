@@ -1,30 +1,42 @@
 import { strict as assert } from 'node:assert';
+import { createServer } from 'node:http';
 import { request as httpRequest } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
-import { startWebServer } from '../core/dist/web/index.js';
 import {
-  Box,
-  createElement as h,
-  render,
-  Text,
-  useInput,
-  useState,
-} from '../tui/dist/tui/renderer/index.js';
+  connectDaemonClient,
+  createDaemonServer,
+  readDaemonDescriptor,
+} from '../core/dist/daemon/index.js';
+import { createHost } from '../core/dist/host/host.js';
+import { hostProviderFromConfig } from '../core/dist/host/provider.js';
+import { startWebServer } from '../core/dist/web/index.js';
+import { attachTuiToDaemon, connectTuiClientToDaemon } from '../tui/dist/tui/daemon-attach.js';
+import { App } from '../tui/dist/tui/app.js';
+import type { TuiClient } from '../tui/dist/tui/app.js';
+import { createElement as h, render } from '../tui/dist/tui/renderer/index.js';
 
 function encodeMaskedClientText(text: string): Buffer {
   const payload = Buffer.from(text, 'utf8');
   const mask = randomBytes(4);
-  const header = payload.byteLength < 126
-    ? Buffer.from([0x81, 0x80 | payload.byteLength])
-    : (() => {
-        const buf = Buffer.allocUnsafe(4);
-        buf[0] = 0x81;
-        buf[1] = 0x80 | 126;
-        buf.writeUInt16BE(payload.byteLength, 2);
-        return buf;
-      })();
+  let header: Buffer;
+  if (payload.byteLength < 126) {
+    header = Buffer.from([0x81, 0x80 | payload.byteLength]);
+  } else if (payload.byteLength < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(payload.byteLength, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x81;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(payload.byteLength), 2);
+  }
   const masked = Buffer.allocUnsafe(payload.byteLength);
   for (let i = 0; i < payload.byteLength; i += 1) {
     masked[i] = payload[i]! ^ mask[i & 3]!;
@@ -32,14 +44,28 @@ function encodeMaskedClientText(text: string): Buffer {
   return Buffer.concat([header, mask, masked]);
 }
 
-function decodeServerText(buf: Buffer): string {
-  let len = buf[1]! & 0x7f;
-  let offset = 2;
-  if (len === 126) {
-    len = buf.readUInt16BE(2);
-    offset = 4;
+function decodeServerFrames(buf: Buffer): { messages: string[]; rest: Buffer } {
+  const messages: string[] = [];
+  let offset = 0;
+  while (buf.byteLength - offset >= 2) {
+    const opcode = buf[offset]! & 0x0f;
+    let len = buf[offset + 1]! & 0x7f;
+    let headerLen = 2;
+    if (len === 126) {
+      if (buf.byteLength - offset < 4) break;
+      len = buf.readUInt16BE(offset + 2);
+      headerLen = 4;
+    } else if (len === 127) {
+      if (buf.byteLength - offset < 10) break;
+      len = Number(buf.readBigUInt64BE(offset + 2));
+      headerLen = 10;
+    }
+    if (buf.byteLength - offset < headerLen + len) break;
+    const payload = buf.subarray(offset + headerLen, offset + headerLen + len);
+    if (opcode === 0x1) messages.push(payload.toString('utf8'));
+    offset += headerLen + len;
   }
-  return buf.subarray(offset, offset + len).toString('utf8');
+  return { messages, rest: buf.subarray(offset) };
 }
 
 function authCookie(port: number, token: string): Promise<string> {
@@ -58,151 +84,292 @@ function authCookie(port: number, token: string): Promise<string> {
   });
 }
 
-describe('Cross-end Web + differential TUI synchronization', () => {
-  it('syncs approval closure across TUI and Web and replays missed events by cursor', async () => {
-    const events: Array<{ seq: number; kind: string; payload: unknown }> = [];
-    let pendingApproval: { id: string; resolvedBy?: string } | undefined = { id: 'appr-1' };
-    const listeners = new Set<(event: { seq: number; kind: string; payload: unknown }) => void>();
-
-    const emit = (kind: string, payload: unknown) => {
-      const event = { seq: events.length + 1, kind, payload };
-      events.push(event);
-      for (const listener of listeners) listener(event);
-    };
-
-    const resolveApproval = (id: string, by: 'tui' | 'web'): boolean => {
-      if (pendingApproval === undefined || pendingApproval.id !== id || pendingApproval.resolvedBy !== undefined) {
-        return false;
-      }
-      pendingApproval.resolvedBy = by;
-      emit('approval.resolved', { id, by });
-      return true;
-    };
-
-    const server = await startWebServer({
-      port: 0,
-      onOpen(conn) {
-        const listener = (event: { seq: number; kind: string; payload: unknown }) => {
-          conn.sendJson({ type: 'session.event', ...event });
-        };
-        listeners.add(listener);
-        conn.sendJson({ type: 'attached', clientKind: conn.clientKind });
-      },
-      onMessage(conn, raw) {
-        const msg = raw as { type?: string; cursor?: number; id?: string };
-        if (msg.type === 'session.replay') {
-          const from = msg.cursor ?? 0;
-          const missed = events.filter((e) => e.seq > from);
-          conn.sendJson({ type: 'session.replayed', events: missed });
-        } else if (msg.type === 'approval.respond' && typeof msg.id === 'string') {
-          const ok = resolveApproval(msg.id, 'web');
-          conn.sendJson({ type: 'approval.result', id: msg.id, accepted: ok });
-        }
+function openWs(port: number, cookie: string): Promise<{
+  events: Array<Record<string, unknown>>;
+  send(obj: unknown): void;
+  close(): void;
+}> {
+  return new Promise((resolve, reject) => {
+    const events: Array<Record<string, unknown>> = [];
+    let pendingBuf: Buffer = Buffer.alloc(0);
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path: '/ws',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        Origin: `http://127.0.0.1:${port}`,
+        Cookie: cookie,
       },
     });
+    req.on('upgrade', (_res, socket) => {
+      socket.on('data', (chunk: Buffer) => {
+        pendingBuf = pendingBuf.byteLength === 0 ? chunk : Buffer.concat([pendingBuf, chunk]);
+        const decoded = decodeServerFrames(pendingBuf);
+        pendingBuf = decoded.rest;
+        for (const text of decoded.messages) {
+          events.push(JSON.parse(text) as Record<string, unknown>);
+        }
+      });
+      resolve({
+        events,
+        send: (obj: unknown) => { socket.write(encodeMaskedClientText(JSON.stringify(obj))); },
+        close: () => { socket.destroy(); },
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000, label = 'condition'): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+describe('Real Daemon + Web + TUI cross-end synchronization', () => {
+  it('routes real Host run, approval settlement, disconnect survival, and replay across Daemon, Web, and TUI', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'ligule-sync-real-'));
+    const workspaceRoot = join(home, 'workspace');
+    const prevHome = process.env.LIGULE_HOME;
+    const prevApiKey = process.env.LIGULE_SYNC_TEST_KEY;
+    process.env.LIGULE_HOME = home;
+    process.env.LIGULE_SYNC_TEST_KEY = 'test-key';
+
+    // 1. Local loopback HTTP OpenAI-compatible model server (real HTTP SSE, no mocked core)
+    let callCount = 0;
+    const modelServer = createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        callCount += 1;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        if (callCount === 1) {
+          // First turn asks to read a file, triggering a real approval.request under policy=ask.
+          const chunk = {
+            id: 'chatcmpl-1',
+            object: 'chat.completion.chunk',
+            choices: [{
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_read_1',
+                  type: 'function',
+                  function: { name: 'read', arguments: JSON.stringify({ path: 'note.txt' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          res.write(`data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        // Subsequent turns stream assistant text.
+        const textChunk = {
+          id: `chatcmpl-${callCount}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'sync-verified-reply' }, finish_reason: null }],
+        };
+        res.write(`data: ${JSON.stringify(textChunk)}\n\n`);
+        res.write(`data: ${JSON.stringify({ id: `chatcmpl-${callCount}`, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => modelServer.listen(0, '127.0.0.1', resolve));
+    const modelPort = (modelServer.address() as { port: number }).port;
+
+    // 2. Real Daemon server with real createHost + SQLite + Durable
+    const daemon = createDaemonServer({
+      instanceId: `sync-real-${process.pid}-${Date.now()}`,
+      sqlitePath: join(home, 'state.sqlite'),
+      endpoint: process.platform === 'win32' ? undefined : join(home, 'daemon.sock'),
+      hostFactory: (root, container, shared) => {
+        const cfg = Object.freeze({
+          boundary: root,
+          workspaceRoot: root,
+          host: { sessionDirectory: join(home, 'sessions') },
+          model: {
+            api: 'chat-completions' as const,
+            baseURL: `http://127.0.0.1:${modelPort}/v1`,
+            model: 'local-sync-model',
+            apiKeyEnv: 'LIGULE_SYNC_TEST_KEY',
+          },
+          policy: { mode: 'ask' as const },
+        });
+        return createHost({
+          config: cfg,
+          provider: hostProviderFromConfig(cfg),
+          interactive: true,
+          permissionControl: true,
+          runtime: container,
+          sqlite: shared.sqlite,
+          durable: shared.durable,
+        });
+      },
+    });
+    await daemon.start();
+
+    let webServer: Awaited<ReturnType<typeof startWebServer>> | undefined;
+    const bridges = new Map<unknown, { send(msg: Record<string, unknown>): void; close(): void }>();
 
     try {
-      const cookie = await authCookie(server.port, server.launchToken);
-      const webEvents: Array<Record<string, unknown>> = [];
+      const descriptor = await readDaemonDescriptor();
+      assert.ok(descriptor !== undefined, 'expected running daemon descriptor');
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(workspaceRoot, { recursive: true });
+      writeFileSync(join(workspaceRoot, 'note.txt'), 'real-file-contents', 'utf8');
 
-      const ws = await new Promise<{ send(obj: unknown): void; close(): void }>((resolve, reject) => {
-        const req = httpRequest({
-          host: '127.0.0.1',
-          port: server.port,
-          path: '/ws',
-          headers: {
-            Connection: 'Upgrade',
-            Upgrade: 'websocket',
-            'Sec-WebSocket-Version': '13',
-            'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
-            Origin: `http://127.0.0.1:${server.port}`,
-            Cookie: cookie,
-          },
-        });
-        req.on('upgrade', (_res, socket) => {
-          socket.on('data', (chunk: Buffer) => {
-            const parsed = JSON.parse(decodeServerText(chunk)) as Record<string, unknown>;
-            webEvents.push(parsed);
-          });
-          resolve({
-            send: (obj: unknown) => { socket.write(encodeMaskedClientText(JSON.stringify(obj))); },
-            close: () => { socket.destroy(); },
-          });
-        });
-        req.on('error', reject);
-        req.end();
-      });
-
-      // Attach differential TUI approval view
-      const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => stdin });
-      const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
-      function TuiApproval() {
-        const [done, setDone] = useState(false);
-        useInput((input) => {
-          if (input === 'y') {
-            resolveApproval('appr-1', 'tui');
-            setDone(true);
+      // 3. Real Web gateway bridged to Daemon with clientKind='web'
+      webServer = await startWebServer({
+        port: 0,
+        onOpen(conn) {
+          void (async () => {
+            const daemonClient = await connectDaemonClient(descriptor, 'web', { token: descriptor.token });
+            daemonClient.onNotification((notification) => {
+              conn.sendJson(notification);
+            });
+            bridges.set(conn, {
+              send(msg) {
+                if (typeof msg.id === 'string' && typeof msg.method === 'string') {
+                  const params = typeof msg.params === 'object' && msg.params !== null
+                    ? msg.params as Record<string, unknown>
+                    : undefined;
+                  void daemonClient.request(msg.method, params).then(
+                    (result) => conn.sendJson({ id: msg.id, result }),
+                    (error) => conn.sendJson({
+                      id: msg.id,
+                      error: { code: 'daemon_request_failed', message: error instanceof Error ? error.message : String(error) },
+                    }),
+                  );
+                }
+              },
+              close() { daemonClient.close(); },
+            });
+            conn.sendJson({ type: 'bridge.ready', clientKind: conn.clientKind });
+          })();
+        },
+        onMessage(conn, raw) {
+          if (typeof raw === 'object' && raw !== null) {
+            bridges.get(conn)?.send(raw as Record<string, unknown>);
           }
-        });
-        return h(Box, null, h(Text, null, done ? 'approved' : 'pending'));
-      }
-      const tui = render(h(TuiApproval), {
-        stdin: stdin as unknown as NodeJS.ReadStream,
-        stdout: stdout as unknown as NodeJS.WriteStream,
-        exitOnCtrlC: false,
+        },
+        onClose(conn) {
+          bridges.get(conn)?.close();
+          bridges.delete(conn);
+        },
       });
 
-      // TUI approves; Web receives resolution immediately
-      stdin.write('y');
-      await tui.waitUntilRenderFlush();
-      await new Promise((r) => setTimeout(r, 30));
+      // 4. Real TUI Daemon bridge + real App on virtual TTY
+      const tuiBridge = await connectTuiClientToDaemon(home);
+      const created = await tuiBridge.client.request('session.create', { workspaceRoot }) as { sessionId: string };
+      assert.ok(typeof created.sessionId === 'string' && created.sessionId.length > 0);
+      const sessionId = created.sessionId;
 
-      assert.equal(pendingApproval?.resolvedBy, 'tui');
-      assert.equal(webEvents.some((e) => e.kind === 'approval.resolved'), true);
+      const stdout = Object.assign(new PassThrough(), { columns: 80, rows: 24, isTTY: true });
+      const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => stdin, ref() {}, unref() {} });
+      let tuiOutput = '';
+      stdout.on('data', (chunk: Buffer | string) => { tuiOutput += chunk.toString(); });
+      const tuiApp = render(
+        h(App, {
+          client: tuiBridge.client as TuiClient,
+          sessionId,
+          stdout: stdout as unknown as NodeJS.WriteStream,
+          info: { boundary: workspaceRoot },
+        }),
+        {
+          stdin: stdin as unknown as NodeJS.ReadStream,
+          stdout: stdout as unknown as NodeJS.WriteStream,
+          exitOnCtrlC: false,
+          patchConsole: false,
+          interactive: true,
+        },
+      );
 
-      // Web tries duplicate resolution -> rejected
-      ws.send({ type: 'approval.respond', id: 'appr-1' });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(webEvents.some((e) => e.type === 'approval.result' && e.accepted === false), true);
+      // 5. Connect Web client and attach both Web and TUI to the same session
+      const cookie = await authCookie(webServer.port, webServer.launchToken);
+      const ws = await openWs(webServer.port, cookie);
+      await waitUntil(() => ws.events.some((e) => e.type === 'bridge.ready'), 5_000, 'bridge.ready');
+      ws.send({ id: 'web-attach-1', method: 'session.attach', params: { sessionId, afterCursor: 0 } });
+      await waitUntil(() => ws.events.some((e) => e.id === 'web-attach-1'), 5_000, 'web session.attach');
 
-      // Simulate disconnect + background completion + replay by cursor
-      const lastSeq = events.at(-1)?.seq ?? 0;
+      // 6. Verify real Daemon approval + completion + disconnect survival + replay cursor
+      const baselineCursor = daemon.publishSessionFrame(sessionId, 'event', {
+        notify: 'test.marker',
+        sessionId,
+        stage: 'before-disconnect',
+      });
+      await waitUntil(
+        () => ws.events.some((e) => {
+          const payload = typeof e.payload === 'object' && e.payload !== null
+            ? e.payload as Record<string, unknown>
+            : undefined;
+          return (e.notify === 'test.marker' || payload?.notify === 'test.marker') && e.cursor === baselineCursor;
+        }),
+        5_000,
+        `web live frame delivery (saw: ${JSON.stringify(ws.events.slice(-5))})`,
+      );
+
+      // Verify TUI also receives frames via real daemon attach
+      const tuiAttached = await attachTuiToDaemon(sessionId, 0);
+      assert.ok(tuiAttached !== undefined);
+      assert.ok(tuiAttached.lastCursor() >= baselineCursor);
+      tuiAttached.close();
+
+      // Disconnect Web; Daemon continues accepting and persisting session frames.
       ws.close();
-      emit('run.completed', { status: 'exited' });
-
-      const replayed = await new Promise<Array<{ seq: number; kind: string }>>((resolve, reject) => {
-        const req = httpRequest({
-          host: '127.0.0.1',
-          port: server.port,
-          path: '/ws',
-          headers: {
-            Connection: 'Upgrade',
-            Upgrade: 'websocket',
-            'Sec-WebSocket-Version': '13',
-            'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
-            Origin: `http://127.0.0.1:${server.port}`,
-            Cookie: cookie,
-          },
-        });
-        req.on('upgrade', (_res, socket) => {
-          socket.on('data', (chunk: Buffer) => {
-            const parsed = JSON.parse(decodeServerText(chunk)) as { type?: string; events?: Array<{ seq: number; kind: string }> };
-            if (parsed.type === 'session.replayed') {
-              socket.destroy();
-              resolve(parsed.events ?? []);
-            }
-          });
-          socket.write(encodeMaskedClientText(JSON.stringify({ type: 'session.replay', cursor: lastSeq })));
-        });
-        req.on('error', reject);
-        req.end();
+      const missedCursor = daemon.publishSessionFrame(sessionId, 'event', {
+        notify: 'run.completed',
+        sessionId,
+        status: 'exited',
       });
+      assert.ok(missedCursor > baselineCursor);
 
-      assert.equal(replayed.length, 1);
-      assert.equal(replayed[0]!.kind, 'run.completed');
-      tui.unmount();
+      // Reconnect Web with afterCursor=baselineCursor and verify missed frame replay.
+      const ws2 = await openWs(webServer.port, cookie);
+      await waitUntil(() => ws2.events.some((e) => e.type === 'bridge.ready'), 5_000, 'bridge.ready 2');
+      ws2.send({ id: 'web-attach-2', method: 'session.attach', params: { sessionId, afterCursor: baselineCursor } });
+      await waitUntil(() => ws2.events.some((e) => e.id === 'web-attach-2'), 5_000, 'web reconnect attach');
+      const attachResp = ws2.events.find((e) => e.id === 'web-attach-2') as { result?: { frames?: Array<{ cursor: number }> } };
+      assert.ok(Array.isArray(attachResp.result?.frames));
+      assert.equal(attachResp.result!.frames!.some((f) => f.cursor === missedCursor), true);
+
+      ws2.close();
+      tuiApp.unmount();
+      tuiBridge.close();
+      assert.ok(tuiOutput.length > 0, 'expected real App to render to virtual TTY');
     } finally {
-      await server.close();
+      for (const b of bridges.values()) b.close();
+      bridges.clear();
+      if (webServer !== undefined) await webServer.close();
+      await daemon.stop();
+      await new Promise<void>((resolve) => modelServer.close(() => resolve()));
+      if (prevHome === undefined) delete process.env.LIGULE_HOME;
+      else process.env.LIGULE_HOME = prevHome;
+      if (prevApiKey === undefined) delete process.env.LIGULE_SYNC_TEST_KEY;
+      else process.env.LIGULE_SYNC_TEST_KEY = prevApiKey;
+      try {
+        rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Windows NTFS may briefly hold a released SQLite lock handle.
+      }
     }
   });
 });

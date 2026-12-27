@@ -332,6 +332,59 @@ export async function verifyDependencyFixtures({ repositoryRoot, config, tempRoo
     ], fixtureRoot);
     assertStatus(modelDaemon, 1, 'model_daemon_negative_fixture', 'model-no-host-or-daemon-imports');
 
+    // v0.1.8 layered boundary fixtures: capability -> exec-host/web, exec-host -> host/daemon/web, web -> client/electron
+    await writeFixture(fixtureRoot, 'core/src/exec-host/eh.ts', 'export const eh = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/web/gw.ts', 'export const gw = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-exec-host.ts', "import { eh } from '../exec-host/eh.js';\nexport const x = eh;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-exec-host.ts'], fixtureRoot),
+      1,
+      'capability_to_exec_host_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-web.ts', "import { gw } from '../web/gw.js';\nexport const x = gw;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-web.ts'], fixtureRoot),
+      1,
+      'capability_to_web_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/exec-host/leak-host.ts', "import { createHost } from '../host/host.js';\nexport const h = createHost;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/exec-host/leak-host.ts'], fixtureRoot),
+      2,
+      'exec_host_to_host_negative_fixture',
+      'exec-host-no-host-daemon-web-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/exec-host/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const s = srv;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/exec-host/leak-daemon.ts'], fixtureRoot),
+      1,
+      'exec_host_to_daemon_negative_fixture',
+      'exec-host-no-host-daemon-web-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/exec-host/leak-web.ts', "import { gw } from '../web/gw.js';\nexport const w = gw;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/exec-host/leak-web.ts'], fixtureRoot),
+      1,
+      'exec_host_to_web_negative_fixture',
+      'exec-host-no-host-daemon-web-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/web/leak-tui.ts', "import '../../../tui/src/entry.js';\nexport const t = 1;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/web/leak-tui.ts'], fixtureRoot),
+      2,
+      'web_to_tui_negative_fixture',
+      'web-no-client-or-electron-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/web/leak-electron.ts', "import { app } from 'electron';\nexport const a = app;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/web/leak-electron.ts'], fixtureRoot),
+      2,
+      'web_to_electron_negative_fixture',
+      'web-no-client-or-electron-imports',
+    );
+
     process.stdout.write('dependency guard fixtures passed: Core -> TUI, Core/TUI/Desktop runtime npm-dev, renderer runtime Core imports via TypeScript AST (value, mixed, side-effect, dynamic, computed, relative core/src and core/dist), client deep core imports, internal host imports, domain imports of an assembly entry, wire imports of product assembly, runtime cycles and Core type cycles rejected; Electron host API, Core entry -> host, the @ligule/core entry, renderer type-only imports of @ligule/core, type-only npm-dev imports/references and non-Core type cycles allowed\n');
   } finally {
     const currentTempRoot = await realpath(tempRoot);

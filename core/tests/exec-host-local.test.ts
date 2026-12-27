@@ -163,6 +163,66 @@ describe('ExecHost protocol handshake and anti-replay', () => {
     assert.equal(sendCount, 1);
     assert.equal(reconnectCount, 0);
   });
+
+  it('decodes 4-byte length-prefixed frames in ExecHostRpcClient.handleFrame across split chunks', async () => {
+    const messageHandlers = new Set<(frame: Buffer) => void>();
+    const closeHandlers = new Set<(reason?: unknown) => void>();
+    const transport: ExecHostRpcTransport = {
+      get isOpen() { return true; },
+      async send(frame) {
+        const decoder = new ExecHostFrameDecoder();
+        const [req] = decoder.push(frame) as Array<{ id?: number; method?: string }>;
+        assert.equal(typeof req.id, 'number');
+        const responseFrame = encodeExecHostFrame({
+          jsonrpc: '2.0',
+          id: req.id!,
+          result: { echoed: req.method },
+        });
+        // Deliver split across chunk boundary
+        for (const h of messageHandlers) {
+          h(responseFrame.subarray(0, 3));
+          h(responseFrame.subarray(3));
+        }
+      },
+      onMessage(handler) {
+        messageHandlers.add(handler);
+        return () => messageHandlers.delete(handler);
+      },
+      onClose(handler) {
+        closeHandlers.add(handler);
+        return () => closeHandlers.delete(handler);
+      },
+      close() {},
+    };
+    const client = new ExecHostRpcClient({ transport });
+    const res = await client.call<{ echoed: string }>('ping', {});
+    assert.deepEqual(res, { echoed: 'ping' });
+
+    // Malformed oversized frame header fails pending call closed
+    const badPromise = client.call('exec', { command: 'true' });
+    const badTransport: ExecHostRpcTransport = {
+      get isOpen() { return true; },
+      async send() {
+        const badHeader = Buffer.alloc(4);
+        badHeader.writeUInt32BE(0x7fffffff, 0);
+        for (const h of messageHandlers) h(badHeader);
+      },
+      onMessage(handler) {
+        messageHandlers.add(handler);
+        return () => messageHandlers.delete(handler);
+      },
+      onClose(handler) {
+        closeHandlers.add(handler);
+        return () => closeHandlers.delete(handler);
+      },
+      close() {},
+    };
+    const badClient = new ExecHostRpcClient({ transport: badTransport });
+    await assert.rejects(() => badClient.call('exec', { command: 'true' }));
+    badClient.close();
+    client.close();
+    await badPromise.catch(() => undefined);
+  });
 });
 
 describe('Local ExecHost provider', () => {
@@ -326,6 +386,24 @@ describe('Local ExecHost provider', () => {
       assert.equal(await hostB.fs.read('copied.txt', policy), 'cross-host');
     } finally {
       await registry.dispose();
+    }
+  });
+
+  it('supports live probe() returning protocol and capabilities', async () => {
+    const workspaceRoot = await makeTempDir('ligule-exechost-probe-');
+    const host = await createLocalExecHost({
+      cwd: workspaceRoot,
+      sandbox: { runners: ['test-runner'], enforcement: 'full' },
+    });
+    try {
+      const probed = await host.probe();
+      assert.equal(probed.protocol.major, 1);
+      assert.ok(probed.capabilities.includes('fs'));
+      assert.ok(probed.capabilities.includes('exec'));
+      assert.ok(probed.capabilities.includes('lsp'));
+      assert.equal(probed.platform, process.platform);
+    } finally {
+      await host.dispose();
     }
   });
 });
