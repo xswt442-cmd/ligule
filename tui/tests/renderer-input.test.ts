@@ -53,4 +53,11 @@ describe('TUI input parser', () => {
       { kind: 'key', key: 'down', text: '', ctrl: false, shift: true, meta: false },
     ]);
   });
+
+  it('does not trap Ctrl+C inside an incomplete CSI buffer', () => {
+    const parser = createInputParser();
+    assert.equal(parser.push('\x1b[').length, 0);
+    const events = parser.push('\x03');
+    assert.ok(events.some((evt) => evt.kind === 'key' && evt.key === 'c' && evt.ctrl === true));
+  });
 });

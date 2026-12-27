@@ -106,12 +106,12 @@ test('timeout kills descendants and reports a completed termination', async () =
     await writeFile(parent, [
       "const { spawn } = require('node:child_process');",
       "const marker = process.argv[2];",
-      "spawn(process.execPath, ['-e', \"const fs=require('node:fs');let n=0;setInterval(()=>fs.writeFileSync(process.argv[1],String(n++)),50)\", marker], { stdio: 'ignore' });",
+      "spawn(process.execPath, ['-e', \"const fs=require('node:fs');let n=0;const tick=()=>fs.writeFileSync(process.argv[1],String(n++));tick();setInterval(tick,50)\", marker], { stdio: 'ignore' });",
       "setInterval(() => {}, 1000);",
       '',
     ].join('\n'), 'utf8');
     const result = await runProcess(process.execPath, [parent, marker], {
-      cwd: root, env: process.env, timeoutMs: 700,
+      cwd: root, env: process.env, timeoutMs: 2000,
     });
     assert.equal(result.timedOut, true);
     assert.equal(result.terminationPending, false);

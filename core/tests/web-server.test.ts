@@ -196,6 +196,20 @@ describe('Ligule Web gateway', () => {
     }
   });
 
+  it('supports IPv6 loopback binding and closes server on invalid allowedHosts config', async () => {
+    const server = await startWebServer({ host: '::1', port: 0 });
+    try {
+      assert.ok(server.url.startsWith('http://[::1]:'));
+    } finally {
+      await server.close();
+    }
+
+    await assert.rejects(
+      () => startWebServer({ host: '127.0.0.1', port: 0, allowedHosts: ['bad host'] }),
+      /Invalid URL/i,
+    );
+  });
+
   it('rejects bad Origin/unauth WS upgrades and bridges valid WS session messages', async () => {
     const received: Array<{ clientKind: string; message: unknown }> = [];
     const server = await startWebServer({
