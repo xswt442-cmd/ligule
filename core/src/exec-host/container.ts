@@ -347,14 +347,20 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
       const args = buildDockerRunArgs(config, containerName, policy, ['cat', '--', path]);
       const chunks: Buffer[] = [];
       let stderr = '';
-      const exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
-        const child = spawn(dockerExe, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-        child.stdout.on('data', (chunk: Buffer) => { chunks.push(chunk); });
-        child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk: string) => { stderr += chunk; });
-        child.on('error', rejectPromise);
-        child.on('close', resolvePromise);
-      });
+      activeContainers.add(containerName);
+      let exitCode: number | null;
+      try {
+        exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
+          const child = spawn(dockerExe, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+          child.stdout.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+          child.stderr.setEncoding('utf8');
+          child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+          child.on('error', rejectPromise);
+          child.on('close', resolvePromise);
+        });
+      } finally {
+        activeContainers.delete(containerName);
+      }
       if (exitCode !== 0) throw new KernelError('exec_host_container_fs_failed', { detail: stderr.trim() });
       return Buffer.concat(chunks);
     },

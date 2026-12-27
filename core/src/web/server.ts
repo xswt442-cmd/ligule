@@ -428,34 +428,42 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
     throw new KernelError('web_server_address_invalid', { detail: 'failed to determine bound HTTP port' });
   }
   boundPort = address.port;
-  const normalizedHosts = new Set<string>();
-  const normalizedOrigins = new Set<string>();
-  const addAllowedOrigin = (rawHostOrHostPort: string): void => {
-    const withPort = rawHostOrHostPort.includes(':') && !rawHostOrHostPort.startsWith('[')
-      ? rawHostOrHostPort
-      : formatHostHeader(rawHostOrHostPort.replace(/^\[|\]$/g, ''), boundPort);
-    const normalizedUrl = new URL(`${scheme}://${withPort}`);
-    normalizedHosts.add(normalizedUrl.host.toLowerCase());
-    normalizedOrigins.add(normalizedUrl.origin.toLowerCase());
-  };
-  const publicHost = options.publicHost ?? host;
-  addAllowedOrigin(formatHostHeader(host, boundPort));
-  if (publicHost !== host) {
-    addAllowedOrigin(formatHostHeader(publicHost, boundPort));
-  }
-  if (options.allowedHosts !== undefined) {
-    for (const entry of options.allowedHosts) {
-      addAllowedOrigin(entry);
+  let displayOrigin: string;
+  try {
+    const normalizedHosts = new Set<string>();
+    const normalizedOrigins = new Set<string>();
+    const addAllowedOrigin = (rawHostOrHostPort: string): void => {
+      const trimmed = rawHostOrHostPort.trim();
+      const hasBracketedIpv6WithPort = /^\[[^\]]+\]:\d+$/.test(trimmed);
+      const hasIpv4OrNameWithPort = !trimmed.startsWith('[') && trimmed.indexOf(':') !== -1 && trimmed.indexOf(':') === trimmed.lastIndexOf(':');
+      const withPort = hasBracketedIpv6WithPort || hasIpv4OrNameWithPort
+        ? trimmed
+        : formatHostHeader(trimmed.replace(/^\[|\]$/g, ''), boundPort);
+      const normalizedUrl = new URL(`${scheme}://${withPort}`);
+      normalizedHosts.add(normalizedUrl.host.toLowerCase());
+      normalizedOrigins.add(normalizedUrl.origin.toLowerCase());
+    };
+    const publicHost = options.publicHost ?? host;
+    addAllowedOrigin(formatHostHeader(host, boundPort));
+    if (publicHost !== host) {
+      addAllowedOrigin(formatHostHeader(publicHost, boundPort));
     }
+    if (options.allowedHosts !== undefined) {
+      for (const entry of options.allowedHosts) {
+        addAllowedOrigin(entry);
+      }
+    }
+    if (isLoopbackHost(host)) {
+      addAllowedOrigin(formatHostHeader('localhost', boundPort));
+      addAllowedOrigin(formatHostHeader('127.0.0.1', boundPort));
+    }
+    allowedHosts = normalizedHosts;
+    allowedOrigins = normalizedOrigins;
+    displayOrigin = new URL(`${scheme}://${formatHostHeader(publicHost, boundPort)}`).origin;
+  } catch (error) {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    throw error;
   }
-  if (isLoopbackHost(host)) {
-    addAllowedOrigin(formatHostHeader('localhost', boundPort));
-    addAllowedOrigin(formatHostHeader('127.0.0.1', boundPort));
-  }
-  allowedHosts = normalizedHosts;
-  allowedOrigins = normalizedOrigins;
-
-  const displayOrigin = new URL(`${scheme}://${formatHostHeader(publicHost, boundPort)}`).origin;
   const url = displayOrigin;
   const authUrl = `${url}/auth?token=${encodeURIComponent(launchToken)}`;
 

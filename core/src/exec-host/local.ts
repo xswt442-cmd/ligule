@@ -192,6 +192,7 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
   });
 
   const activeChildren = new Set<ReturnType<typeof spawn>>();
+  const activeLeases = new Set<{ stop: () => Promise<void> }>();
 
   const killTree = (child: ReturnType<typeof spawn>, signal?: NodeJS.Signals): void => {
     if (process.platform !== 'win32' && child.pid !== undefined) {
@@ -274,8 +275,27 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
               signal: controller.signal,
             },
             async (lease) => {
-              const exitCode = await lease.completion;
-              return { exitCode, text: lease.logs() };
+              activeLeases.add(lease);
+              const stopLease = () => {
+                void lease.stop().catch(() => undefined);
+              };
+              controller.signal.addEventListener('abort', stopLease, { once: true });
+              try {
+                if (controller.signal.aborted) {
+                  await lease.stop().catch(() => undefined);
+                  return { exitCode: -1, text: lease.logs() };
+                }
+                const exitCode = await lease.completion;
+                return { exitCode, text: lease.logs() };
+              } catch (error) {
+                if (timedOut || controller.signal.aborted) {
+                  return { exitCode: -1, text: lease.logs() };
+                }
+                throw error;
+              } finally {
+                controller.signal.removeEventListener('abort', stopLease);
+                activeLeases.delete(lease);
+              }
             },
           );
           if (timedOut || controller.signal.aborted) {
@@ -443,9 +463,14 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
       return { bytesTransferred: sourceInfo.size };
     },
     async dispose(): Promise<void> {
+      const leases = [...activeLeases];
+      activeLeases.clear();
+      await Promise.allSettled(leases.map((lease) => lease.stop()));
+
       const children = [...activeChildren];
       await Promise.all(children.map((child) => new Promise<void>((resolveChild) => {
         if (child.exitCode !== null || child.signalCode !== null) {
+          killTree(child, 'SIGKILL');
           activeChildren.delete(child);
           resolveChild();
           return;
