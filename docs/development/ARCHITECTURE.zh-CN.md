@@ -288,6 +288,12 @@ CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面�
 - 跨会话记忆边界（`core/src/memory/`、`core/src/tools/memory.ts`）：默认关闭（`[memory].enabled = false`），不可信项目配置层无法启用或覆盖 `idleDelayMs`、`maxUnusedDays`、`maxIndexBytes` 与 `extractBatchLimit`。`memory` 工具强制校验当前工作区或 `global` 作用域，并对 `pin` 与 `forget` 检查写入权限。
 - 跨会话记忆管线：Phase 1 在根会话空闲后通过幂等 `memory_extract` Durable 任务抽取经验，经 fail-closed 脱敏后写入 `memory_extractions`。Phase 2 在 `dataRoot()/memories/.consolidate.lock` 锁保护下完成巩固与衰减清理，输出 Markdown 与独立本地 `.git` 基线，并在 `PROMPT_BOUNDARY` 后挂载有界动态索引，同时提供 `memory` 工具、相关 Host 方法与 `ligule memory` CLI 子命令。
 
+`v0.1.7` 在此基础上新增以下标注 `@experimental` 的执行与上下文效率能力：
+
+- Code Mode 沙箱（`core/src/codemode/`、`core/src/tools/code-mode.ts`）：在独立 QuickJS-WASM Worker 线程（`quickjs-emscripten-core` 与 `@jitl/quickjs-wasmfile-release-sync`）中运行模型编写的 JavaScript 脚本，默认硬内存上限 `64 MiB`、超时 `30_000 ms`（受 `[codemode].maxTimeoutMs` 封顶）、文本输出上限 `32 KiB`，内置死锁检测且不向脚本暴露 Node.js I/O、定时器、`fetch`、`process` 或 `WebAssembly`。每次 `tools.<name>(args)` 调用都携带派生 `callId`（`<outerCallId>:cm-<index>`）返回 `kernel.call()`，完整经过 Permission、Policy、审批与 Durable `onBeforeExecute` 校验，不可信项目层只能收紧或禁用 `[codemode]`，会话级 `store`/`load` 仅在脚本成功结束时原子持久化（总上限 `1 MiB`）。
+- 延迟工具搜索（`core/src/tools/tool-search.ts`、`core/src/kernel/kernel.ts`）：当可用工具总数超过 `[tools].deferThreshold`（默认 `16`，设为 `0` 关闭延迟加载）时，首轮工具清单仅暴露核心工具、固定披露工具与 `tool_search`。激活工具按字典序追加在核心工具之后以保持 `tools_hash` 稳定，并通过 `toolSearchActivated` 事件持久化；盲调未加载延迟工具返回 `tool_not_loaded`，被 Mode 或 Permission 隐藏的工具不可被搜出或激活。
+- 内置 stdio LSP 与改后增量诊断（`core/src/lsp/`、`core/src/tools/lsp.ts`、`LSP_SERVICE`）：实现 `8 MiB` 单帧上限的 `Content-Length` JSON-RPC 2.0 传输，复用 Windows Job Object（`win32-job.ts`）与 POSIX 进程组（`mcp-posix.ts`）回收进程树。项目层与本地层禁止声明 `lsp.servers` 命令且启动前校验工作区信任，`lsp` 工具负责 1-based 与 0-based UTF-16 坐标互转，`edit`/`write` 仅向运行态服务器拉取有界诊断。
+
 ## 相关文档
 
 [术语表](GLOSSARY.zh-CN.md)定义项目用语，[贡献指南](../../.github/CONTRIBUTING.md)与[测试说明](TESTING.zh-CN.md)列出开发命令和检查范围，[使用手册](../guide.zh-CN.md)说明 CLI、TUI 和 Desktop 的用户操作。

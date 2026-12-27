@@ -6,6 +6,22 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 新增 Code Mode（`run_code` 工具与 `[codemode]` 配置），基于隔离 QuickJS-WASM Worker 运行脚本并经由 `kernel.call()` 执行全部权限校验。支持成功时原子提交的有界会话 `store`/`load`。
+- 新增延迟工具搜索（`tool_search` 与 `[tools].deferThreshold`，默认 `16`），超阈值时精简首轮工具清单。已激活工具按字典序追加以稳定 `tools_hash`。
+- 新增内置 stdio LSP 接缝（`LSP_SERVICE`）与 `lsp` 工具，支持 1-based 行列号与 0-based UTF-16 坐标互转。`edit`/`write` 仅向运行态服务器拉取有界诊断（默认 `2_000 ms`、最多 `20` 条）。
+
+### English
+
+**Added (experimental)**
+
+- Added Code Mode (`run_code` tool and `[codemode]` config) running inside isolated QuickJS-WASM worker threads with nested `tools.*` calls routed through `kernel.call()` for full permission, policy, approval, and durable checks, plus bounded session `store`/`load` persisted on success.
+- Added deferred tool search (`tool_search` tool and `[tools].deferThreshold`, default `16`) to keep initial manifests compact, append activated schemas in deterministic lexicographic order to preserve `tools_hash`, and respect Mode and permission boundaries.
+- Added built-in stdio LSP support (`LSP_SERVICE`), the `lsp` tool (1-based line/column conversion over 0-based UTF-16 LSP coordinates), and bounded post-edit incremental diagnostics on `edit`/`write` (active servers only, `2_000 ms` default timeout, max `20` items, never reverting successful writes).
+
 ## [0.1.6] - 2026-12-26
 
 ### 简体中文
