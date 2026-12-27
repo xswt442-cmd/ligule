@@ -888,37 +888,216 @@ if (invalidLanguage) {
       shouldAutoOpenBrowser,
       startWebServer,
     } = await import('@ligule/core/web.js');
+    const { existsSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
     let host = DEFAULT_WEB_HOST;
     let port = DEFAULT_WEB_PORT;
     let noOpen = false;
     let allowNonLoopback = false;
+    let useDaemon = daemonFlag || process.env.LIGULE_DAEMON === '1';
     let staticDir: string | undefined;
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i]!;
       if (arg === '--no-open') noOpen = true;
+      else if (arg === '--daemon') useDaemon = true;
       else if (arg === '--allow-non-loopback') allowNonLoopback = true;
-      else if (arg === '--host') host = rest[++i] ?? host;
-      else if (arg === '--port') {
-        const parsedPort = Number(rest[++i]);
-        if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      else if (arg === '--host') {
+        const value = rest[++i];
+        if (value === undefined || value.trim() === '') {
+          throw new KernelError('cli_web_host_required', { detail: '--host requires a value' });
+        }
+        host = value;
+      } else if (arg === '--port') {
+        const rawPort = rest[++i];
+        const parsedPort = Number(rawPort);
+        if (rawPort === undefined || !Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
           throw new KernelError('cli_web_port_invalid', { detail: 'port must be an integer between 0 and 65535' });
         }
         port = parsedPort;
       } else if (arg === '--static-dir') {
-        staticDir = rest[++i];
+        const value = rest[++i];
+        if (value === undefined || value.trim() === '') {
+          throw new KernelError('cli_web_static_dir_required', { detail: '--static-dir requires a value' });
+        }
+        staticDir = value;
+      } else {
+        throw new KernelError('cli_web_option_unknown', { detail: `unknown web option: ${arg}` });
       }
     }
+
+    if (staticDir === undefined) {
+      const workspaceDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../desktop/frontend/dist');
+      if (existsSync(workspaceDist)) staticDir = workspaceDist;
+    }
+
+    const webWorkspaceRoot = projectFlag ?? process.cwd();
+    const {
+      createConnection,
+      createInteractivePermissionContext,
+      createMemoryConnectionPair,
+      openHostRuntimeStorage,
+      serveHost,
+    } = await import('@ligule/core/tui.js');
+    const {
+      connectDaemonClient,
+      readDaemonDescriptor,
+    } = await import('@ligule/core/daemon.js');
+    const bridges = new Map<unknown, { send(message: Record<string, unknown>): void; close(): void }>();
+    let webStorage: ReturnType<typeof openHostRuntimeStorage> | undefined;
+    let inProcessHost: ReturnType<typeof serveHost> | undefined;
+    let webHostPair: ReturnType<typeof createMemoryConnectionPair> | undefined;
+    let webHostClient: ReturnType<typeof createConnection> | undefined;
+    let webSocketRefs = new Set<{ sendJson(payload: unknown): void }>();
+    const pendingWebHostRequests = new Map<string, {
+      readonly method: string;
+      resolve(value: unknown): void;
+      reject(error: Error): void;
+    }>();
+    const settlePendingWebHostRequests = (reason: string): void => {
+      for (const [id, entry] of [...pendingWebHostRequests.entries()]) {
+        pendingWebHostRequests.delete(id);
+        if (entry.method === 'approval.request' || entry.method === 'question.request') {
+          entry.resolve({ decision: 'unavailable', code: reason });
+        } else {
+          entry.reject(new Error(reason));
+        }
+      }
+    };
+
+    if (!useDaemon) {
+      const { config, extensions, layers } = await configSnapshot();
+      const permission = await createInteractivePermissionContext({
+        shellConfig: config,
+        workspaceRoot: webWorkspaceRoot,
+      });
+      webStorage = openHostRuntimeStorage({ resume: true });
+      webHostPair = createMemoryConnectionPair();
+      inProcessHost = serveHost({
+        input: webHostPair.host.input,
+        output: webHostPair.host.output,
+        config,
+        provider: hostProviderFromConfig(config),
+        policy: config.policy,
+        extensions,
+        interactive: true,
+        permission,
+        permissionControl: true,
+        configLayers: layers,
+        configStoreFor: (root, ownLayers) => createConfigStore({ projectRoot: root, layers: ownLayers }),
+        loadEnvironment: projectEnvironment,
+        sqlite: webStorage.sqlite,
+        durable: webStorage.durable,
+        ...resolveMode(config),
+      });
+      webHostClient = createConnection(webHostPair.client);
+      webHostClient.onNotification((notification) => {
+        for (const ws of webSocketRefs) {
+          ws.sendJson(notification);
+        }
+      });
+      webHostClient.onRequest((request) => {
+        if (webSocketRefs.size === 0) {
+          if (request.method === 'approval.request' || request.method === 'question.request') {
+            return { decision: 'unavailable', code: 'web_client_disconnected' };
+          }
+          throw new Error('web_client_disconnected');
+        }
+        return new Promise<unknown>((resolveReq, rejectReq) => {
+          pendingWebHostRequests.set(request.id, {
+            method: request.method,
+            resolve: resolveReq,
+            reject: rejectReq,
+          });
+          for (const ws of webSocketRefs) {
+            ws.sendJson({ id: request.id, method: request.method, params: request.params });
+          }
+        });
+      });
+    }
+
     const server = await startWebServer({
       host,
       port,
       allowNonLoopback,
       ...(staticDir === undefined ? {} : { staticDir }),
-      onMessage(conn, message) {
-        if (typeof message === 'object' && message !== null && 'type' in message) {
-          const type = (message as { type?: unknown }).type;
-          if (type === 'ping') {
-            conn.sendJson({ type: 'pong', clientKind: conn.clientKind });
+      onOpen(conn) {
+        webSocketRefs.add(conn);
+        if (!useDaemon) return;
+        void (async () => {
+          const descriptor = await readDaemonDescriptor();
+          if (descriptor === undefined) {
+            conn.sendJson({ error: { code: 'daemon_not_running', message: 'No running Ligule daemon found' } });
+            conn.close(1011, 'daemon_not_running');
+            return;
           }
+          const daemonClient = await connectDaemonClient(descriptor, 'web', { token: descriptor.token });
+          daemonClient.onNotification((notification) => {
+            conn.sendJson(notification);
+          });
+          bridges.set(conn, {
+            send: (msg) => {
+              if (typeof msg.id === 'string' && typeof msg.method === 'string') {
+                const params = isRecord(msg.params) ? msg.params : undefined;
+                void daemonClient.request(msg.method, params).then(
+                  (result) => conn.sendJson({ id: msg.id, result }),
+                  (error) => {
+                    const fields = errorFields(error);
+                    conn.sendJson({ id: msg.id, error: { code: fields.code ?? 'daemon_request_failed', message: fields.detail ?? fields.message } });
+                  },
+                );
+              }
+            },
+            close: () => { daemonClient.close(); },
+          });
+        })().catch((error) => {
+          const fields = errorFields(error);
+          conn.sendJson({ error: { code: fields.code ?? 'daemon_connect_failed', message: fields.detail ?? fields.message } });
+          conn.close(1011, 'daemon_connect_failed');
+        });
+      },
+      onMessage(conn, message) {
+        if (!isRecord(message)) return;
+        if (message.type === 'ping') {
+          conn.sendJson({ type: 'pong', clientKind: conn.clientKind });
+          return;
+        }
+        if (useDaemon) {
+          bridges.get(conn)?.send(message);
+          return;
+        }
+        if (typeof message.id === 'string' && message.method === undefined && (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error'))) {
+          const pendingReq = pendingWebHostRequests.get(message.id);
+          if (pendingReq !== undefined) {
+            pendingWebHostRequests.delete(message.id);
+            if (Object.hasOwn(message, 'error') && message.error !== undefined) {
+              const errObj = isRecord(message.error) ? message.error : undefined;
+              const detail = typeof errObj?.message === 'string' ? errObj.message : 'web_client_request_failed';
+              pendingReq.reject(new Error(detail));
+            } else {
+              pendingReq.resolve(message.result);
+            }
+          }
+          return;
+        }
+        if (webHostClient !== undefined && typeof message.id === 'string' && typeof message.method === 'string') {
+          void webHostClient.request(message.method, message.params).then(
+            (result) => conn.sendJson({ id: message.id, result }),
+            (error) => {
+              const fields = errorFields(error);
+              conn.sendJson({ id: message.id, error: { code: fields.code ?? 'host_request_failed', message: fields.detail ?? fields.message } });
+            },
+          );
+        }
+      },
+      onClose(conn) {
+        webSocketRefs.delete(conn);
+        if (webSocketRefs.size === 0) {
+          settlePendingWebHostRequests('web_client_disconnected');
+        }
+        const bridge = bridges.get(conn);
+        if (bridge !== undefined) {
+          bridges.delete(conn);
+          bridge.close();
         }
       },
     });
@@ -930,6 +1109,8 @@ if (invalidLanguage) {
         host: server.host,
         port: server.port,
         autoOpened: autoOpen,
+        daemon: useDaemon,
+        staticDir: staticDir ?? null,
       }));
     } else {
       console.log(`Ligule Web listening on ${server.url}`);
@@ -946,11 +1127,25 @@ if (invalidLanguage) {
           ? ['open', [server.authUrl]] as const
           : ['xdg-open', [server.authUrl]] as const;
       const opener = spawn(openCmd[0], [...openCmd[1]], { stdio: 'ignore', detached: true, windowsHide: true });
+      opener.on('error', (error) => {
+        console.error(t(`无法自动打开浏览器：${error.message}`, `Failed to open browser automatically: ${error.message}`));
+      });
       opener.unref();
     }
     await new Promise<void>((resolveDone) => {
       const shutdown = () => {
-        void server.close().finally(() => resolveDone());
+        void (async () => {
+          for (const bridge of bridges.values()) bridge.close();
+          bridges.clear();
+          webSocketRefs.clear();
+          settlePendingWebHostRequests('web_server_closed');
+          await server.close();
+          if (webHostPair !== undefined && inProcessHost !== undefined) {
+            webHostPair.client.output.end();
+            await inProcessHost.release();
+          }
+          webStorage?.close();
+        })().finally(() => resolveDone());
       };
       process.once('SIGINT', shutdown);
       process.once('SIGTERM', shutdown);
@@ -998,7 +1193,7 @@ if (invalidLanguage) {
         } else {
           const startedAt = Date.now();
           const targetHandle = asExecHostHandle(handleArg);
-          const caps = registry.capabilities(targetHandle);
+          const caps = await registry.probe(targetHandle);
           const elapsedMs = Date.now() - startedAt;
           const payload = {
             handle: targetHandle,
@@ -1278,8 +1473,6 @@ if (invalidLanguage) {
     printFailure('tui_terminal_required', t('tui 需要交互式终端；在脚本中请使用 ligule run', 'tui needs an interactive terminal; use ligule run from a script'));
   } else {
     try {
-      // React 和 Ink 会在首次导入时根据 NODE_ENV 选择构建版本，因此必须先设置环境再动态导入。
-      process.env.NODE_ENV = 'production';
       configureTerminalColors(process.env);
       const { confirmWorkspaceTrust } = await import('./tui/trust.js');
       // 在读取项目配置和资源前确认目录信任；用户拒绝时不创建 Host 或会话。
@@ -1302,9 +1495,9 @@ if (invalidLanguage) {
       }
     } catch (error) {
       const fields = errorFields(error);
-      const missing = fields.code === 'ERR_MODULE_NOT_FOUND' && /Cannot find package '(ink|react|marked|highlight\.js|string-width)'/.test(fields.message ?? String(error));
+      const missing = fields.code === 'ERR_MODULE_NOT_FOUND' && /Cannot find package '(marked|highlight\.js|string-width)'/.test(fields.message ?? String(error));
       printFailure(missing ? 'tui_dependency_missing' : fields.code ?? 'cli_tui_failed',
-        missing ? t('tui 需要可选依赖：npm install ink react marked highlight.js string-width', 'the terminal UI requires optional dependencies: npm install ink react marked highlight.js string-width') : fields.detail);
+        missing ? t('tui 需要可选依赖：npm install marked highlight.js string-width', 'the terminal UI requires optional dependencies: npm install marked highlight.js string-width') : fields.detail);
     }
   }
 } else if (command === '--help' || command === '-h') {
@@ -1312,7 +1505,7 @@ if (invalidLanguage) {
     try { setLocale((await configSnapshot()).config); } catch { setLocale(undefined); }
   }
   console.log(t(`ligule ${pkg.version} - 开发版本，请勿用于正式环境。`, `ligule ${pkg.version} - development build; do not use in production.`));
-  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、web [--port <n>] [--host 127.0.0.1] [--no-open]、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, web [--port <n>] [--host 127.0.0.1] [--no-open], daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
+  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、web [--port <n>] [--host 127.0.0.1] [--static-dir <dir>] [--daemon] [--no-open]、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, web [--port <n>] [--host 127.0.0.1] [--static-dir <dir>] [--daemon] [--no-open], daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));

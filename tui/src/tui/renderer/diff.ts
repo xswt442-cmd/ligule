@@ -8,10 +8,15 @@ export const SYNC_OUTPUT_END = '\x1b[?2026l';
 export interface DiffRenderOptions {
   readonly syncOutput?: boolean;
   readonly forceFull?: boolean;
+  /** When true, use relative cursor moves for main-screen scrollback preservation instead of `\x1b[row;1H`. */
+  readonly relative?: boolean;
 }
 
 export function supportsSynchronizedOutput(env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.LIGULE_NO_SYNC_OUTPUT === '1') return false;
+  const term = (env.TERM ?? '').toLowerCase();
+  if (term === 'dumb') return false;
+  if (env.TERM_PROGRAM === 'Apple_Terminal') return false;
   return true;
 }
 
@@ -26,7 +31,20 @@ export function diffLines(
 ): string {
   const sync = options.syncOutput ?? true;
   const forceFull = options.forceFull ?? false;
+  const relative = options.relative ?? false;
   const chunks: string[] = [];
+
+  if (relative) {
+    if (prev.length === 0 && next.length === 0) return '';
+    if (!forceFull && prev.length === next.length && prev.every((line, i) => line === next[i])) {
+      return '';
+    }
+    const moveUp = prev.length > 0 ? `\x1b[${prev.length}F` : '';
+    const body = next.map((line) => `\x1b[2K${line}\n`).join('');
+    const clearBelow = prev.length > next.length ? '\x1b[J' : '';
+    const payload = `${moveUp}${body}${clearBelow}`;
+    return sync ? `${SYNC_OUTPUT_BEGIN}${payload}${SYNC_OUTPUT_END}` : payload;
+  }
 
   if (forceFull) {
     chunks.push('\x1b[H');

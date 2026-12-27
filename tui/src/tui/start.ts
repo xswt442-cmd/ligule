@@ -1,6 +1,6 @@
 // TUI 与 Host 在同一进程中运行，通过 `core/src/host/memory.ts` 的内存连接通信。
 // TUI 使用与 Desktop 相同的协议，包括会话、轮次、通知和审批请求。
-// Ink 和 React 是可选依赖；缺少时 TUI 返回 `tui_dependency_missing`，其他 CLI 命令仍可使用。
+// 差分渲染器不依赖 React 或 Ink；仅 `marked`、`highlight.js` 和 `string-width` 作为可选依赖。
 import { createElement } from './renderer/index.js';
 import { render, type RenderOptions } from './renderer/index.js';
 import { createConnection, createInteractivePermissionContext, createMemoryConnectionPair, openHostRuntimeStorage, serveHost } from '@ligule/core/tui.js';
@@ -27,13 +27,15 @@ export interface RunTuiOptions extends Omit<ServeOptions, 'input' | 'output' | '
   readonly keyFile?: string;
   /** Attach to a local resident Daemon when true or when `LIGULE_DAEMON=1`. */
   readonly daemon?: boolean;
+  /** Render in alternate screen buffer and print final document on exit. */
+  readonly alternateScreen?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export async function runTui({ config, provider, policy, logger, modeName, modePaths, extensions, locale = 'zh', stdout = process.stdout, stdin = process.stdin, stderr = process.stderr, editor = process.env.VISUAL || process.env.EDITOR, historyFile = historyPathOf(), inputFile = inputPathOf(), keyFile = keyPathOf(), daemon = process.env.LIGULE_DAEMON === '1', ...hostOptions }: RunTuiOptions): Promise<void> {
+export async function runTui({ config, provider, policy, logger, modeName, modePaths, extensions, locale = 'zh', stdout = process.stdout, stdin = process.stdin, stderr = process.stderr, editor = process.env.VISUAL || process.env.EDITOR, historyFile = historyPathOf(), inputFile = inputPathOf(), keyFile = keyPathOf(), daemon = process.env.LIGULE_DAEMON === '1', alternateScreen = false, ...hostOptions }: RunTuiOptions): Promise<void> {
   const workspaceRoot = typeof config.workspaceRoot === 'string'
     ? config.workspaceRoot
     : typeof config.boundary === 'string'
@@ -99,8 +101,8 @@ export async function runTui({ config, provider, policy, logger, modeName, modeP
         // 启动层读取终端列数，供界面状态行调整布局。
         stdout,
       }),
-      // 显式启用 Ink 交互渲染，确保真实终端和模拟 TTY 均按交互模式运行。
-      { stdout, stdin, stderr, exitOnCtrlC: false, interactive: Boolean(stdin.isTTY && stdout.isTTY) },
+      // 显式启用交互差分渲染，确保真实终端和模拟 TTY 均按交互模式运行。
+      { stdout, stdin, stderr, exitOnCtrlC: false, interactive: Boolean(stdin.isTTY && stdout.isTTY), alternateScreen },
     );
     await instance.waitUntilExit();
   } finally {

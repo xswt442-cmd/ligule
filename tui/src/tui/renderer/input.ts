@@ -119,23 +119,35 @@ export function createInputParser(): InputParser {
           buffer = buffer.slice(buffer.startsWith('\x1b[H') ? 3 : 4);
           continue;
         }
+        if (buffer.startsWith('\x1b[3~')) {
+          events.push({ kind: 'key', key: 'delete', text: '', ctrl: false, shift: false, meta: false });
+          buffer = buffer.slice(4);
+          continue;
+        }
+        if (buffer.startsWith('\x1b[Z')) {
+          events.push({ kind: 'key', key: 'tab', text: '', ctrl: false, shift: true, meta: false });
+          buffer = buffer.slice(3);
+          continue;
+        }
         if (buffer.startsWith('\x1b[F') || buffer.startsWith('\x1b[4~')) {
           events.push({ kind: 'key', key: 'end', text: '', ctrl: false, shift: false, meta: false });
           buffer = buffer.slice(buffer.startsWith('\x1b[F') ? 3 : 4);
           continue;
-        }
-        if (buffer === '\x1b') {
-          events.push({ kind: 'key', key: 'escape', text: '', ctrl: false, shift: false, meta: false });
-          buffer = '';
-          break;
         }
         if (buffer.startsWith('\x1b\r') || buffer.startsWith('\x1b\n')) {
           events.push({ kind: 'key', key: 'return', text: '\n', ctrl: false, shift: false, meta: true });
           buffer = buffer.slice(2);
           continue;
         }
-        // Unknown escape sequence prefix — wait only if partial bracketed paste marker
-        if (PASTE_START.startsWith(buffer)) break;
+        // Hold partial bracketed-paste prefix before treating lone ESC as Escape key.
+        if (buffer.length < PASTE_START.length && PASTE_START.startsWith(buffer) && buffer.length > 1) {
+          break;
+        }
+        if (buffer === '\x1b') {
+          events.push({ kind: 'key', key: 'escape', text: '', ctrl: false, shift: false, meta: false });
+          buffer = '';
+          break;
+        }
         const genericCsi = buffer.match(/^\x1b\[[0-?]*[ -/]*[@-~]/);
         if (genericCsi !== null) {
           buffer = buffer.slice(genericCsi[0].length);
@@ -154,8 +166,10 @@ export function createInputParser(): InputParser {
         events.push({ kind: 'key', key: 'c', text: 'c', ctrl: true, shift: false, meta: false });
       } else if (ch === '\x04') {
         events.push({ kind: 'key', key: 'd', text: 'd', ctrl: true, shift: false, meta: false });
-      } else if (ch === '\r' || ch === '\n') {
+      } else if (ch === '\r' || (ch === '\n' && source === '\n')) {
         events.push({ kind: 'key', key: 'return', text: '\n', ctrl: false, shift: false, meta: false });
+      } else if (ch === '\n') {
+        events.push({ kind: 'key', key: '\n', text: '\n', ctrl: false, shift: false, meta: false });
       } else if (ch === '\t') {
         events.push({ kind: 'key', key: 'tab', text: '\t', ctrl: false, shift: false, meta: false });
       } else if (ch === '\x7f' || ch === '\b') {

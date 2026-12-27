@@ -34,13 +34,6 @@ export {
   type ParsedTerminalEvent,
 } from './input.js';
 export {
-  createScrollViewComponent,
-  createSelectListComponent,
-  createTextComponent,
-  createVStackComponent,
-  type Component,
-} from './components.js';
-export {
   Box,
   createElement,
   Fragment,
