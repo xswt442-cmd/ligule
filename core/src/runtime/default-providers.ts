@@ -34,12 +34,19 @@ import { createMemoryService } from '../memory/service.js';
 import { lspConfigOf } from '../lsp/config.js';
 import { createLspService } from '../lsp/manager.js';
 import type { LspService } from '../lsp/types.js';
+import {
+  asExecHostHandle,
+  createExecHostRegistry,
+  createLocalExecHost,
+  type ExecHost,
+} from '../exec-host/index.js';
 import type { DurableEngine } from '../durable/engine.js';
 import type { MemoryConfig } from '../memory/config.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import type { RuntimeContainer } from './container.js';
 import {
   COMPACTION_SERVICE,
+  EXEC_HOST_SERVICE,
   EXEC_SERVICE,
   FS_SERVICE,
   LSP_SERVICE,
@@ -48,6 +55,7 @@ import {
   SANDBOX_SERVICE,
   SESSION_STORE_SERVICE,
   type CompactionService,
+  type ExecHostService,
   type ExecService,
   type FsService,
   type MemoryService,
@@ -221,6 +229,34 @@ export function createDefaultExecService(): ExecService {
   });
 }
 
+export function createDefaultExecHostService(defaultHost?: ExecHost): ExecHostService {
+  const defaultHandle = defaultHost?.info.handle ?? asExecHostHandle('local');
+  const registry = createExecHostRegistry(defaultHost === undefined ? [] : [defaultHost]);
+  let pending: Promise<ExecHost> | undefined;
+
+  return Object.freeze({
+    registry,
+    defaultHandle,
+    async getDefault(): Promise<ExecHost> {
+      const existing = registry.list().find((info) => info.handle === defaultHandle);
+      if (existing !== undefined) return registry.get(defaultHandle);
+      pending ??= createLocalExecHost({ handle: defaultHandle }).then((host) => {
+        registry.register(host);
+        return host;
+      });
+      try {
+        return await pending;
+      } catch (error) {
+        pending = undefined;
+        throw error;
+      }
+    },
+    async dispose(): Promise<void> {
+      await registry.dispose();
+    },
+  });
+}
+
 export function createDefaultSandboxService(): SandboxService {
   return Object.freeze({
     detectCapabilities: detectPermissionCapabilities,
@@ -267,6 +303,7 @@ export interface DefaultRuntimeServiceOverrides {
   readonly model?: ModelService;
   readonly fs?: FsService;
   readonly exec?: ExecService;
+  readonly execHost?: ExecHostService;
   readonly sandbox?: SandboxService;
   readonly sessionStore?: SessionStoreService;
   readonly compaction?: CompactionService;
@@ -302,6 +339,7 @@ export function registerDefaultRuntimeServices(
     register(MODEL_SERVICE, overrides.model ?? createDefaultModelService());
     register(FS_SERVICE, overrides.fs ?? createDefaultFsService());
     register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService());
+    register(EXEC_HOST_SERVICE, overrides.execHost ?? createDefaultExecHostService());
     register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService());
     register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite));
     register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService());

@@ -12,6 +12,7 @@ export {
 } from './container.js';
 export {
   COMPACTION_SERVICE,
+  EXEC_HOST_SERVICE,
   EXEC_SERVICE,
   FS_SERVICE,
   LSP_SERVICE,
@@ -20,6 +21,7 @@ export {
   SANDBOX_SERVICE,
   SESSION_STORE_SERVICE,
   type CompactionService,
+  type ExecHostService,
   type ExecService,
   type FsService,
   type LspService,
@@ -33,6 +35,7 @@ export {
 } from './seams.js';
 export {
   createDefaultCompactionService,
+  createDefaultExecHostService,
   createDefaultExecService,
   createDefaultFsService,
   createDefaultModelService,

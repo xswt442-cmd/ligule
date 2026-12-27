@@ -132,6 +132,7 @@ export interface CompactionService {
 
 import type { MemoryConfig } from '../memory/config.js';
 import type { LspService } from '../lsp/types.js';
+import type { ExecHost, ExecHostHandle, ExecHostRegistry } from '../exec-host/types.js';
 import type { MemoryExtractionRecord } from '../memory/extract.js';
 import type { DurableTaskRecord } from '../durable/types.js';
 import type { SessionEvent } from '../session/event-types.js';
@@ -184,9 +185,17 @@ export interface MemoryService {
   queryExtractions?(options?: { readonly workspaceIdentity?: string; readonly limit?: number }): MemoryExtractionRecord[];
 }
 
+export interface ExecHostService {
+  readonly registry: ExecHostRegistry;
+  readonly defaultHandle: ExecHostHandle;
+  getDefault(): Promise<ExecHost>;
+  dispose(): Promise<void>;
+}
+
 export const MODEL_SERVICE: ServiceToken<ModelService> = createServiceToken<ModelService>('runtime.model');
 export const FS_SERVICE: ServiceToken<FsService> = createServiceToken<FsService>('runtime.fs');
 export const EXEC_SERVICE: ServiceToken<ExecService> = createServiceToken<ExecService>('runtime.exec');
+export const EXEC_HOST_SERVICE: ServiceToken<ExecHostService> = createServiceToken<ExecHostService>('runtime.execHost');
 export const SANDBOX_SERVICE: ServiceToken<SandboxService> = createServiceToken<SandboxService>('runtime.sandbox');
 export const SESSION_STORE_SERVICE: ServiceToken<SessionStoreService> = createServiceToken<SessionStoreService>('runtime.sessionStore');
 export const COMPACTION_SERVICE: ServiceToken<CompactionService> = createServiceToken<CompactionService>('runtime.compaction');

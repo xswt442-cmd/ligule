@@ -129,6 +129,7 @@ import {
   COMPACTION_SERVICE,
   createRuntimeContainer,
   createRuntimeReloader,
+  EXEC_HOST_SERVICE,
   EXEC_SERVICE,
   FS_SERVICE,
   LSP_SERVICE,
@@ -455,6 +456,7 @@ export function createHost({
   const modelService = runtime.resolve(MODEL_SERVICE);
   const fsService = runtime.resolve(FS_SERVICE);
   const execService = runtime.resolve(EXEC_SERVICE);
+  const execHostService = runtime.resolve(EXEC_HOST_SERVICE);
   const sandboxService = runtime.resolve(SANDBOX_SERVICE);
   const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
@@ -4372,6 +4374,7 @@ export function createHost({
             }
           } else {
             await lspService.close();
+            await execHostService.dispose();
           }
         }
         catch (error) { failures.push(error); }
