@@ -147,6 +147,42 @@ export function createConfig(layers: unknown): ConfigSnapshot {
     }
     if (!trustedEnabled) snapshot.memory.enabled = false;
   }
+  // 不可信的项目配置层只能收紧或禁用 `[codemode]`，不得调高超时、内存或调用次数上限。
+  let trustedCodemodeEnabled = true;
+  let trustedMaxTimeoutMs = 60_000;
+  let trustedMemoryLimitBytes = 64 * 1024 * 1024;
+  let trustedMaxCallsPerRun = 64;
+  for (const name of ['user', 'flag', 'managed'] as const) {
+    const layer = layers[name];
+    if (!isPlainObject(layer) || !isPlainObject(layer.codemode)) continue;
+    if (typeof layer.codemode.enabled === 'boolean') trustedCodemodeEnabled = layer.codemode.enabled;
+    if (typeof layer.codemode.maxTimeoutMs === 'number') trustedMaxTimeoutMs = layer.codemode.maxTimeoutMs;
+    if (typeof layer.codemode.memoryLimitBytes === 'number') trustedMemoryLimitBytes = layer.codemode.memoryLimitBytes;
+    if (typeof layer.codemode.maxCallsPerRun === 'number') trustedMaxCallsPerRun = layer.codemode.maxCallsPerRun;
+  }
+  for (const name of ['project', 'local'] as const) {
+    const layer = layers[name];
+    if (!isPlainObject(layer) || !isPlainObject(layer.codemode)) continue;
+    const cm = layer.codemode;
+    if (typeof cm.maxTimeoutMs === 'number' && cm.maxTimeoutMs > trustedMaxTimeoutMs) {
+      throw new KernelError('codemode_config_untrusted_layer', {
+        detail: `codemode.maxTimeoutMs in ${name} layer (${cm.maxTimeoutMs}) exceeds trusted limit (${trustedMaxTimeoutMs})`,
+      });
+    }
+    if (typeof cm.memoryLimitBytes === 'number' && cm.memoryLimitBytes > trustedMemoryLimitBytes) {
+      throw new KernelError('codemode_config_untrusted_layer', {
+        detail: `codemode.memoryLimitBytes in ${name} layer (${cm.memoryLimitBytes}) exceeds trusted limit (${trustedMemoryLimitBytes})`,
+      });
+    }
+    if (typeof cm.maxCallsPerRun === 'number' && cm.maxCallsPerRun > trustedMaxCallsPerRun) {
+      throw new KernelError('codemode_config_untrusted_layer', {
+        detail: `codemode.maxCallsPerRun in ${name} layer (${cm.maxCallsPerRun}) exceeds trusted limit (${trustedMaxCallsPerRun})`,
+      });
+    }
+  }
+  if (isPlainObject(snapshot.codemode) && snapshot.codemode.enabled === true && !trustedCodemodeEnabled) {
+    snapshot.codemode.enabled = false;
+  }
   deepFreeze(snapshot);
   return snapshot;
 }

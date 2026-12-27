@@ -6,6 +6,12 @@
 export { parseCodemodeSource } from './source.js';
 export { CodemodeSandbox } from './sandbox.js';
 export {
+  codemodeConfigOf,
+  DEFAULT_CODEMODE_CONFIG,
+  parseCodemodeConfig,
+  type CodemodeConfig,
+} from './config.js';
+export {
   DEFAULT_CODEMODE_LIMITS,
   type CodemodeErrorCode,
   type CodemodeExecuteRequest,
