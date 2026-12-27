@@ -92,6 +92,11 @@ export async function loadConfigLayers({ projectRoot, userHome, flags = [] }: Co
         detail: `${layer}: ripgrepPath selects executable code and must be set in user configuration or command-line flags`,
       });
     }
+    if (Object.hasOwn(layers[layer], 'exec_host')) {
+      throw new KernelError('exec_host_source_untrusted', {
+        detail: `${layer}: exec_host (ssh/container) must be set in user configuration`,
+      });
+    }
   }
   return layers;
 }

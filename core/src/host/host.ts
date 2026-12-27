@@ -450,6 +450,7 @@ export function createHost({
     ...(sqlite === undefined ? {} : { sqlite }),
     ...(durable === undefined ? {} : { durable }),
     config,
+    ...(configLayers?.user === undefined ? {} : { userConfigLayer: configLayers.user }),
     memoryConfig: memoryConfigOf(config),
     ...(externalRuntime === undefined ? { lsp: createLspService({ config: hostLspConfig }) } : {}),
   });

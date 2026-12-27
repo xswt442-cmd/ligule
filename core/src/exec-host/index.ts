@@ -45,3 +45,20 @@ export {
 } from './protocol.js';
 export { createExecHostRegistry } from './registry.js';
 export { createLocalExecHost, type LocalExecHostOptions } from './local.js';
+export {
+  buildSshArgs,
+  createSshExecHost,
+  parseSshExecHostConfigs,
+  SSH_MAX_DIAGNOSTIC_LINE_CHARS,
+  truncateDiagnosticLine,
+  type SshConnectStage,
+  type SshExecHostConfig,
+  type SshExecHostOptions,
+} from './ssh.js';
+export {
+  buildDockerRunArgs,
+  createContainerExecHost,
+  parseContainerExecHostConfigs,
+  validateContainerMounts,
+  type ContainerExecHostConfig,
+} from './container.js';

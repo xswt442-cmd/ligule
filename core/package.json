@@ -53,6 +53,10 @@
       "types": "./dist/daemon.d.ts",
       "import": "./dist/daemon.js"
     },
+    "./exec-host.js": {
+      "types": "./dist/exec-host.d.ts",
+      "import": "./dist/exec-host.js"
+    },
     "./modes/*": "./modes/*",
     "./package.json": "./package.json"
   },

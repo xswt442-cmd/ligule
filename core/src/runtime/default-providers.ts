@@ -36,8 +36,12 @@ import { createLspService } from '../lsp/manager.js';
 import type { LspService } from '../lsp/types.js';
 import {
   asExecHostHandle,
+  createContainerExecHost,
   createExecHostRegistry,
   createLocalExecHost,
+  createSshExecHost,
+  parseContainerExecHostConfigs,
+  parseSshExecHostConfigs,
   type ExecHost,
 } from '../exec-host/index.js';
 import type { DurableEngine } from '../durable/engine.js';
@@ -229,9 +233,18 @@ export function createDefaultExecService(): ExecService {
   });
 }
 
-export function createDefaultExecHostService(defaultHost?: ExecHost): ExecHostService {
+export function createDefaultExecHostService(
+  defaultHost?: ExecHost,
+  userConfigLayer?: Record<string, unknown>,
+): ExecHostService {
   const defaultHandle = defaultHost?.info.handle ?? asExecHostHandle('local');
   const registry = createExecHostRegistry(defaultHost === undefined ? [] : [defaultHost]);
+  for (const sshConfig of parseSshExecHostConfigs(userConfigLayer)) {
+    registry.register(createSshExecHost(sshConfig));
+  }
+  for (const containerConfig of parseContainerExecHostConfigs(userConfigLayer)) {
+    registry.register(createContainerExecHost(containerConfig));
+  }
   let pending: Promise<ExecHost> | undefined;
 
   return Object.freeze({
@@ -314,6 +327,8 @@ export interface DefaultRuntimeServiceOverrides {
   readonly durable?: DurableEngine;
   readonly memoryConfig?: MemoryConfig;
   readonly config?: ConfigSnapshot;
+  /** User-layer config table used to register SSH and container ExecHost providers. */
+  readonly userConfigLayer?: Record<string, unknown>;
   /** Skip tokens already registered on the container or an ancestor scope. */
   readonly skipExisting?: boolean;
 }
@@ -339,7 +354,7 @@ export function registerDefaultRuntimeServices(
     register(MODEL_SERVICE, overrides.model ?? createDefaultModelService());
     register(FS_SERVICE, overrides.fs ?? createDefaultFsService());
     register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService());
-    register(EXEC_HOST_SERVICE, overrides.execHost ?? createDefaultExecHostService());
+    register(EXEC_HOST_SERVICE, overrides.execHost ?? createDefaultExecHostService(undefined, overrides.userConfigLayer));
     register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService());
     register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite));
     register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService());
