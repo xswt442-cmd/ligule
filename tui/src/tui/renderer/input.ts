@@ -43,8 +43,17 @@ export function createInputParser(): InputParser {
       if (inPaste) {
         const endIdx = buffer.indexOf(PASTE_END);
         if (endIdx === -1) {
-          pasteBuffer += buffer;
-          buffer = '';
+          // Hold back the longest suffix matching a prefix of PASTE_END so split end markers survive chunk boundaries.
+          let keep = 0;
+          const maxCheck = Math.min(buffer.length, PASTE_END.length - 1);
+          for (let len = maxCheck; len >= 1; len -= 1) {
+            if (PASTE_END.startsWith(buffer.slice(buffer.length - len))) {
+              keep = len;
+              break;
+            }
+          }
+          pasteBuffer += buffer.slice(0, buffer.length - keep);
+          buffer = keep > 0 ? buffer.slice(buffer.length - keep) : '';
           break;
         }
         pasteBuffer += buffer.slice(0, endIdx);
@@ -139,8 +148,25 @@ export function createInputParser(): InputParser {
           buffer = buffer.slice(2);
           continue;
         }
-        // Hold partial bracketed-paste prefix before treating lone ESC as Escape key.
-        if (buffer.length < PASTE_START.length && PASTE_START.startsWith(buffer) && buffer.length > 1) {
+        // Hold partial bracketed-paste prefix or incomplete CSI sequence before emitting lone ESC.
+        if (buffer.length > 1 && buffer.length < PASTE_START.length && PASTE_START.startsWith(buffer)) {
+          break;
+        }
+        const modifiedArrow = buffer.match(/^\x1b\[1;(\d+)([ABCDHF])/);
+        if (modifiedArrow !== null) {
+          const mod = Number(modifiedArrow[1]);
+          const code = modifiedArrow[2]!;
+          const keyMap: Readonly<Record<string, string>> = {
+            A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end',
+          };
+          const shift = ((mod - 1) & 1) !== 0;
+          const meta = ((mod - 1) & 2) !== 0;
+          const ctrl = ((mod - 1) & 4) !== 0;
+          events.push({ kind: 'key', key: keyMap[code]!, text: '', ctrl, shift, meta });
+          buffer = buffer.slice(modifiedArrow[0].length);
+          continue;
+        }
+        if (buffer.startsWith('\x1b[') && buffer.length < 16 && !/^\x1b\[[0-?]*[ -/]*[@-~]/.test(buffer)) {
           break;
         }
         if (buffer === '\x1b') {
@@ -192,7 +218,16 @@ export function createInputParser(): InputParser {
         inPaste = false;
         const evt = createPasteEvent(pasteBuffer);
         pasteBuffer = '';
+        buffer = '';
         return [evt];
+      }
+      if (buffer !== '') {
+        const leftover = buffer;
+        buffer = '';
+        if (leftover === '\x1b') {
+          return [{ kind: 'key', key: 'escape', text: '', ctrl: false, shift: false, meta: false }];
+        }
+        return [{ kind: 'key', key: leftover, text: leftover, ctrl: false, shift: false, meta: false }];
       }
       return [];
     },

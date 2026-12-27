@@ -264,8 +264,8 @@ async function configSnapshot(projectRoot = process.cwd()): Promise<{ config: Cl
 
 // `--mode` 优先于配置中的 `mode`；两者都未设置时使用随包的 minimal 模式。
 // 将模式名称和搜索目录交给 Host 加载，使启动和运行时切换使用相同规则。
-function resolveMode(config: CliConfig): { modeName: string; modePaths: ModeDirectories } {
-  return { modeName: modeFlag ?? config.mode ?? DEFAULT_MODE, modePaths: modeDirectories(process.cwd(), shippedModes) };
+function resolveMode(config: CliConfig, projectRoot = process.cwd()): { modeName: string; modePaths: ModeDirectories } {
+  return { modeName: modeFlag ?? config.mode ?? DEFAULT_MODE, modePaths: modeDirectories(projectRoot, shippedModes) };
 }
 
 async function fullAccessPermission(config: CliConfig): Promise<PermissionContext> {
@@ -965,7 +965,7 @@ if (invalidLanguage) {
     };
 
     if (!useDaemon) {
-      const { config, extensions, layers } = await configSnapshot();
+      const { config, extensions, layers } = await configSnapshot(webWorkspaceRoot);
       const permission = await createInteractivePermissionContext({
         shellConfig: config,
         workspaceRoot: webWorkspaceRoot,
@@ -987,7 +987,7 @@ if (invalidLanguage) {
         loadEnvironment: projectEnvironment,
         sqlite: webStorage.sqlite,
         durable: webStorage.durable,
-        ...resolveMode(config),
+        ...resolveMode(config, webWorkspaceRoot),
       });
       webHostClient = createConnection(webHostPair.client);
       webHostClient.onNotification((notification) => {
@@ -1015,6 +1015,15 @@ if (invalidLanguage) {
       });
     }
 
+    const pendingDaemonQueues = new Map<unknown, Record<string, unknown>[]>();
+    const pendingDaemonInteractions = new Map<string, {
+      readonly kind: 'approval' | 'question';
+      readonly sessionId: string;
+      readonly requestId: string;
+    }>();
+    const LONG_DAEMON_METHODS = new Set(['run.start', 'run.submit', 'session.compact', 'session.continue']);
+    const MAX_PENDING_DAEMON_QUEUE = 64;
+
     const server = await startWebServer({
       host,
       port,
@@ -1023,36 +1032,96 @@ if (invalidLanguage) {
       onOpen(conn) {
         webSocketRefs.add(conn);
         if (!useDaemon) return;
+        const earlyQueue: Record<string, unknown>[] = [];
+        pendingDaemonQueues.set(conn, earlyQueue);
         void (async () => {
           const descriptor = await readDaemonDescriptor();
+          if (conn.closed) {
+            pendingDaemonQueues.delete(conn);
+            return;
+          }
           if (descriptor === undefined) {
+            pendingDaemonQueues.delete(conn);
             conn.sendJson({ error: { code: 'daemon_not_running', message: 'No running Ligule daemon found' } });
             conn.close(1011, 'daemon_not_running');
             return;
           }
           const daemonClient = await connectDaemonClient(descriptor, 'web', { token: descriptor.token });
+          if (conn.closed) {
+            pendingDaemonQueues.delete(conn);
+            daemonClient.close();
+            return;
+          }
           daemonClient.onNotification((notification) => {
-            conn.sendJson(notification);
+            const payload = isRecord(notification.payload) ? notification.payload : {};
+            const innerNotify = typeof payload.notify === 'string' ? payload.notify : notification.notify;
+            if (innerNotify === 'approval.request' || innerNotify === 'question.request') {
+              const requestId = typeof payload.requestId === 'string' ? payload.requestId : `daemon-req-${notification.cursor}`;
+              const id = `daemon-${requestId}`;
+              pendingDaemonInteractions.set(id, {
+                kind: innerNotify === 'question.request' ? 'question' : 'approval',
+                sessionId: notification.sessionId,
+                requestId,
+              });
+              conn.sendJson({
+                id,
+                method: innerNotify,
+                params: { ...payload, sessionId: notification.sessionId, cursor: notification.cursor, requestId },
+              });
+              return;
+            }
+            conn.sendJson({
+              ...payload,
+              notify: innerNotify,
+              sessionId: notification.sessionId,
+              cursor: notification.cursor,
+            });
           });
-          bridges.set(conn, {
-            send: (msg) => {
-              if (typeof msg.id === 'string' && typeof msg.method === 'string') {
-                const params = isRecord(msg.params) ? msg.params : undefined;
-                void daemonClient.request(msg.method, params).then(
-                  (result) => conn.sendJson({ id: msg.id, result }),
-                  (error) => {
-                    const fields = errorFields(error);
-                    conn.sendJson({ id: msg.id, error: { code: fields.code ?? 'daemon_request_failed', message: fields.detail ?? fields.message } });
-                  },
-                );
+          const sendToDaemon = (msg: Record<string, unknown>): void => {
+            if (typeof msg.id === 'string' && msg.method === undefined && (Object.hasOwn(msg, 'result') || Object.hasOwn(msg, 'error'))) {
+              const interaction = pendingDaemonInteractions.get(msg.id);
+              if (interaction !== undefined) {
+                pendingDaemonInteractions.delete(msg.id);
+                const respondMethod = interaction.kind === 'question' ? 'question.respond' : 'approval.respond';
+                const responsePayload = isRecord(msg.result) ? msg.result : { decision: 'unavailable', code: 'web_client_error' };
+                void daemonClient.request(respondMethod, {
+                  sessionId: interaction.sessionId,
+                  requestId: interaction.requestId,
+                  response: responsePayload,
+                }).catch((error) => {
+                  const fields = errorFields(error);
+                  conn.sendJson({ error: { code: fields.code ?? 'daemon_respond_failed', message: fields.detail ?? fields.message } });
+                });
               }
-            },
+              return;
+            }
+            if (typeof msg.id === 'string' && typeof msg.method === 'string') {
+              const params = isRecord(msg.params) ? msg.params : undefined;
+              const timeoutMs = LONG_DAEMON_METHODS.has(msg.method) ? 0 : undefined;
+              void daemonClient.request(msg.method, params, timeoutMs).then(
+                (result) => conn.sendJson({ id: msg.id, result }),
+                (error) => {
+                  const fields = errorFields(error);
+                  conn.sendJson({ id: msg.id, error: { code: fields.code ?? 'daemon_request_failed', message: fields.detail ?? fields.message } });
+                },
+              );
+            }
+          };
+          bridges.set(conn, {
+            send: sendToDaemon,
             close: () => { daemonClient.close(); },
           });
+          pendingDaemonQueues.delete(conn);
+          for (const queued of earlyQueue) {
+            sendToDaemon(queued);
+          }
         })().catch((error) => {
-          const fields = errorFields(error);
-          conn.sendJson({ error: { code: fields.code ?? 'daemon_connect_failed', message: fields.detail ?? fields.message } });
-          conn.close(1011, 'daemon_connect_failed');
+          pendingDaemonQueues.delete(conn);
+          if (!conn.closed) {
+            const fields = errorFields(error);
+            conn.sendJson({ error: { code: fields.code ?? 'daemon_connect_failed', message: fields.detail ?? fields.message } });
+            conn.close(1011, 'daemon_connect_failed');
+          }
         });
       },
       onMessage(conn, message) {
@@ -1062,7 +1131,15 @@ if (invalidLanguage) {
           return;
         }
         if (useDaemon) {
-          bridges.get(conn)?.send(message);
+          const bridge = bridges.get(conn);
+          if (bridge !== undefined) {
+            bridge.send(message);
+          } else {
+            const earlyQueue = pendingDaemonQueues.get(conn);
+            if (earlyQueue !== undefined && earlyQueue.length < MAX_PENDING_DAEMON_QUEUE) {
+              earlyQueue.push(message);
+            }
+          }
           return;
         }
         if (typeof message.id === 'string' && message.method === undefined && (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error'))) {
@@ -1091,6 +1168,7 @@ if (invalidLanguage) {
       },
       onClose(conn) {
         webSocketRefs.delete(conn);
+        pendingDaemonQueues.delete(conn);
         if (webSocketRefs.size === 0) {
           settlePendingWebHostRequests('web_client_disconnected');
         }

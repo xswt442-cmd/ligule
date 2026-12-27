@@ -3,8 +3,9 @@
  * Replaces React and Ink in `@ligule/tui` with per-instance hook isolation,
  * stable `useState` setters, real unmount cleanups, inline Text styling, and scrollback-safe rendering.
  */
+import { StringDecoder } from 'node:string_decoder';
 import { createInputParser } from './input.js';
-import { createTerminalRenderer, CURSOR_HIDE, CURSOR_SHOW, truncateAnsiLine, wrapAnsiText } from './screen.js';
+import { createTerminalRenderer, CURSOR_HIDE, CURSOR_SHOW, truncateAnsiLine, truncateAnsiMiddle, wrapAnsiText } from './screen.js';
 
 export interface Key {
   readonly upArrow: boolean;
@@ -279,6 +280,7 @@ function styleWrappers(props: Record<string, unknown>): { open: string; close: s
   if (props.dimColor === true) { opens.push('\x1b[2m'); closes.unshift('\x1b[22m'); }
   if (props.italic === true) { opens.push('\x1b[3m'); closes.unshift('\x1b[23m'); }
   if (props.underline === true) { opens.push('\x1b[4m'); closes.unshift('\x1b[24m'); }
+  if (props.strikethrough === true) { opens.push('\x1b[9m'); closes.unshift('\x1b[29m'); }
   if (props.inverse === true) { opens.push('\x1b[7m'); closes.unshift('\x1b[27m'); }
   if (typeof props.color === 'string') {
     const mapped = COLOR_CODES[props.color];
@@ -370,6 +372,9 @@ function renderNodeToLines(node: NodeChild, width: number, rt: FiberRuntime, pat
     const inline = renderInlineText(vnode, rt, `${path}/T${keySegment(vnode, '')}`);
     if (inline === '') return [];
     const wrapMode = vnode.props.wrap;
+    if (wrapMode === 'truncate-middle') {
+      return [truncateAnsiMiddle(inline.split(/\r?\n/)[0] ?? '', width)];
+    }
     if (wrapMode === 'truncate' || wrapMode === 'truncate-end') {
       return [truncateAnsiLine(inline.split(/\r?\n/)[0] ?? '', width)];
     }
@@ -444,8 +449,11 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
 
   let currentElement = rootElement;
   let unmounted = false;
+  let suspended = false;
   let scheduled = false;
+  let forceNextFull = false;
   let lastLines: string[] = [];
+  const allStaticLines: string[] = [];
   let resolveExit!: () => void;
   let rejectExit!: (error: unknown) => void;
   const exitPromise = new Promise<void>((res, rej) => {
@@ -454,7 +462,7 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
   });
 
   const doRender = (): void => {
-    if (unmounted) return;
+    if (unmounted || suspended) return;
     scheduled = false;
     rt.visited = new Set<string>();
     rt.pendingEffects = [];
@@ -465,6 +473,9 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
     let lines: string[];
     try {
       lines = renderNodeToLines(currentElement, width, rt, 'root');
+    } catch (error) {
+      cleanup(error);
+      throw error;
     } finally {
       activeRuntime = prevActive;
       rt.currentInstance = null;
@@ -479,20 +490,32 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
       rt.instances.delete(path);
     }
 
-    renderer.renderFrame(lines, false, rt.staticLines.length > 0 ? rt.staticLines : undefined);
+    if (rt.staticLines.length > 0) {
+      allStaticLines.push(...rt.staticLines);
+    }
+    const forceFull = forceNextFull;
+    forceNextFull = false;
+    renderer.renderFrame(lines, forceFull, rt.staticLines.length > 0 ? rt.staticLines : undefined);
     lastLines = lines;
 
     const effects = rt.pendingEffects;
     rt.pendingEffects = [];
-    for (const effect of effects) {
-      effect();
+    try {
+      for (const effect of effects) {
+        effect();
+      }
+    } catch (error) {
+      cleanup(error);
+      throw error;
     }
   };
 
   const stdin = options.stdin;
   const parser = createInputParser();
+  const utf8Decoder = new StringDecoder('utf8');
   const onData = (chunk: Buffer | string): void => {
-    const events = parser.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+    const text = typeof chunk === 'string' ? chunk : utf8Decoder.write(chunk);
+    const events = parser.push(text);
     for (const evt of events) {
       if (unmounted) break;
       if (evt.kind === 'paste') {
@@ -528,8 +551,8 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
   };
 
   const onResize = (): void => {
-    if (unmounted) return;
-    renderer.reset();
+    if (unmounted || suspended) return;
+    forceNextFull = true;
     rt.scheduleRender();
   };
   const stdoutEmitter = stdout as unknown as {
@@ -575,28 +598,40 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
       }
     }
     rt.instances.clear();
-    renderer.leave(lastLines);
+    renderer.leave(alternateScreen && allStaticLines.length > 0 ? [...allStaticLines, ...lastLines] : lastLines);
     if (error !== undefined) rejectExit(error);
     else resolveExit();
   };
 
   const suspendTerminal = <T>(fn: () => T): T => {
     const wasRaw = stdin !== undefined && stdin.isTTY && typeof stdin.setRawMode === 'function';
+    suspended = true;
     if (stdin !== undefined) {
       stdin.removeListener('readable', onReadable);
       if (wasRaw) stdin.setRawMode(false);
     }
     if (stdout.isTTY) stdout.write(CURSOR_SHOW);
-    try {
-      return fn();
-    } finally {
+    const restore = (): void => {
+      suspended = false;
+      if (unmounted) return;
       if (stdout.isTTY) stdout.write(CURSOR_HIDE);
       if (stdin !== undefined) {
         if (wasRaw) stdin.setRawMode(true);
         stdin.on('readable', onReadable);
       }
-      renderer.reset();
+      forceNextFull = true;
       doRender();
+    };
+    try {
+      const result = fn();
+      if (result instanceof Promise) {
+        return result.finally(restore) as T;
+      }
+      restore();
+      return result;
+    } catch (error) {
+      restore();
+      throw error;
     }
   };
 
@@ -609,16 +644,28 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
     inputHandlers: new Set<InputHandler>(),
     pasteHandlers: new Set<PasteHandler>(),
     scheduleRender: () => {
-      if (unmounted || scheduled) return;
+      if (unmounted || suspended || scheduled) return;
       scheduled = true;
-      queueMicrotask(doRender);
+      queueMicrotask(() => {
+        if (unmounted || suspended) return;
+        try {
+          doRender();
+        } catch (error) {
+          cleanup(error);
+        }
+      });
     },
     exit: (error?: unknown) => cleanup(error),
     suspendTerminal,
   };
 
-  renderer.enter();
-  doRender();
+  try {
+    renderer.enter();
+    doRender();
+  } catch (error) {
+    cleanup(error);
+    throw error;
+  }
 
   return {
     waitUntilExit: () => exitPromise,

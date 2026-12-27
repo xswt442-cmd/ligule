@@ -49,6 +49,37 @@ export function truncateAnsiLine(line: string, maxWidth: number): string {
   return sawAnsi ? `${result}${suffix}\x1b[0m` : `${result}${suffix}`;
 }
 
+export function truncateAnsiMiddle(line: string, maxWidth: number): string {
+  if (maxWidth <= 0) return '';
+  if (visibleWidth(line) <= maxWidth) return line;
+  if (maxWidth <= 2) return truncateAnsiLine(line, maxWidth);
+  const plain = stripAnsi(line);
+  const hasAnsi = plain.length !== line.length;
+  const keep = maxWidth - 1;
+  const headTarget = Math.ceil(keep / 2);
+  const tailTarget = Math.floor(keep / 2);
+  let head = '';
+  let headWidth = 0;
+  for (const ch of plain) {
+    const w = stringWidth(ch);
+    if (headWidth + w > headTarget) break;
+    head += ch;
+    headWidth += w;
+  }
+  const chars = [...plain];
+  let tail = '';
+  let tailWidth = 0;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const ch = chars[i]!;
+    const w = stringWidth(ch);
+    if (tailWidth + w > tailTarget) break;
+    tail = ch + tail;
+    tailWidth += w;
+  }
+  void hasAnsi;
+  return `${head}…${tail}`;
+}
+
 /**
  * Wrap a single line (potentially containing ANSI SGR sequences and CJK wide characters)
  * to at most `maxWidth` terminal columns without breaking escape sequences or ASCII words
@@ -160,6 +191,7 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
   const syncOutput = options.syncOutput ?? supportsSynchronizedOutput();
 
   let prevLines: string[] = [];
+  let altStaticLines: string[] = [];
   let entered = false;
 
   return {
@@ -179,9 +211,22 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
     renderFrame(lines: readonly string[], forceFull = false, staticLines?: readonly string[]): string {
       const next = [...lines];
       const relative = !alternateScreen && options.relativeMainScreen === true;
+      const rows = typeof stdout.rows === 'number' && stdout.rows > 0 ? stdout.rows : undefined;
+      const maxVisibleRows = rows !== undefined ? Math.max(1, rows - 1) : undefined;
       let patch: string;
+      if (alternateScreen) {
+        if (staticLines !== undefined && staticLines.length > 0) {
+          altStaticLines.push(...staticLines);
+        }
+        const combined = altStaticLines.length > 0 ? [...altStaticLines, ...next] : next;
+        patch = diffLines(prevLines, combined, { syncOutput, forceFull, relative: false });
+        if (patch !== '') stdout.write(patch);
+        prevLines = combined;
+        return patch;
+      }
       if (staticLines !== undefined && staticLines.length > 0 && relative) {
-        const erasePrev = prevLines.length > 0 ? `\x1b[${prevLines.length}F\x1b[J` : '';
+        const moveRows = maxVisibleRows !== undefined ? Math.min(prevLines.length, maxVisibleRows) : prevLines.length;
+        const erasePrev = moveRows > 0 ? `\x1b[${moveRows}F\x1b[J` : '';
         const staticBody = staticLines.map((line) => `\x1b[2K${line}\n`).join('');
         const liveBody = next.map((line) => `\x1b[2K${line}\n`).join('');
         const payload = `${erasePrev}${staticBody}${liveBody}`;
@@ -191,7 +236,7 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
           stdout.write(`${staticLines.join('\n')}\n`);
           prevLines = [];
         }
-        patch = diffLines(prevLines, next, { syncOutput, forceFull, relative });
+        patch = diffLines(prevLines, next, { syncOutput, forceFull, relative, maxVisibleRows });
       }
       if (patch !== '') {
         stdout.write(patch);
@@ -217,6 +262,7 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
         stdout.write(`${finalLines.join('\n')}\n`);
       }
       prevLines = [];
+      altStaticLines = [];
     },
     reset(): void {
       prevLines = [];
