@@ -59,7 +59,7 @@
     "string-width": "9.0.0"
   },
   "devDependencies": {
-    "@types/node": "^24.19.1",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "typescript": "^5.9.3"
   }
