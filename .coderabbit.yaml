@@ -21,6 +21,9 @@ reviews:
     base_branches:
       - dev
       - main
+  path_filters:
+    - "!**/*.md"
+    - "!pnpm-lock.yaml"
   path_instructions:
     - path: "src/**"
       instructions: >-
