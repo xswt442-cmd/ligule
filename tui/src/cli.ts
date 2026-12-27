@@ -880,6 +880,85 @@ if (invalidLanguage) {
       printFailure(fields.code ?? 'cli_policy_failed', fields.detail);
     }
   }
+} else if (command === 'web') {
+  try {
+    const {
+      DEFAULT_WEB_HOST,
+      DEFAULT_WEB_PORT,
+      shouldAutoOpenBrowser,
+      startWebServer,
+    } = await import('@ligule/core/web.js');
+    let host = DEFAULT_WEB_HOST;
+    let port = DEFAULT_WEB_PORT;
+    let noOpen = false;
+    let allowNonLoopback = false;
+    let staticDir: string | undefined;
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]!;
+      if (arg === '--no-open') noOpen = true;
+      else if (arg === '--allow-non-loopback') allowNonLoopback = true;
+      else if (arg === '--host') host = rest[++i] ?? host;
+      else if (arg === '--port') {
+        const parsedPort = Number(rest[++i]);
+        if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+          throw new KernelError('cli_web_port_invalid', { detail: 'port must be an integer between 0 and 65535' });
+        }
+        port = parsedPort;
+      } else if (arg === '--static-dir') {
+        staticDir = rest[++i];
+      }
+    }
+    const server = await startWebServer({
+      host,
+      port,
+      allowNonLoopback,
+      ...(staticDir === undefined ? {} : { staticDir }),
+      onMessage(conn, message) {
+        if (typeof message === 'object' && message !== null && 'type' in message) {
+          const type = (message as { type?: unknown }).type;
+          if (type === 'ping') {
+            conn.sendJson({ type: 'pong', clientKind: conn.clientKind });
+          }
+        }
+      },
+    });
+    const autoOpen = shouldAutoOpenBrowser(process.env, noOpen);
+    if (jsonFlag) {
+      console.log(JSON.stringify({
+        url: server.url,
+        authUrl: server.authUrl,
+        host: server.host,
+        port: server.port,
+        autoOpened: autoOpen,
+      }));
+    } else {
+      console.log(`Ligule Web listening on ${server.url}`);
+      console.log(`Auth URL: ${server.authUrl}`);
+      if (!autoOpen) {
+        console.log(`Port-forward hint: ssh -L ${server.port}:127.0.0.1:${server.port} <user>@<host>`);
+      }
+    }
+    if (autoOpen) {
+      const { spawn } = await import('node:child_process');
+      const openCmd = process.platform === 'win32'
+        ? ['cmd', ['/c', 'start', '', server.authUrl]] as const
+        : process.platform === 'darwin'
+          ? ['open', [server.authUrl]] as const
+          : ['xdg-open', [server.authUrl]] as const;
+      const opener = spawn(openCmd[0], [...openCmd[1]], { stdio: 'ignore', detached: true, windowsHide: true });
+      opener.unref();
+    }
+    await new Promise<void>((resolveDone) => {
+      const shutdown = () => {
+        void server.close().finally(() => resolveDone());
+      };
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
+    });
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_web_failed', fields.detail);
+  }
 } else if (command === 'exec-host') {
   const subcommand = rest[0];
   try {
@@ -1233,7 +1312,7 @@ if (invalidLanguage) {
     try { setLocale((await configSnapshot()).config); } catch { setLocale(undefined); }
   }
   console.log(t(`ligule ${pkg.version} - 开发版本，请勿用于正式环境。`, `ligule ${pkg.version} - development build; do not use in production.`));
-  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
+  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、web [--port <n>] [--host 127.0.0.1] [--no-open]、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, web [--port <n>] [--host 127.0.0.1] [--no-open], daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
