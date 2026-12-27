@@ -6,6 +6,22 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 随共享 Core 新增 Code Mode（`run_code` 工具与 `[codemode]` 配置），基于隔离 QuickJS-WASM Worker 运行脚本并经 `kernel.call()` 执行权限校验与 Durable 子调用结算。支持按会话隔离的 `store`/`load`、`MediaStore` 持久化 `image()` 输出及导出 Markdown 时的 `callsSummary`。
+- 随共享 Core 新增延迟工具搜索（`tool_search` 与 `[tools].deferThreshold`，默认 `16`），仅统计可延迟工具并按字典序追加已激活工具。激活记录通过 `toolSearchActivated` 事件持久化并在重开会话时恢复。
+- 随共享 Core 新增内置 stdio LSP 接缝（`LSP_SERVICE`）与 `lsp` 工具，支持 1-based 行列号与 0-based UTF-16 坐标互转及 `[lsp].postEditTimeoutMs` 有界改后诊断（默认 `2_000 ms`、最多 `20` 条）。不可信层禁止声明 `[lsp].servers` 或重开 `[lsp].enabled`，会话退休、权限收窄或取消信任时关闭对应语言服务器进程。
+
+### English
+
+**Added (experimental)**
+
+- Added Code Mode (`run_code` tool and `[codemode]` config) via shared Core inside isolated QuickJS-WASM worker threads, routing nested calls through `kernel.call()` for permission, policy, approval, and Durable child settlement. Supports session-isolated `store`/`load`, `MediaStore`-backed `image()` outputs, and `callsSummary` in Markdown exports.
+- Added deferred tool search (`tool_search` and `[tools].deferThreshold`, default `16`) via shared Core, counting deferrable tools only and appending activated schemas lexicographically. Activations persist via `toolSearchActivated` events across session reopen.
+- Added built-in stdio LSP (`LSP_SERVICE`), the `lsp` tool, and bounded post-edit diagnostics via `[lsp].postEditTimeoutMs` (default `2_000 ms`, max `20` items) from shared Core. Untrusted layers cannot declare `[lsp].servers` or re-enable `[lsp].enabled`, and Host closes workspace servers on session retire, permission narrowing, or trust revocation.
+
 ## [0.1.6] - 2026-12-26
 
 ### 简体中文

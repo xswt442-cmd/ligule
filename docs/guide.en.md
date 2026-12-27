@@ -457,11 +457,15 @@ memoryLimitBytes = 67108864
 maxCallsPerRun = 64
 ```
 
-Untrusted project configuration can disable or tighten `[codemode]` limits, but cannot raise them. Scripts can start with an optional single-line directive `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}` and persist up to 1 MiB of session state via `store(key, value)` / `load(key)` when the run succeeds.
+Untrusted project configuration can disable or tighten `[codemode]` limits, but cannot raise them. Scripts can start with an optional single-line directive `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}` and persist up to 1 MiB of session-isolated state via `store(key, value)` / `load(key)` when the run succeeds.
 
-When deferrable tools (e.g. MCP and custom tools) exceed `[tools].deferThreshold` (default `16`), Ligule exposes core tools plus `tool_search` on the first turn. Calling `tool_search` discovers and deterministically appends matching tool schemas while keeping Mode-hidden tools unreachable. Set `deferThreshold = 0` to expose all tools directly.
+Outputs from `image()` are persisted through the session media store when the active model supports images, or replaced with an explicit omitted notice when unsupported. Markdown export (`exportMarkdown`) hides raw nested child tool payloads from `run_code` and attaches a compact `callsSummary`.
 
-The `lsp` tool exposes `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, and `diagnostics` using 1-based line and column inputs. Configure stdio language servers only in trusted user configuration (`[lsp].servers`); project and local layers cannot declare executable server commands. Ligule never downloads language server binaries automatically. When a matching server is already running for a trusted workspace, `edit` and `write` attach bounded incremental diagnostics (default `2000 ms` timeout, up to `20` items) without blocking or reverting successful file writes.
+When deferrable tools (e.g. MCP and custom tools) exceed `[tools].deferThreshold` (default `16`), Ligule exposes core tools plus `tool_search` on the first turn. Activated schemas append in lexicographic order and persist via `toolSearchActivated` across session reopen, while Mode- or Permission-hidden tools remain unreachable; set `deferThreshold = 0` to expose all tools directly.
+
+The `lsp` tool exposes `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, and `diagnostics` using 1-based line and column inputs. Both `[lsp].enabled` and stdio server commands in `[lsp].servers` are governed by trusted user configuration; untrusted project and local layers cannot re-enable `[lsp].enabled` or declare server commands, and Ligule never downloads language server binaries automatically.
+
+When a matching server is already running for a trusted workspace, `edit` and `write` attach bounded incremental diagnostics governed by `[lsp].postEditTimeoutMs` (default `2000 ms`, up to `20` items) without blocking or reverting successful file writes. The Host closes workspace language server processes when the last session retires, permissions drop read or external access, or workspace trust is revoked.
 
 ## Common errors
 

@@ -290,9 +290,9 @@ CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面�
 
 `v0.1.7` 在此基础上新增以下标注 `@experimental` 的执行与上下文效率能力：
 
-- Code Mode 沙箱（`core/src/codemode/`、`core/src/tools/code-mode.ts`）：在独立 QuickJS-WASM Worker 线程（`quickjs-emscripten-core` 与 `@jitl/quickjs-wasmfile-release-sync`）中运行模型编写的 JavaScript 脚本，默认硬内存上限 `64 MiB`、超时 `30_000 ms`（受 `[codemode].maxTimeoutMs` 封顶）、文本输出上限 `32 KiB`，内置死锁检测且不向脚本暴露 Node.js I/O、定时器、`fetch`、`process` 或 `WebAssembly`。每次 `tools.<name>(args)` 调用都携带派生 `callId`（`<outerCallId>:cm-<index>`）返回 `kernel.call()`，完整经过 Permission、Policy、审批与 Durable `onBeforeExecute` 校验，不可信项目层只能收紧或禁用 `[codemode]`，会话级 `store`/`load` 仅在脚本成功结束时原子持久化（总上限 `1 MiB`）。
-- 延迟工具搜索（`core/src/tools/tool-search.ts`、`core/src/kernel/kernel.ts`）：当可延迟工具（如 MCP 与自定义工具）数量超过 `[tools].deferThreshold`（默认 `16`，设为 `0` 关闭延迟加载）时，首轮工具清单仅暴露核心工具、固定披露工具与 `tool_search`。激活工具按字典序追加在核心工具之后以保持 `tools_hash` 稳定，并通过 `toolSearchActivated` 事件持久化；盲调未加载延迟工具返回 `tool_not_loaded`，被 Mode 或 Permission 隐藏的工具不可被搜出或激活。
-- 内置 stdio LSP 与改后增量诊断（`core/src/lsp/`、`core/src/tools/lsp.ts`、`LSP_SERVICE`）：实现 `8 MiB` 单帧上限的 `Content-Length` JSON-RPC 2.0 传输，复用 Windows Job Object（`win32-job.ts`）与 POSIX 进程组（`mcp-posix.ts`）回收进程树。项目层与本地层禁止声明 `lsp.servers` 命令且启动前校验工作区信任，`lsp` 工具负责 1-based 与 0-based UTF-16 坐标互转，`edit`/`write` 仅向运行态服务器拉取有界诊断。
+- Code Mode 沙箱（`core/src/codemode/`、`core/src/tools/code-mode.ts`）：在独立 QuickJS-WASM Worker 线程（`quickjs-emscripten-core` 与 `@jitl/quickjs-wasmfile-release-sync`）中运行脚本，默认上限 `64 MiB`、`30_000 ms`（受 `[codemode].maxTimeoutMs` 封顶）与 `32 KiB` 输出，不暴露 Node.js I/O、定时器、`fetch`、`process` 或 `WebAssembly`。嵌套 `tools.<name>(args)` 携带 `<outerCallId>:cm-<index>` 返回 `kernel.call()` 执行权限、审批与 Durable `onBeforeExecute`/`onChildSettled` 结算，`store`/`load` 按会话隔离且成功时原子落盘（`1 MiB`），`image()` 经 `MediaStore` 持久化，`exportMarkdown` 隐藏原始子调用输出并附 `callsSummary`。
+- 延迟工具搜索（`core/src/tools/tool-search.ts`、`core/src/kernel/kernel.ts`）：可延迟工具（如 MCP 与自定义工具）超过 `[tools].deferThreshold`（默认 `16`，`0` 关闭）时，首轮仅暴露核心工具、固定披露工具与 `tool_search`。激活工具按字典序追加以稳定 `tools_hash` 并通过 `toolSearchActivated` JSONL 事件在重开会话时恢复，盲调返回 `tool_not_loaded`，Mode 或 Permission 隐藏工具不可搜出。
+- 内置 stdio LSP 与改后增量诊断（`core/src/lsp/`、`core/src/tools/lsp.ts`、`LSP_SERVICE`）：采用 `8 MiB` 单帧上限的 `Content-Length` JSON-RPC 2.0 传输，复用 `win32-job.ts` 与 `mcp-posix.ts` 回收进程树，并由不可信层守卫阻止重开 `[lsp].enabled` 或声明 `lsp.servers` 命令。工具负责 1-based 与 0-based UTF-16 坐标互转和严格边界校验，`edit`/`write` 按 `[lsp].postEditTimeoutMs`（默认 `2_000 ms`，最多 `20` 条）拉取运行态诊断，Host 在会话退休、权限收窄、取消信任或作用域关闭时清理工作区进程。
 
 ## 相关文档
 

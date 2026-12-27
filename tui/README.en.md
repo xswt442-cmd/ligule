@@ -41,6 +41,7 @@ Run `ligule` to open the interactive TUI for ongoing conversations, session and 
 - **TUI:** choose models with `/model`, and manage session Permission and approval Policy separately with `/permission` and `/policy`.
 - **Resident Daemon (experimental):** run `ligule daemon start --detach` to start a local authenticated daemon, then attach with `ligule --daemon` for cursor-based replay across disconnects.
 - **Multi-protocol, routing, and memory (experimental):** supports the OpenAI Responses API (including native WebSocket), native Gemini API, `[model.routing]` five-role routing, `compact` decompression/search, and opt-in `ligule memory` long-term memory.
+- **Code Mode, deferred tool search, and LSP (experimental):** supports running `run_code` orchestration scripts inside an isolated QuickJS-WASM worker, deferring and discovering tools via `tool_search` beyond `[tools].deferThreshold`, and connecting trusted stdio language servers for `lsp` queries and post-edit diagnostics.
 - **Agent Control:** use `/control` to create, view, and revoke project-bound grants so other agents can control Ligule through local MCP. Grant ceilings and hard Policy denials remain in force.
 
 ## Local MCP

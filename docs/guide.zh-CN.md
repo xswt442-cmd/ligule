@@ -461,11 +461,15 @@ memoryLimitBytes = 67108864
 maxCallsPerRun = 64
 ```
 
-不可信项目配置只能禁用或收紧 `[codemode]` 上限，不能调高上限。脚本首行可选写 `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}`，执行成功时可通过 `store(key, value)` / `load(key)` 原子保存最多 1 MiB 的会话状态。
+不可信项目配置只能禁用或收紧 `[codemode]` 上限，不能调高上限。脚本首行可选写 `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}`，执行成功时可通过 `store(key, value)` / `load(key)` 按会话隔离地原子保存最多 1 MiB 状态。
 
-当可延迟工具（如 MCP 与自定义工具）数量超过 `[tools].deferThreshold`（默认 `16`）时，首轮仅暴露核心工具与 `tool_search`，模型按需搜索并按字典序追加工具参数定义，被 Mode 隐藏的工具不可被搜索或激活。设为 `0` 可直接全量暴露工具。
+脚本调用 `image()` 输出图片时，若当前模型支持图片则经会话媒体存储持久化，不支持时改为显式省略说明。导出 Markdown（`exportMarkdown`）时隐藏 `run_code` 的原始子工具输出，并附加精简的 `callsSummary` 调用摘要。
 
-`lsp` 工具提供 `goToDefinition`、`findReferences`、`goToImplementation`、`hover` 与 `diagnostics` 操作，输入与返回均使用 1-based 行列号。只能在可信用户配置的 `[lsp].servers` 中声明 stdio 语言服务器命令，项目层与本地层禁止声明可执行命令，Ligule 也不会自动从网络下载语言服务器。当可信工作区已有对应语言服务器处于运行态时，`edit` 与 `write` 会附带有界增量诊断（默认超时 `2000 ms`，最多 `20` 条），诊断超时或异常不会阻塞或回滚已成功的文件修改。
+当可延迟工具（如 MCP 与自定义工具）数量超过 `[tools].deferThreshold`（默认 `16`）时，首轮仅暴露核心工具与 `tool_search`。激活工具按字典序追加并写入 `toolSearchActivated` 事件，重新打开会话后会恢复已激活工具；被 Mode 或 Permission 隐藏的工具不可被搜出或激活，设为 `0` 可全量暴露。
+
+`lsp` 工具提供 `goToDefinition`、`findReferences`、`goToImplementation`、`hover` 与 `diagnostics` 操作，输入与返回均使用 1-based 行列号。启用开关 `[lsp].enabled` 与语言服务器命令 `[lsp].servers` 由可信用户配置控制，不可信项目层与本地层不能重新开启 `[lsp].enabled` 或声明命令，Ligule 也不会自动下载语言服务器。
+
+当可信工作区已有对应语言服务器处于运行态时，`edit` 与 `write` 会附带有界增量诊断，超时由 `[lsp].postEditTimeoutMs` 控制（默认 `2000 ms`，最多 `20` 条）。诊断超时或异常不会阻塞或回滚已成功的文件修改；当工作区最后一个会话退休、权限撤销读取/外部访问或工作区取消信任时，Host 会关闭对应语言服务器进程。
 
 ## 常见问题
 

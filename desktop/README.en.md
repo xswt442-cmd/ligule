@@ -18,6 +18,7 @@ The desktop package bundles its Node.js Host; no separate Node.js installation i
 - **Workspaces and sessions:** create, resume, browse, and export conversations in the graphical interface, with records managed by the Host.
 - **Models and tools:** manage providers and models in Settings → Model services (supporting Messages, Chat Completions, Responses, native Gemini, and `[model.routing]` five-role routing); choose tool modes, Permission, and Policy for sessions, and review approvals and run progress.
 - **Compaction, memory, and Daemon (experimental):** supports Checkpoint v3 compaction and search, opt-in cross-session long-term memory, and attaching to a local resident Daemon with `LIGULE_DAEMON=1` including pending interaction recovery.
+- **Code Mode, deferred tool search, and LSP (experimental):** via shared Core, supports isolated QuickJS-WASM `run_code` orchestration, `tool_search` deferred tool discovery, and built-in stdio `lsp` queries plus bounded post-edit diagnostics for trusted workspaces.
 - **Agent Control:** create or revoke project-bound grants in Settings → Agent Control for **local stdio MCP** controllers, setting permission, network, and Policy ceilings for other agents controlling Ligule sessions.
 
 ## Permissions and execution

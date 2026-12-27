@@ -10,17 +10,19 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 **新增（实验性）**
 
-- 新增 Code Mode（`run_code` 工具与 `[codemode]` 配置），基于隔离 QuickJS-WASM Worker 运行脚本并经由 `kernel.call()` 执行全部权限校验。支持成功时原子提交的有界会话 `store`/`load`。
-- 新增延迟工具搜索（`tool_search` 与 `[tools].deferThreshold`，默认 `16`），超阈值时精简首轮工具清单。已激活工具按字典序追加以稳定 `tools_hash`。
-- 新增内置 stdio LSP 接缝（`LSP_SERVICE`）与 `lsp` 工具，支持 1-based 行列号与 0-based UTF-16 坐标互转。`edit`/`write` 仅向运行态服务器拉取有界诊断（默认 `2_000 ms`、最多 `20` 条）。
+- 新增 Code Mode（`run_code` 工具与 `[codemode]` 配置），基于隔离 QuickJS-WASM Worker 运行脚本并经 `kernel.call()` 执行权限校验与 Durable 子调用结算。支持按会话隔离的有界 `store`/`load`、`MediaStore` 持久化 `image()` 输出，以及在导出 Markdown 时附加 `callsSummary`。
+- 新增延迟工具搜索（`tool_search` 与 `[tools].deferThreshold`，默认 `16`），仅统计可延迟工具并在超阈值时精简首轮清单。已激活工具按字典序追加以稳定 `tools_hash`，并通过 `toolSearchActivated` 事件在重开会话时恢复。
+- 新增内置 stdio LSP 接缝（`LSP_SERVICE`）与 `lsp` 工具，支持 1-based 行列号与 0-based UTF-16 坐标互转。`edit`/`write` 按 `[lsp].postEditTimeoutMs`（默认 `2_000 ms`、最多 `20` 条）拉取运行态诊断，同时限制不可信层覆盖 `[lsp].servers`/`[lsp].enabled` 并严格校验访问边界。
+- Host 在工作区最后一个会话退休、权限收窄或工作区取消信任时关闭对应语言服务器进程，并在使用外部运行时时仅清理自身工作区。
 
 ### English
 
 **Added (experimental)**
 
-- Added Code Mode (`run_code` tool and `[codemode]` config) running inside isolated QuickJS-WASM worker threads with nested `tools.*` calls routed through `kernel.call()` for full permission, policy, approval, and durable checks, plus bounded session `store`/`load` persisted on success.
-- Added deferred tool search (`tool_search` tool and `[tools].deferThreshold`, default `16`) to keep initial manifests compact, append activated schemas in deterministic lexicographic order to preserve `tools_hash`, and respect Mode and permission boundaries.
-- Added built-in stdio LSP support (`LSP_SERVICE`), the `lsp` tool (1-based line/column conversion over 0-based UTF-16 LSP coordinates), and bounded post-edit incremental diagnostics on `edit`/`write` (active servers only, `2_000 ms` default timeout, max `20` items, never reverting successful writes).
+- Added Code Mode (`run_code` tool and `[codemode]` config) running inside isolated QuickJS-WASM worker threads with nested `tools.*` calls routed through `kernel.call()` for permission, policy, approval, and Durable child settlement. Supports session-isolated atomic `store`/`load` (`1 MiB`), `MediaStore`-backed `image()` outputs, and `callsSummary` in Markdown exports.
+- Added deferred tool search (`tool_search` tool and `[tools].deferThreshold`, default `16`) counting deferrable tools only to keep initial manifests compact. Activated schemas append in deterministic lexicographic order for `tools_hash` stability and persist via `toolSearchActivated` across session reopen.
+- Added built-in stdio LSP support (`LSP_SERVICE`), the `lsp` tool (1-based line/column conversion over 0-based UTF-16 coordinates), and bounded post-edit diagnostics on `edit`/`write` via `[lsp].postEditTimeoutMs` (default `2_000 ms`, max `20` items). Untrusted config layers cannot declare `[lsp].servers` commands or re-enable `[lsp].enabled`, and strict boundary checks filter returned locations.
+- Host now closes workspace language server processes on last-session retirement, permission narrowing, or trust revocation, and scopes cleanup to its own workspaces when sharing an external runtime.
 
 ## [0.1.6] - 2026-12-26
 

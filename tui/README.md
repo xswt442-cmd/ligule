@@ -41,6 +41,7 @@ CLI 单轮任务默认只读。只有明确使用 `ligule run --allow-full-acces
 - **TUI**：通过 `/model` 选择模型，`/permission` 与 `/policy` 分别管理 Session 权限和审批规则。
 - **常驻 Daemon（实验性）**：运行 `ligule daemon start --detach` 启动本地认证常驻进程，再用 `ligule --daemon` 附着会话并支持断线游标回放。
 - **多协议、路由与记忆（实验性）**：支持 OpenAI Responses API（含原生 WebSocket）、原生 Gemini API、`[model.routing]` 五角色路由、`compact` 解压/检索，以及默认关闭的 `ligule memory` 跨会话长期记忆。
+- **Code Mode、延迟工具搜索与 LSP（实验性）**：支持在隔离 QuickJS-WASM Worker 中运行 `run_code` 编排脚本、按 `[tools].deferThreshold` 延迟加载并搜索工具（`tool_search`），以及配置可信 stdio 语言服务器使用 `lsp` 工具和改后增量诊断。
 - **Agent Control（外部控制）**：使用 `/control` 创建、查看和撤销项目专属 Grant，允许其他 Agent 通过本地 MCP 控制 Ligule。Grant 上限与 Policy 硬拒绝仍然生效。
 
 ## 本地 MCP
