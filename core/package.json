@@ -57,6 +57,10 @@
       "types": "./dist/exec-host.d.ts",
       "import": "./dist/exec-host.js"
     },
+    "./web.js": {
+      "types": "./dist/web.d.ts",
+      "import": "./dist/web.js"
+    },
     "./modes/*": "./modes/*",
     "./package.json": "./package.json"
   },
