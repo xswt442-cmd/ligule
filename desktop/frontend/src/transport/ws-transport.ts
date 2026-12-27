@@ -96,8 +96,68 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
       if (reconnected) {
         const cursor = options.getReplayCursor?.();
         if (cursor !== undefined) {
+          const attachId = `ws-attach-${nextId++}`;
+          const timer = setTimeout(() => {
+            pending.delete(attachId);
+          }, 15_000);
+          timer.unref?.();
+          pending.set(attachId, {
+            timer,
+            reject: () => {
+              emitFault('ws_attach_failed');
+            },
+            resolve: (result) => {
+              if (result === null || typeof result !== 'object') return;
+              const attach = result as {
+                readonly frames?: readonly { readonly cursor: number; readonly kind: string; readonly payload?: Record<string, unknown> }[];
+                readonly pendingInteractions?: readonly Record<string, unknown>[];
+              };
+              const frames = Array.isArray(attach.frames) ? attach.frames : [];
+              const settledIds = new Set<string>();
+              for (const frame of frames) {
+                const payload = frame.payload ?? {};
+                const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
+                if ((inner === 'approval.settled' || inner === 'question.settled') && typeof payload.requestId === 'string') {
+                  settledIds.add(payload.requestId);
+                }
+              }
+              const seenReqIds = new Set<string>();
+              const emitSyntheticRequest = (kind: 'approval' | 'question', raw: Record<string, unknown>, fallbackId: string): void => {
+                const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : fallbackId;
+                if (reqId === '' || settledIds.has(reqId) || seenReqIds.has(reqId)) return;
+                seenReqIds.add(reqId);
+                const owner = typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : cursor.sessionId;
+                const method = kind === 'question' ? 'question.request' : 'approval.request';
+                const frame = JSON.stringify({
+                  id: reqId,
+                  method,
+                  params: { ...raw, sessionId: owner, requestId: reqId },
+                });
+                for (const handler of frameHandlers) handler(frame);
+              };
+              for (const frame of frames) {
+                const payload = frame.payload ?? {};
+                const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
+                if (inner === 'approval.request' || inner === 'question.request') {
+                  emitSyntheticRequest(inner === 'question.request' ? 'question' : 'approval', payload, `attach-${frame.cursor}`);
+                  continue;
+                }
+                const message: Frame = { ...payload, notify: inner, sessionId: cursor.sessionId, cursor: frame.cursor };
+                const raw = JSON.stringify(message);
+                for (const handler of frameHandlers) handler(raw);
+                for (const handler of notificationHandlers) handler(message);
+              }
+              if (Array.isArray(attach.pendingInteractions)) {
+                for (const item of attach.pendingInteractions) {
+                  if (item !== null && typeof item === 'object') {
+                    emitSyntheticRequest(item.kind === 'question' ? 'question' : 'approval', item, '');
+                  }
+                }
+              }
+            },
+          });
           ws.send(JSON.stringify({
-            id: `ws-attach-${nextId++}`,
+            id: attachId,
             method: 'session.attach',
             params: {
               sessionId: cursor.sessionId,

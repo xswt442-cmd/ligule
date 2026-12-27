@@ -1396,7 +1396,7 @@ export function App({ transport }: { transport: Transport }) {
       const cancelled = stopped === 'loop_cancelled' || stopped === 'provider_cancelled' || stopped === 'ask_user_cancelled';
       // Host 尚未接受的输入没有写入记录，因此恢复到草稿并等待用户重发。
       // Host 接受后发生的失败不在此列，因为输入已经保存在会话记录中。
-      if (inView() && (stopped === 'host_unanswered' || stopped === 'host_closed' || stopped === 'host_restarted')) setDraft((current) => mergeQueueIntoDraft(current, [text]));
+      if (inView() && (stopped === 'host_unanswered' || stopped === 'host_closed' || stopped === 'host_restarted' || stopped === 'ws_disconnected')) setDraft((current) => mergeQueueIntoDraft(current, [text]));
       if (inView() && terminalBySession.current.get(own) === previousTerminal) setRows((current) => [...current, metaRow(cancelled ? 'meta' : 'error', cancelled ? '本轮已取消' : `无法开始本轮：${stopped}`, cancelled ? 'Turn cancelled' : `Could not start the turn: ${stopped}`)]);
       if (cancelled) patchQueue(own, (current) => ({ ...current, paused: true }));
       else if (terminalBySession.current.get(own) === previousTerminal) notify('failed', own);
