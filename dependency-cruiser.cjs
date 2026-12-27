@@ -95,7 +95,19 @@ module.exports = {
       name: 'capability-no-kernel-or-session-runtime-imports',
       severity: 'error',
       from: { path: '^core/src/capability/' },
-      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp)/', dependencyTypesNot: ['type-only'] },
+      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp|exec-host|web)/', dependencyTypesNot: ['type-only'] },
+    },
+    {
+      name: 'exec-host-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/exec-host/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
+    },
+    {
+      name: 'web-no-client-or-electron-imports',
+      severity: 'error',
+      from: { path: '^core/src/web/' },
+      to: { path: '^(tui/src/|desktop/)|^node_modules/(?:[.]pnpm/[^/]+/node_modules/|)(electron)/' },
     },
     {
       name: 'codemode-no-host-or-daemon-imports',
