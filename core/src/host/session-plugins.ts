@@ -19,7 +19,9 @@ import { createAskUserPlugin } from '../tools/ask-user.js';
 import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
+import { createLspPlugin } from '../tools/lsp.js';
 import { createToolSearchPlugin, type DeferredToolState } from '../tools/tool-search.js';
+import type { LspConfig, LspService } from '../lsp/types.js';
 import { codemodeConfigOf, type CodemodeConfig } from '../codemode/config.js';
 import type { MemoryConfig } from '../memory/config.js';
 import { workspaceIdentity } from '../kernel/workspace.js';
@@ -59,6 +61,8 @@ interface SessionPluginContext {
   readonly cacheHealth?: () => CacheHealthSummary;
   readonly memoryConfig?: MemoryConfig;
   readonly codemodeConfig?: CodemodeConfig;
+  readonly lspService?: LspService;
+  readonly lspConfig?: LspConfig;
   readonly deferredTools?: DeferredToolState;
   readonly deferThreshold?: number;
   currentPermission?(): PermissionContext;
@@ -66,7 +70,7 @@ interface SessionPluginContext {
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, deferredTools, deferThreshold, currentPermission,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, currentPermission,
 }: SessionPluginContext) {
   const effectiveCodemodeConfig = codemodeConfig ?? codemodeConfigOf({});
   return loadAssembly(kernel, [
@@ -90,6 +94,9 @@ export function assembleSessionPlugins({
           config: effectiveCodemodeConfig,
           sessionDirectory: directory,
         })]
+      : []),
+    ...(lspService !== undefined && lspService.enabled
+      ? [createLspPlugin({ lspService, ...(lspConfig === undefined ? {} : { lspConfig }) })]
       : []),
     ...(deferredTools !== undefined && (deferThreshold ?? 0) > 0
       ? [createToolSearchPlugin({ kernel, state: deferredTools, session })]

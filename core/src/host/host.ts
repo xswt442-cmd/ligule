@@ -17,6 +17,8 @@ import {
   mountMemoryIndexFragment,
 } from '../memory/index.js';
 import { codemodeConfigOf } from '../codemode/config.js';
+import { lspConfigOf } from '../lsp/config.js';
+import { collectPostEditDiagnostics } from '../tools/lsp.js';
 import { CORE_DIRECT_TOOLS, createDeferredToolState } from '../tools/tool-search.js';
 import { toolsDeferThresholdOf } from '../config.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
@@ -128,6 +130,7 @@ import {
   createRuntimeReloader,
   EXEC_SERVICE,
   FS_SERVICE,
+  LSP_SERVICE,
   MEMORY_SERVICE,
   MODEL_SERVICE,
   registerDefaultRuntimeServices,
@@ -441,6 +444,7 @@ export function createHost({
   const sessionStoreService = runtime.resolve(SESSION_STORE_SERVICE);
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
   const memoryService = runtime.resolve(MEMORY_SERVICE);
+  const lspService = runtime.resolve(LSP_SERVICE);
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
   const resolveHostRoleProvider = (
@@ -2152,6 +2156,15 @@ export function createHost({
       extensionHooks: () => extensionHookRegistry,
       taskBudget: () => state.taskBudget,
       execController: () => createFiniteCommandController(id, state.session, env.projectRoot),
+      postEditDiagnostics: () => {
+        const currentLspConfig = lspConfigOf(env.config);
+        if (!lspService.enabled || !currentLspConfig.enabled) return undefined;
+        return (input) => collectPostEditDiagnostics(lspService, {
+          ...input,
+          timeoutMs: currentLspConfig.postEditDiagnosticsTimeoutMs,
+          maxItems: currentLspConfig.maxDiagnosticsPerFile,
+        });
+      },
       deferral: {
         threshold: () => toolsDeferThresholdOf(env.config),
         isActivated: (name) => deferredTools.isActivated(name),
@@ -2375,6 +2388,8 @@ export function createHost({
       ...(sqlite === undefined ? {} : { sqlite }),
       memoryConfig: memoryConfigOf(env.config),
       codemodeConfig: codemodeConfigOf(env.config),
+      lspService,
+      lspConfig: lspConfigOf(env.config),
       deferredTools,
       deferThreshold: toolsDeferThresholdOf(env.config),
       currentPermission: () => state.permission,
@@ -4288,6 +4303,8 @@ export function createHost({
           } else failures.push(failure);
         }
         try { await finiteCommands.close(); }
+        catch (error) { failures.push(error); }
+        try { await lspService.close(); }
         catch (error) { failures.push(error); }
         finiteCheckContexts.clear();
         sessions.clear();

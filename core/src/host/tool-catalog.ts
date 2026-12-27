@@ -23,6 +23,9 @@ import { memoryConfigOf } from '../memory/config.js';
 import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
+import { createLspPlugin } from '../tools/lsp.js';
+import { lspConfigOf } from '../lsp/config.js';
+import { createLspService } from '../lsp/manager.js';
 import { createDeferredToolState, createToolSearchPlugin } from '../tools/tool-search.js';
 import { toolsDeferThresholdOf } from '../config.js';
 import { codemodeConfigOf } from '../codemode/config.js';
@@ -55,6 +58,7 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
     ...(skills.skills.length === 0 ? [] : [createSkillPlugin(skills, () => mcpConfigs.map((server) => server.name))]),
     createMcpPlugin(mcp),
   ];
+  const lspService = createLspService({ config: lspConfigOf(config) });
   const catalogPlugins: Plugin<Kernel>[] = [
     ...basePlugins,
     createTodoWritePlugin(),
@@ -83,6 +87,9 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
           sessionDirectory: directory,
         })]
       : []),
+    ...(lspService.enabled
+      ? [createLspPlugin({ lspService, lspConfig: lspConfigOf(config) })]
+      : []),
     ...(toolsDeferThresholdOf(config) > 0
       ? [createToolSearchPlugin({ kernel, state: createDeferredToolState() })]
       : []),
@@ -105,6 +112,6 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
     return kernel.catalog();
   } finally {
     assembly.dispose();
-    await Promise.all([mcp.close(), managedProcesses.close()]);
+    await Promise.all([mcp.close(), managedProcesses.close(), lspService.close()]);
   }
 }

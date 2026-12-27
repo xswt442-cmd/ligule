@@ -36,11 +36,50 @@ interface DeleteTargetSnapshot {
   readonly mtimeMs: number;
   readonly ctimeMs: number;
 }
-type WriteToolContext = Pick<ToolContext, 'config' | 'observations' | 'signal' | 'preflightResult'> & {
+type WriteToolContext = Pick<ToolContext, 'config' | 'observations' | 'signal' | 'preflightResult' | 'postEditDiagnostics'> & {
   readonly permission?: ToolContext['permission'];
   readonly [TEST_FILE_WRITER]?: FileWriter;
   readonly fileChanges?: ToolContext['fileChanges'];
 };
+
+function formatPostEditDiagnostics(diagnostics: NonNullable<Awaited<ReturnType<NonNullable<ToolContext['postEditDiagnostics']>>>>): string {
+  if (diagnostics.status === 'unavailable') {
+    return `\nDiagnostics unavailable (${diagnostics.reason ?? 'unknown'}).`;
+  }
+  if (diagnostics.items.length === 0) {
+    return '\nDiagnostics: clean (0 issues).';
+  }
+  const header = diagnostics.truncated
+    ? `\nDiagnostics (${diagnostics.shown} of ${diagnostics.total} shown, truncated):`
+    : `\nDiagnostics (${diagnostics.total}):`;
+  const lines = diagnostics.items.map((item) => {
+    const codePart = item.code === undefined ? '' : ` [${item.code}]`;
+    return `- ${item.severity}${codePart} line ${item.line}, col ${item.column}: ${item.message}`;
+  });
+  return `${header}\n${lines.join('\n')}`;
+}
+
+async function attachPostEditDiagnostics(
+  base: { text: string },
+  config: ToolContext['config'],
+  context: Pick<ToolContext, 'signal' | 'postEditDiagnostics'>,
+  relativePath: string,
+  text: string,
+) {
+  if (context.postEditDiagnostics === undefined) return base;
+  const diagnostics = await context.postEditDiagnostics({
+    filePath: relativePath,
+    workspaceRoot: workingDirectoryOf(config),
+    boundary: boundaryOf(config),
+    text,
+    signal: context.signal,
+  });
+  if (diagnostics === undefined) return base;
+  return {
+    text: `${base.text}${formatPostEditDiagnostics(diagnostics)}`,
+    diagnostics,
+  };
+}
 type FileWriter = (target: string, content: string, exclusive: boolean) => Promise<void>;
 
 interface MatchedEdit extends EditChange {
@@ -361,7 +400,13 @@ export const writeTool = {
     await recordFileChange(context, { path: relativePath, target, operation: 'write', outcome: 'written',
       beforeExists: true, beforeBytes: before, expectedAfterExists: true, expectedAfterBytes: expected });
     observations?.observe(target, versionOf(expected));
-    return { text: `wrote ${relativePath} (${Buffer.byteLength(args.content, 'utf8')} bytes)` };
+    return await attachPostEditDiagnostics(
+      { text: `wrote ${relativePath} (${Buffer.byteLength(args.content, 'utf8')} bytes)` },
+      config,
+      context,
+      relativePath,
+      args.content,
+    );
   },
 } satisfies ToolDefinition<WriteArguments>;
 
@@ -481,7 +526,7 @@ export const editTool = {
       await recordFileChange(context, { path: relativePath, target, operation: 'edit', outcome: 'written',
         beforeExists: true, beforeBytes: before, expectedAfterExists: true, expectedAfterBytes: expected });
       observations?.observe(target, versionOf(expected));
-      return { text: `edited ${relativePath}` };
+      return await attachPostEditDiagnostics({ text: `edited ${relativePath}` }, config, context, relativePath, updated);
     }
 
     const matched = matchEdits(text, args.changes!, args.path);
@@ -505,7 +550,7 @@ export const editTool = {
     await recordFileChange(context, { path: relativePath, target, operation: 'edit', outcome: 'written',
       beforeExists: true, beforeBytes: before, expectedAfterExists: true, expectedAfterBytes: expected });
     observations?.observe(target, versionOf(expected));
-    return result;
+    return await attachPostEditDiagnostics(result, config, context, relativePath, updated);
   },
 } satisfies ToolDefinition<EditArguments>;
 

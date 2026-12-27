@@ -25,6 +25,42 @@ import type { ExecController } from '../capability/exec.js';
 
 const FILE_WRITE_TOOLS = new Set(['create', 'write', 'edit', 'delete']);
 
+/**
+ * Compact post-edit diagnostic item returned after `edit` or `write` (1-based coordinates).
+ *
+ * @experimental
+ */
+export interface PostEditDiagnosticItem {
+  readonly severity: 'error' | 'warning' | 'information' | 'hint';
+  readonly line: number;
+  readonly column: number;
+  readonly message: string;
+  readonly code?: string | number;
+  readonly source?: string;
+}
+
+/**
+ * Bounded diagnostics payload attached to `edit` / `write` results when an LSP server is running.
+ *
+ * @experimental
+ */
+export interface PostEditDiagnosticsResult {
+  readonly status: 'ok' | 'clean' | 'unavailable';
+  readonly reason?: string;
+  readonly total: number;
+  readonly shown: number;
+  readonly truncated: boolean;
+  readonly items: readonly PostEditDiagnosticItem[];
+}
+
+export type PostEditDiagnosticsCollector = (input: {
+  readonly filePath: string;
+  readonly workspaceRoot: string;
+  readonly boundary: string;
+  readonly text: string;
+  readonly signal?: AbortSignal;
+}) => Promise<PostEditDiagnosticsResult | undefined>;
+
 export interface ToolContext {
   readonly config: ConfigSnapshot;
   readonly permission: PermissionContext;
@@ -46,6 +82,8 @@ export interface ToolContext {
   readonly parentExecutionId?: string;
   /** Host-owned finite-command control, injected only into the built-in exec tools. */
   readonly execController?: ExecController;
+  /** Optional bounded post-edit diagnostics hook injected into `write` and `edit`. */
+  readonly postEditDiagnostics?: PostEditDiagnosticsCollector;
   /** Session-scoped, bounded snapshots and direct mutation facts for built-in file tools. */
   readonly fileChanges?: ToolFileChangeRecorder;
 }
@@ -135,6 +173,7 @@ export interface KernelOptions {
   readonly extensionHooks?: () => ExtensionHookRegistry | undefined;
   readonly taskBudget?: () => TaskBudget | undefined;
   readonly execController?: () => ExecController | undefined;
+  readonly postEditDiagnostics?: () => PostEditDiagnosticsCollector | undefined;
   readonly deferral?: KernelDeferralPolicy;
   /** Shared by Sessions that belong to the same Host; omitted Kernels get a private queue. */
   readonly fileWriteQueue?: FileWriteQueue;
@@ -239,6 +278,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
   const tools = new Map<string, RegisteredTool>();
   const policyOverrideForSession = options.policyOverrideForSession;
   const execControllerProvider = options.execController;
+  const postEditDiagnosticsProvider = options.postEditDiagnostics;
   const deferral = options.deferral;
   const searchToolName = deferral?.searchToolName ?? 'tool_search';
 
@@ -808,12 +848,14 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       let success: ReturnType<typeof resultOf>;
       try {
       const execController = name === 'exec' || name === 'exec_control' ? execControllerProvider?.() : undefined;
+      const postEditDiagnostics = name === 'write' || name === 'edit' ? postEditDiagnosticsProvider?.() : undefined;
       const runTool = async (runPermission: PermissionContext, runArgs: unknown = args) => {
         if (options.onBeforeExecute !== undefined) await options.onBeforeExecute();
         return await tool.run(runArgs, { ...context,
             permission: runPermission, signal: options.signal, target: network, shell,
             ...(fileChanges === undefined ? {} : { fileChanges }),
             ...(execController === undefined ? {} : { execController }),
+            ...(postEditDiagnostics === undefined ? {} : { postEditDiagnostics }),
             ...(preflightResult === undefined ? {} : { preflightResult }),
             ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
             ...(options.runId === undefined ? {} : { runId: options.runId }),
