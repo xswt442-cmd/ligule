@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -102,6 +102,8 @@ describe('Ligule Web gateway', () => {
     const staticDir = await mkdtemp(join(tmpdir(), 'ligule-web-static-'));
     tempDirs.push(staticDir);
     await writeFile(join(staticDir, 'index.html'), '<html><body>ligule-spa</body></html>', 'utf8');
+    await mkdir(join(staticDir, 'assets'), { recursive: true });
+    await writeFile(join(staticDir, 'assets', 'app.js'), 'console.log("ok");', 'utf8');
 
     const server = await startWebServer({ port: 0, staticDir });
     try {
@@ -151,6 +153,14 @@ describe('Ligule Web gateway', () => {
       const spa = await httpGet(server.port, '/sessions/abc', { Cookie: cookiePair });
       assert.equal(spa.status, 200);
       assert.match(spa.body, /ligule-spa/);
+
+      const asset = await httpGet(server.port, '/assets/app.js', { Cookie: cookiePair });
+      assert.equal(asset.status, 200);
+      assert.ok(String(asset.headers['content-type'] ?? '').includes('text/javascript'));
+      assert.match(asset.body, /console\.log\("ok"\)/);
+
+      const missingAsset = await httpGet(server.port, '/assets/missing.js', { Cookie: cookiePair });
+      assert.equal(missingAsset.status, 404);
 
       // Malformed upgrade URL must return 400 without crashing the server.
       const malformedStatus = await new Promise<number>((resolve, reject) => {
