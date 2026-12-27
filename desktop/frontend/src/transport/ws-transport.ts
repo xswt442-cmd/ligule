@@ -36,7 +36,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
   const notificationHandlers = new Set<(message: Frame) => void>();
   const connectionHandlers = new Set<(state: ConnectionState) => void>();
   const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: unknown) => void; timer?: ReturnType<typeof setTimeout> }>();
-  const queue: string[] = [];
+  const queue: Array<{ readonly id?: string; readonly payload: string }> = [];
 
   let socket: WsTransportSocket | undefined;
   let closed = false;
@@ -78,7 +78,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
 
   const flushQueue = (): void => {
     while (socket !== undefined && socket.readyState === WS_OPEN && queue.length > 0) {
-      socket.send(queue.shift()!);
+      socket.send(queue.shift()!.payload);
     }
   };
 
@@ -129,6 +129,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
       }
       // Drop queued frames so rejected/pre-disconnect calls are never replayed after reconnect.
       queue.length = 0;
+      emitFault('ws_disconnected');
       const delay = Math.min(maxBackoffMs, baseBackoffMs * (2 ** attempt));
       attempt += 1;
       reconnectTimer = setTimeout(connect, delay);
@@ -164,11 +165,17 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
       },
     } : {}),
     send(frame: string): void {
-      if (closed) return;
+      if (closed) {
+        emitFault('ws_closed');
+        return;
+      }
       if (socket !== undefined && socket.readyState === WS_OPEN) {
         socket.send(frame);
+      } else if (attempt > 0) {
+        // Fail fast while disconnected/reconnecting instead of queueing for ghost replay.
+        emitFault('ws_disconnected');
       } else if (queue.length < MAX_WS_QUEUE_LENGTH) {
-        queue.push(frame);
+        queue.push({ payload: frame });
       } else {
         emitFault('ws_queue_overflow');
       }
@@ -197,6 +204,8 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
               const entry = pending.get(id);
               if (entry === undefined) return;
               pending.delete(id);
+              const qIdx = queue.findIndex((item) => item.id === id);
+              if (qIdx !== -1) queue.splice(qIdx, 1);
               entry.reject(new Error(`request ${method} timed out`));
             }, timeoutMs)
           : undefined;
@@ -205,7 +214,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
         if (socket !== undefined && socket.readyState === WS_OPEN) {
           socket.send(payload);
         } else if (queue.length < MAX_WS_QUEUE_LENGTH) {
-          queue.push(payload);
+          queue.push({ id, payload });
         } else {
           const entry = pending.get(id);
           if (entry !== undefined) {
@@ -243,6 +252,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
         entry.reject(new Error('ws_closed'));
       }
       queue.length = 0;
+      emitFault('ws_closed');
       emitConnection('disconnected');
     },
   };

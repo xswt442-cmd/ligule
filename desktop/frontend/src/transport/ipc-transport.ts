@@ -45,6 +45,8 @@ export function createIpcTransport(): ClientTransport {
     }
   });
 
+  let closed = false;
+
   const emitFault = (reason: string): void => {
     for (const handle of faults) handle(reason);
     for (const [id, entry] of pending.entries()) {
@@ -53,6 +55,8 @@ export function createIpcTransport(): ClientTransport {
       entry.reject(new Error(reason));
     }
   };
+
+  const stopHostFault = api.onHostFault(emitFault);
 
   return {
     kind: 'ipc',
@@ -78,10 +82,8 @@ export function createIpcTransport(): ClientTransport {
     onLog: api.onHostLog,
     onFault: (handle) => {
       faults.add(handle);
-      const stop = api.onHostFault(handle);
       return () => {
         faults.delete(handle);
-        stop();
       };
     },
     restart: api.restartHost,
@@ -89,6 +91,7 @@ export function createIpcTransport(): ClientTransport {
     onQuit: api.onQuitRequested,
     quit: api.requestQuit,
     request(method, params, timeoutMs = 30_000): Promise<unknown> {
+      if (closed) return Promise.reject(new Error('ipc_closed'));
       const id = `ipc-${nextId++}`;
       return new Promise((resolve, reject) => {
         const timer = timeoutMs > 0
@@ -119,7 +122,15 @@ export function createIpcTransport(): ClientTransport {
       return () => connectionHandlers.delete(handler);
     },
     close() {
+      if (closed) return;
+      closed = true;
       stopIncoming();
+      stopHostFault();
+      for (const [id, entry] of pending.entries()) {
+        pending.delete(id);
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        entry.reject(new Error('ipc_closed'));
+      }
       for (const handler of connectionHandlers) handler('disconnected');
     },
   };
