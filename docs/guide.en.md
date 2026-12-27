@@ -447,7 +447,7 @@ Automatic merging of adjacent old compaction blocks is enabled by default and ca
 
 ## Code Mode, deferred tool search, and LSP
 
-`run_code` executes JavaScript orchestration scripts inside an isolated QuickJS-WASM worker thread without Node.js I/O, timers, or network globals. Nested `tools.<name>(args)` calls pass through normal Permission, Policy, and approval checks, and only explicit `text()`, `image()`, or `return` outputs enter the model context. Control limits in user configuration:
+`run_code` executes JavaScript orchestration scripts inside an isolated QuickJS-WASM worker thread without Node.js I/O, timers, or network globals. Nested `tools.<name>(args)` calls pass through normal Permission, Policy, and approval checks. Text emitted via `text()`, `console.log` / `console.info` (and other `console` methods), `image()`, or `return` enters the model context. Control limits in user configuration:
 
 ```toml
 [codemode]
@@ -459,13 +459,13 @@ maxCallsPerRun = 64
 
 Untrusted project configuration can disable or tighten `[codemode]` limits, but cannot raise them. Scripts can start with an optional single-line directive `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}` and persist up to 1 MiB of session-isolated state via `store(key, value)` / `load(key)` when the run succeeds.
 
-Outputs from `image()` are persisted through the session media store when the active model supports images, or replaced with an explicit omitted notice when unsupported. Markdown export (`exportMarkdown`) hides raw nested child tool payloads from `run_code` and attaches a compact `callsSummary`.
+Outputs from `image()` are persisted through the session media store when the active model supports images, or replaced with an explicit omitted notice when unsupported. Markdown export (`exportMarkdown`) hides raw nested child tool payloads from `run_code` while keeping file-change metadata and attaching a compact `callsSummary`.
 
 When deferrable tools (e.g. MCP and custom tools) exceed `[tools].deferThreshold` (default `16`), Ligule exposes core tools plus `tool_search` on the first turn. Activated schemas append in lexicographic order and persist via `toolSearchActivated` across session reopen, while Mode- or Permission-hidden tools remain unreachable; set `deferThreshold = 0` to expose all tools directly.
 
-The `lsp` tool exposes `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, and `diagnostics` using 1-based line and column inputs. Both `[lsp].enabled` and stdio server commands in `[lsp].servers` are governed by trusted user configuration; untrusted project and local layers cannot re-enable `[lsp].enabled` or declare server commands, and Ligule never downloads language server binaries automatically.
+The `lsp` tool exposes `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, and `diagnostics` using 1-based line and column inputs. Because language servers run as Host processes outside the session sandbox, both `lsp` and post-edit diagnostics require `external` permission (`full-access` with `unrestricted` network). Both `[lsp].enabled` and stdio server commands in `[lsp].servers` are governed by trusted user configuration; untrusted project and local layers cannot re-enable `[lsp].enabled` or declare server commands, and Ligule never downloads language server binaries automatically.
 
-When a matching server is already running for a trusted workspace, `edit` and `write` attach bounded incremental diagnostics governed by `[lsp].postEditTimeoutMs` (default `2000 ms`, up to `20` items) without blocking or reverting successful file writes. The Host closes workspace language server processes when the last session retires, permissions drop read or external access, or workspace trust is revoked.
+When a matching server is already running for a trusted workspace and the session has `external` permission, `edit` and `write` attach bounded incremental diagnostics governed by `[lsp].postEditTimeoutMs` (default `2000 ms`) with a default limit of `20` items per file (configurable up to `200` via `[lsp].maxDiagnosticsPerFile`), without blocking or reverting successful file writes. Shared workspace servers follow distinct shutdown rules: retiring a session closes them only when no other session or external runtime owner remains for that workspace, permission narrowing closes them only when `read` or `external` access is lost and no other permitted session remains, and revoking workspace trust closes them immediately.
 
 ## Common errors
 

@@ -451,7 +451,7 @@ extractBatchLimit = 4
 
 ## Code Mode、延迟工具搜索与 LSP
 
-`run_code` 在隔离的 QuickJS-WASM Worker 线程中执行 JavaScript 编排脚本，不开放 Node.js I/O、定时器或网络全局对象。脚本内调用 `tools.<name>(args)` 仍经过正常的 Permission、Policy 与审批检查，只有脚本显式输出的 `text()`、`image()` 或返回值进入模型上下文。可在用户配置中调整上限：
+`run_code` 在隔离的 QuickJS-WASM Worker 线程中执行 JavaScript 编排脚本，不开放 Node.js I/O、定时器或网络全局对象。脚本内调用 `tools.<name>(args)` 仍经过正常的 Permission、Policy 与审批检查。只有脚本通过 `text()`、`console.log` / `console.info` 等日志方法、`image()` 或返回值输出的内容进入模型上下文。可在用户配置中调整上限：
 
 ```toml
 [codemode]
@@ -463,13 +463,13 @@ maxCallsPerRun = 64
 
 不可信项目配置只能禁用或收紧 `[codemode]` 上限，不能调高上限。脚本首行可选写 `// @options: {"max_output_tokens": 2000, "timeout_ms": 30000}`，执行成功时可通过 `store(key, value)` / `load(key)` 按会话隔离地原子保存最多 1 MiB 状态。
 
-脚本调用 `image()` 输出图片时，若当前模型支持图片则经会话媒体存储持久化，不支持时改为显式省略说明。导出 Markdown（`exportMarkdown`）时隐藏 `run_code` 的原始子工具输出，并附加精简的 `callsSummary` 调用摘要。
+脚本调用 `image()` 输出图片时，若当前模型支持图片则经会话媒体存储持久化，不支持时改为显式省略说明。导出 Markdown（`exportMarkdown`）时隐藏 `run_code` 的原始子工具结果正文，但保留文件变化元数据并附加 `callsSummary` 调用摘要。
 
 当可延迟工具（如 MCP 与自定义工具）数量超过 `[tools].deferThreshold`（默认 `16`）时，首轮仅暴露核心工具与 `tool_search`。激活工具按字典序追加并写入 `toolSearchActivated` 事件，重新打开会话后会恢复已激活工具；被 Mode 或 Permission 隐藏的工具不可被搜出或激活，设为 `0` 可全量暴露。
 
-`lsp` 工具提供 `goToDefinition`、`findReferences`、`goToImplementation`、`hover` 与 `diagnostics` 操作，输入与返回均使用 1-based 行列号。启用开关 `[lsp].enabled` 与语言服务器命令 `[lsp].servers` 由可信用户配置控制，不可信项目层与本地层不能重新开启 `[lsp].enabled` 或声明命令，Ligule 也不会自动下载语言服务器。
+`lsp` 工具提供 `goToDefinition`、`findReferences`、`goToImplementation`、`hover` 与 `diagnostics` 操作，输入与返回均使用 1-based 行列号。由于语言服务器以 Host 身份运行且不受会话沙箱限制，`lsp` 与改后诊断均要求会话具备 `external` 权限（`full-access` 且 `unrestricted` 网络）。启用开关 `[lsp].enabled` 与语言服务器命令 `[lsp].servers` 由可信用户配置控制，不可信项目层与本地层不能重新开启 `[lsp].enabled` 或声明命令，Ligule 也不会自动下载语言服务器。
 
-当可信工作区已有对应语言服务器处于运行态时，`edit` 与 `write` 会附带有界增量诊断，超时由 `[lsp].postEditTimeoutMs` 控制（默认 `2000 ms`，最多 `20` 条）。诊断超时或异常不会阻塞或回滚已成功的文件修改；当工作区最后一个会话退休、权限撤销读取/外部访问或工作区取消信任时，Host 会关闭对应语言服务器进程。
+当可信工作区已有对应语言服务器处于运行态且会话具备 `external` 权限时，`edit` 与 `write` 会附带有界增量诊断。超时由 `[lsp].postEditTimeoutMs` 控制（默认 `2000 ms`），每文件默认最多 `20` 条，可通过 `[lsp].maxDiagnosticsPerFile` 配置至 `200` 条。诊断超时或异常不会阻塞或回滚已成功的文件修改。工作区服务器按共享语义回收：退休时仅在无其他同工作区会话且无其他外部 Runtime 持有者时关闭，权限收窄仅在失去 `read` 或 `external` 权限且无其他获准会话时关闭，撤销工作区信任时会立即关闭。
 
 ## 常见问题
 

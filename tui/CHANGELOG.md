@@ -12,8 +12,8 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 - 新增 Code Mode（`run_code` 工具与 `[codemode]` 配置），基于隔离 QuickJS-WASM Worker 运行脚本并经 `kernel.call()` 执行权限校验与 Durable 子调用结算。支持按会话隔离的有界 `store`/`load`、`MediaStore` 持久化 `image()` 输出，以及在导出 Markdown 时附加 `callsSummary`。
 - 新增延迟工具搜索（`tool_search` 与 `[tools].deferThreshold`，默认 `16`），仅统计可延迟工具并在超阈值时精简首轮清单。已激活工具按字典序追加以稳定 `tools_hash`，并通过 `toolSearchActivated` 事件在重开会话时恢复。
-- 新增内置 stdio LSP 接缝（`LSP_SERVICE`）与 `lsp` 工具，支持 1-based 行列号与 0-based UTF-16 坐标互转。`edit`/`write` 按 `[lsp].postEditTimeoutMs`（默认 `2_000 ms`、最多 `20` 条）拉取运行态诊断，同时限制不可信层覆盖 `[lsp].servers`/`[lsp].enabled` 并严格校验访问边界。
-- Host 在工作区最后一个会话退休、权限收窄或工作区取消信任时关闭对应语言服务器进程，并在使用外部运行时时仅清理自身工作区。
+- 新增内置 stdio LSP 接缝（`LSP_SERVICE`）与 `lsp` 工具，要求 `external` 权限并支持 1-based 与 0-based UTF-16 坐标互转。`edit`/`write` 按 `[lsp].postEditTimeoutMs`（默认 `2_000 ms`）和 `[lsp].maxDiagnosticsPerFile`（默认最多 `20` 条，可配置至 `200` 条）拉取诊断，且不可信层禁止声明 `[lsp].servers` 或重开 `[lsp].enabled`。
+- 共享工作区语言服务器仅在无其他会话或外部持有者时随退休关闭。权限收窄仅在无其他获准会话时关闭，取消信任则立即关闭。
 
 ### English
 
@@ -21,8 +21,8 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 - Added Code Mode (`run_code` tool and `[codemode]` config) running inside isolated QuickJS-WASM worker threads with nested `tools.*` calls routed through `kernel.call()` for permission, policy, approval, and Durable child settlement. Supports session-isolated atomic `store`/`load` (`1 MiB`), `MediaStore`-backed `image()` outputs, and `callsSummary` in Markdown exports.
 - Added deferred tool search (`tool_search` tool and `[tools].deferThreshold`, default `16`) counting deferrable tools only to keep initial manifests compact. Activated schemas append in deterministic lexicographic order for `tools_hash` stability and persist via `toolSearchActivated` across session reopen.
-- Added built-in stdio LSP support (`LSP_SERVICE`), the `lsp` tool (1-based line/column conversion over 0-based UTF-16 coordinates), and bounded post-edit diagnostics on `edit`/`write` via `[lsp].postEditTimeoutMs` (default `2_000 ms`, max `20` items). Untrusted config layers cannot declare `[lsp].servers` commands or re-enable `[lsp].enabled`, and strict boundary checks filter returned locations.
-- Host now closes workspace language server processes on last-session retirement, permission narrowing, or trust revocation, and scopes cleanup to its own workspaces when sharing an external runtime.
+- Added built-in stdio LSP support (`LSP_SERVICE`), the `lsp` tool (requiring `external` permission and converting between 1-based and 0-based UTF-16 coordinates), and bounded post-edit diagnostics on `edit`/`write` via `[lsp].postEditTimeoutMs` (default `2_000 ms`) and `[lsp].maxDiagnosticsPerFile` (default up to `20`, configurable to `200`). Untrusted config layers cannot declare `[lsp].servers` commands or re-enable `[lsp].enabled`, and strict boundary checks filter returned locations.
+- Shared workspace language servers close on session retirement only when no other session or external runtime owner remains, on permission narrowing only when `read` or `external` access is lost and no other permitted session remains, and immediately on trust revocation.
 
 ## [0.1.6] - 2026-12-26
 
