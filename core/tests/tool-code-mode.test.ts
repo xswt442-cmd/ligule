@@ -174,8 +174,30 @@ describe('run_code tool', () => {
         }, { callId: 'outer-5', sessionId: 'cm-session', runId: 'run-1' }) as { text: string };
         assert.equal(loaded.text, '7');
 
-        const rawStore = JSON.parse(await readFile(join(sessionDir, 'codemode-store.json'), 'utf8')) as Record<string, unknown>;
+        const rawStore = JSON.parse(await readFile(join(sessionDir, 'cm-session.codemode-store.json'), 'utf8')) as Record<string, unknown>;
         assert.deepEqual(rawStore, { counter: 7 });
+
+        // Another session sharing the same directory must not see or overwrite cm-session's store.
+        const otherSession = await kernel.call('run_code', {
+          code: `return load('counter') ?? 'missing';`,
+        }, { callId: 'outer-6', sessionId: 'other-session', runId: 'run-2' }) as { text: string };
+        assert.equal(otherSession.text, 'missing');
+
+        // @options.timeout_ms must take effect (not be shadowed by maxTimeoutMs).
+        const startTimeout = Date.now();
+        await assert.rejects(
+          () => kernel.call('run_code', {
+            code: `// @options: {"timeout_ms": 120}\nwhile (true) {}`,
+          }, { callId: 'outer-7', sessionId: 'cm-session', runId: 'run-3' }),
+          /codemode_timeout/,
+        );
+        assert.ok(Date.now() - startTimeout < 10_000, 'timeout_ms directive should trigger quickly');
+
+        // @options.max_output_tokens must truncate large output.
+        const truncated = await kernel.call('run_code', {
+          code: `// @options: {"max_output_tokens": 32}\nreturn 'a'.repeat(500);`,
+        }, { callId: 'outer-8', sessionId: 'cm-session', runId: 'run-4' }) as { text: string };
+        assert.match(truncated.text, /\.\.\.\[truncated\]/);
       } finally {
         if (typeof dispose === 'function') dispose();
       }

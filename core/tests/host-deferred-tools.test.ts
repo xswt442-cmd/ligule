@@ -138,6 +138,13 @@ test('Host defers 30+ custom tools, activates via tool_search, and keeps tools_h
     await host.handle({ method: 'run.start', params: { sessionId, input: 'follow up' } }, client);
     const hash4 = prefixDigestOf(staticSystemPrefixOf(requests[3]?.system ?? ''), requests[3]?.tools ?? []).toolsHash;
     assert.equal(hash3, hash4, 'tools_hash must remain constant on subsequent run without new activations');
+
+    // Run 3: close and reopen session from persisted JSONL -> activated tool must still be hydrated in manifest!
+    await host.handle({ method: 'session.close', params: { sessionId } }, client);
+    await host.handle({ method: 'session.open', params: { sessionId } }, client);
+    await host.handle({ method: 'run.start', params: { sessionId, input: 'after reopen' } }, client);
+    const reopenedTools = (requests[4]?.tools ?? []).map((t) => (t as { name?: string; function?: { name?: string } }).name ?? (t as { function?: { name?: string } }).function?.name ?? '');
+    assert.ok(reopenedTools.includes('custom_telemetry_query'), `expected activated tool hydrated after reopen: ${reopenedTools.join(',')}`);
   } finally {
     await host?.release();
     if (previousHome === undefined) delete process.env.LIGULE_HOME;

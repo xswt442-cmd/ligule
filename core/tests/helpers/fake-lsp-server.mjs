@@ -107,9 +107,10 @@ function handleMessage(msg) {
       ...(includeDecl ? [{ uri, range: { start: { line: 0, character: 9 }, end: { line: 0, character: 14 } } }] : []),
       { uri, range: { start: { line: 2, character: 0 }, end: { line: 2, character: 5 } } },
     ];
-    // Include an out-of-workspace file URI to prove manager filters symlink/boundary escapes.
+    // Include an out-of-boundary real file URI when provided via env, or fallback.
+    const outsideRef = process.env.LIGULE_FAKE_LSP_OUTSIDE_FILE || resolve('/nonexistent-outside-root/secret.ts');
     results.push({
-      uri: pathToFileURL(resolve('/nonexistent-outside-root/secret.ts')).toString(),
+      uri: pathToFileURL(outsideRef).toString(),
       range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
     });
     send({ jsonrpc: '2.0', id: msg.id, result: results });

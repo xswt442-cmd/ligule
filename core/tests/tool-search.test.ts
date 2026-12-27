@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { createConfig, DEFAULT_TOOLS_DEFER_THRESHOLD, toolsDeferThresholdOf } from '../dist/config.js';
 import { createKernel } from '../dist/kernel/kernel.js';
 import { createPermissionContext } from '../dist/kernel/permission.js';
+import { parseSessionEvents } from '../dist/session/format.js';
 import {
   CORE_DIRECT_TOOLS,
   createDeferredToolState,
@@ -117,9 +118,10 @@ describe('tool_search deferred loading', () => {
     const res = await kernel.call('mcp_srv_tool_17', { id: 'ABC-42' }) as { tool: string; args: { id: string } };
     assert.deepEqual(res, { tool: '17', args: { id: 'ABC-42' } });
 
-    // Hydration from persisted events reproduces the exact same activated set.
+    // Hydration from persisted events (through real parseSessionEvents) reproduces the exact same activated set.
+    const parsed = parseSessionEvents(events as never[]);
     const restored = createDeferredToolState();
-    restored.hydrateFromEvents(events);
+    restored.hydrateFromEvents(parsed.events as Record<string, unknown>[]);
     assert.deepEqual(restored.list(), ['mcp_srv_tool_03', 'mcp_srv_tool_17']);
   });
 

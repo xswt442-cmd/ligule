@@ -25,7 +25,7 @@ function makeKernel(config: ReturnType<typeof createConfig>, lspService: ReturnT
     }),
     postEditDiagnostics: () => (input) => collectPostEditDiagnostics(lspService, {
       ...input,
-      timeoutMs: lspConfig.postEditDiagnosticsTimeoutMs,
+      timeoutMs: lspConfig.postEditTimeoutMs,
       maxItems: lspConfig.maxDiagnosticsPerFile,
     }),
   });
@@ -77,7 +77,7 @@ test('edit attaches truncated incremental diagnostics when LSP is running', asyn
       boundary: workspace,
       lsp: {
         maxDiagnosticsPerFile: 20,
-        postEditDiagnosticsTimeoutMs: 2000,
+        postEditTimeoutMs: 2000,
         servers: [{
           languageId: 'typescript',
           extensions: ['.ts'],
@@ -125,7 +125,7 @@ test('edit preserves file write when post-edit diagnostics time out', async () =
       workspaceRoot: workspace,
       boundary: workspace,
       lsp: {
-        postEditDiagnosticsTimeoutMs: 150,
+        postEditTimeoutMs: 150,
         servers: [{
           languageId: 'typescript',
           extensions: ['.ts'],

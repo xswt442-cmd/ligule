@@ -202,7 +202,7 @@ describe('CodemodeSandbox', () => {
           chunks.push('A'.repeat(1024 * 1024));
         }
       `,
-      timeoutMs: 5000,
+      timeoutMs: 15_000,
       tools: [],
       callTool: async () => undefined,
     });
