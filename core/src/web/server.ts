@@ -6,7 +6,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { KernelError } from '../errors.js';
 import {
@@ -183,6 +183,47 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
     res.end(JSON.stringify({ error: { code } }));
   };
 
+  // Match each requested path segment against readdir entries so user input never enters filesystem path APIs.
+  const resolveStaticEntry = async (
+    root: string,
+    segs: readonly string[],
+  ): Promise<{ path: string } | 'forbidden' | 'not_found'> => {
+    const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
+    let currentDir = root;
+    for (let i = 0; i < segs.length; i += 1) {
+      let entries;
+      try {
+        entries = await readdir(currentDir, { withFileTypes: true });
+      } catch {
+        return 'not_found';
+      }
+      const match = entries.find((entry) => entry.name === segs[i]);
+      if (match === undefined) {
+        return 'not_found';
+      }
+      const nextPath = resolve(currentDir, match.name);
+      let resolvedNext: string;
+      let info;
+      try {
+        resolvedNext = await realpath(nextPath);
+        if (!resolvedNext.startsWith(rootPrefix)) {
+          return 'forbidden';
+        }
+        info = await stat(resolvedNext);
+      } catch {
+        return 'not_found';
+      }
+      if (i === segs.length - 1) {
+        return info.isFile() ? { path: resolvedNext } : 'not_found';
+      }
+      if (!info.isDirectory()) {
+        return 'not_found';
+      }
+      currentDir = resolvedNext;
+    }
+    return 'not_found';
+  };
+
   const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       applySecurityHeaders(res);
@@ -289,49 +330,30 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         sendError(res, 403, 'web_path_forbidden');
         return;
       }
-      const isWithinStaticRoot = (absPath: string): boolean =>
-        absPath === realStaticRoot || absPath.startsWith(`${realStaticRoot}${sep}`);
-
-      const candidatePath = resolve(realStaticRoot, relPath);
-      if (!isWithinStaticRoot(candidatePath)) {
+      let resolved = await resolveStaticEntry(realStaticRoot, segments);
+      if (resolved === 'forbidden') {
         sendError(res, 403, 'web_path_forbidden');
         return;
       }
-      let targetPath: string;
-      let fileInfo;
-      try {
-        targetPath = await realpath(candidatePath);
-        if (!isWithinStaticRoot(targetPath)) {
-          sendError(res, 403, 'web_path_forbidden');
-          return;
-        }
-        fileInfo = await stat(targetPath);
-      } catch {
+      if (resolved === 'not_found') {
         // SPA fallback to index.html for extension-less routes only.
         if (extname(relPath) !== '') {
           sendError(res, 404, 'web_static_not_found');
           return;
         }
-        try {
-          const fallbackPath = await realpath(resolve(realStaticRoot, 'index.html'));
-          if (!isWithinStaticRoot(fallbackPath)) {
-            sendError(res, 403, 'web_path_forbidden');
-            return;
-          }
-          targetPath = fallbackPath;
-          fileInfo = await stat(targetPath);
-        } catch {
+        resolved = await resolveStaticEntry(realStaticRoot, ['index.html']);
+        if (resolved === 'forbidden') {
+          sendError(res, 403, 'web_path_forbidden');
+          return;
+        }
+        if (resolved === 'not_found') {
           sendError(res, 404, 'web_static_not_found');
           return;
         }
       }
-      if (!fileInfo.isFile()) {
-        sendError(res, 404, 'web_static_not_found');
-        return;
-      }
 
-      const body = await readFile(targetPath);
-      const mime = MIME_TYPES[extname(targetPath).toLowerCase()] ?? 'application/octet-stream';
+      const body = await readFile(resolved.path);
+      const mime = MIME_TYPES[extname(resolved.path).toLowerCase()] ?? 'application/octet-stream';
       res.writeHead(200, { 'Content-Type': mime });
       res.end(body);
     } catch (error) {
