@@ -6,7 +6,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
-import { extname, resolve } from 'node:path';
+import { extname, resolve, sep } from 'node:path';
 import { KernelError } from '../errors.js';
 import { resolveWithin } from '../capability/paths.js';
 import {
@@ -264,9 +264,19 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       }
 
       const relPath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+      const segments = relPath.split('/');
+      if (segments.some((seg) => seg === '' || seg === '.' || seg === '..' || seg.includes('\\') || seg.includes('\0'))) {
+        sendError(res, 403, 'web_path_forbidden');
+        return;
+      }
+      const candidatePath = resolve(staticRoot, relPath);
+      if (candidatePath !== staticRoot && !candidatePath.startsWith(`${staticRoot}${sep}`)) {
+        sendError(res, 403, 'web_path_forbidden');
+        return;
+      }
       let targetPath: string;
       try {
-        targetPath = await resolveWithin(staticRoot, relPath, { cwd: staticRoot });
+        targetPath = await resolveWithin(staticRoot, candidatePath, { cwd: staticRoot });
       } catch {
         sendError(res, 403, 'web_path_forbidden');
         return;

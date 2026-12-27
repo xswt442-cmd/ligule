@@ -74,12 +74,12 @@ test('the TUI steers the active Run through its Host id and reports acceptance',
   const firstRequest = new Promise<void>((resolve) => { reportFirstRequest = resolve; });
   let holdFirstResponse = true;
 
-  await withTuiHost(async (context) => withApp(context, async ({ frame, type, wait }) => {
+  await withTuiHost(async (context) => withApp(context, async ({ output, type, wait }) => {
     await type('Start a route task.');
     await firstRequest;
     try {
       await type('/steer Keep the public route unchanged.');
-      await wait(() => frame().includes('输入已加入当前运行'));
+      await wait(() => output().includes('输入已加入当前运行'));
       assert.ok(context.requests.some((request) => request.method === 'run.steer'), 'the command uses the shared Host protocol');
     } finally { releaseFirstResponse(); }
     await wait(() => context.providerRequests.length === 2);
