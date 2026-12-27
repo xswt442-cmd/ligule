@@ -40,9 +40,24 @@ test('lsp tool converts 1-based coordinates to 0-based UTF-16 and handles hover/
   });
 
   try {
-    const kernel = createKernel({
+    const restrictedKernel = createKernel({
       config,
       permission: createPermissionContext('workspace-write', 'policy', {
+        filesystemRead: 'full',
+        filesystemWrite: 'full',
+        network: 'full',
+        process: 'full',
+      }),
+    });
+    createLspPlugin({ lspService, lspConfig: lspConfigOf(config) }).setup(restrictedKernel);
+    await assert.rejects(
+      () => restrictedKernel.call('lsp', { operation: 'diagnostics', filePath: 'demo.ts' }),
+      /permission_external_access_requires_full_access/,
+    );
+
+    const kernel = createKernel({
+      config,
+      permission: createPermissionContext('full-access', 'unrestricted', {
         filesystemRead: 'full',
         filesystemWrite: 'full',
         network: 'full',

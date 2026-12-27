@@ -187,7 +187,7 @@ describe('run_code tool', () => {
         const startTimeout = Date.now();
         await assert.rejects(
           () => kernel.call('run_code', {
-            code: `// @options: {"timeout_ms": 120}\nwhile (true) {}`,
+            code: `// @options: {"timeout_ms": 250}\nwhile (true) {}`,
           }, { callId: 'outer-7', sessionId: 'cm-session', runId: 'run-3' }),
           /codemode_timeout/,
         );

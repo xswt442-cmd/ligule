@@ -40,13 +40,28 @@ function publishDiagnostics(uri, text, version) {
   send({
     jsonrpc: '2.0',
     method: 'textDocument/publishDiagnostics',
+    params: mode === 'versionless-diagnostics' ? { uri, diagnostics } : { uri, version, diagnostics },
+  });
+}
+
+function publishManyDiagnostics(uri, version, count) {
+  const diagnostics = Array.from({ length: count }, (_, i) => ({
+    range: { start: { line: i, character: 0 }, end: { line: i, character: 1 } },
+    severity: 1,
+    source: 'mock-lsp',
+    code: `E${String(i + 1).padStart(3, '0')}`,
+    message: `Diagnostic ${i + 1}`,
+  }));
+  send({
+    jsonrpc: '2.0',
+    method: 'textDocument/publishDiagnostics',
     params: { uri, version, diagnostics },
   });
 }
 
 function handleMessage(msg) {
   if (msg.method === 'initialize') {
-    send({
+    const reply = () => send({
       jsonrpc: '2.0',
       id: msg.id,
       result: {
@@ -59,6 +74,11 @@ function handleMessage(msg) {
         },
       },
     });
+    if (mode === 'slow-init') {
+      setTimeout(reply, 400).unref();
+    } else {
+      reply();
+    }
     return;
   }
   if (msg.method === 'initialized') {
@@ -67,7 +87,8 @@ function handleMessage(msg) {
   if (msg.method === 'textDocument/didOpen') {
     const { uri, text, version } = msg.params.textDocument;
     docs.set(uri, { text, version });
-    publishDiagnostics(uri, text, version);
+    if (mode === 'many-diagnostics') publishManyDiagnostics(uri, version, 205);
+    else publishDiagnostics(uri, text, version);
     return;
   }
   if (msg.method === 'textDocument/didChange') {
@@ -76,6 +97,8 @@ function handleMessage(msg) {
     docs.set(uri, { text, version });
     if (mode === 'slow-diagnostics') {
       setTimeout(() => publishDiagnostics(uri, text, version), 3000).unref();
+    } else if (mode === 'many-diagnostics') {
+      publishManyDiagnostics(uri, version, 205);
     } else {
       publishDiagnostics(uri, text, version);
     }

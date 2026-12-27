@@ -194,12 +194,12 @@ describe('CodemodeSandbox', () => {
   });
 
   it('rejects memory bombs at memoryLimitBytes with codemode_oom', async () => {
-    const sandbox = new CodemodeSandbox({ memoryLimitBytes: 8 * 1024 * 1024 });
+    const sandbox = new CodemodeSandbox({ memoryLimitBytes: 4 * 1024 * 1024 });
     const result = await sandbox.execute({
       source: `
         const chunks = [];
         while (true) {
-          chunks.push('A'.repeat(1024 * 1024));
+          chunks.push(new Uint8Array(1024 * 1024));
         }
       `,
       timeoutMs: 15_000,
@@ -326,5 +326,62 @@ describe('CodemodeSandbox', () => {
     });
     assert.equal(bad.ok, false);
     assert.match(bad.error?.message ?? '', /remote URLs are rejected/i);
+  });
+
+  it('accounts exact serialized JSON overhead in store() budget and bounds deletedKeys', async () => {
+    const sandbox = new CodemodeSandbox();
+    // Exact boundary test: 4 keys x 262139 chars fits raw key+value sum,
+    // but exceeds 1 MiB once quotes, colons, commas, and outer braces are counted.
+    const exactJsonOver = await sandbox.execute({
+      source: `
+        store('a', 'x'.repeat(262139));
+        store('b', 'x'.repeat(262139));
+        store('c', 'x'.repeat(262139));
+        store('d', 'x'.repeat(262139));
+      `,
+      tools: [],
+      callTool: async () => undefined,
+    });
+    assert.equal(exactJsonOver.ok, false);
+    assert.equal(exactJsonOver.error?.code, 'codemode_store_limit');
+
+    // Deleting non-existent or newly-created-then-deleted keys must NOT pollute deletedKeys.
+    const deletes = await sandbox.execute({
+      source: `
+        store('missing1', undefined);
+        store('missing2', undefined);
+        store('temp', 'value');
+        store('temp', undefined);
+        store('existing', undefined);
+        return 'done';
+      `,
+      storeSnapshot: { existing: 'keep-until-deleted' },
+      tools: [],
+      callTool: async () => undefined,
+    });
+    assert.equal(deletes.ok, true);
+    assert.deepEqual(deletes.storeWrites, { set: {}, delete: ['existing'] });
+  });
+
+  it('waits for in-flight host tool calls to settle before resolving', async () => {
+    const sandbox = new CodemodeSandbox();
+    let settled = false;
+    const result = await sandbox.execute({
+      source: `
+        // Fire without awaiting; sandbox must wait for the host call to settle before returning.
+        void tools.slowOp({});
+        return 'early';
+      `,
+      tools: [{ name: 'slowOp', description: 'slow host call' }],
+      callTool: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        settled = true;
+        return { done: true };
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.returnValue, 'early');
+    assert.equal(settled, true, 'host tool call must finish settling before sandbox.execute() resolves');
+    assert.equal(sandbox.activeWorkers, 0);
   });
 });
