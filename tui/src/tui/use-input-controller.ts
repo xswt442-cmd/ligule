@@ -1,5 +1,5 @@
-import { useApp, useInput, usePaste } from 'ink';
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useApp, useInput, usePaste } from './renderer/index.js';
+import { useEffect, type Dispatch, type RefObject, type SetStateAction } from './renderer/index.js';
 import { insertMention, type Candidate } from './commands.js';
 import { editDraft, isTypingRun, moveDraftCaret, type DraftState } from './draft.js';
 import { editInExternalEditor, type EditorOutcome } from './editor.js';

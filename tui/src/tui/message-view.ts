@@ -1,6 +1,6 @@
-import { createElement as h, Fragment, useMemo } from 'react';
-import type { ReactElement } from 'react';
-import { Box, Text } from 'ink';
+import { createElement as h, Fragment, useMemo } from './renderer/index.js';
+import type { ReactElement } from './renderer/index.js';
+import { Box, Text } from './renderer/index.js';
 import { textOf as chooseText, type Locale } from '@ligule/core/tui.js';
 import { displayWidth } from './commands.js';
 import type { MarkdownLine } from './markdown.js';

@@ -1,7 +1,7 @@
 // 资源与执行细节命令：/tool 查看一次工具调用的结果页与检查摘要，/exec 管理有限命令的执行句柄。
 // 两者都只读会话记录定位目标，再向 Host 查询细节；不直接访问记录或进程。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient, TuiExecutionReference } from '../app.js';
 import { parseExecCommand, parseToolCommand } from '../commands.js';
 import { errorCode } from '../error-text.js';

@@ -1,7 +1,7 @@
 // 异步子任务命令：列出、查状态、等待、补充输入与取消。
 // 引用来自会话记录或已知清单；Host 负责子任务的状态与收束。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient, TuiSubrunReference, TuiSubrunStatus } from '../app.js';
 import { parseSubrunCommand, type SubrunCommand } from '../commands.js';
 import { errorCode } from '../error-text.js';

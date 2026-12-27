@@ -1,7 +1,7 @@
 // 外控授权面板：列出、复制本地 MCP 配置、撤销，以及创建向导的入口。
 // 授权内容与版本由 Host 持有；TUI 只在确认后提交，不保存第二份授权状态。
-import { useCallback, useRef } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback, useRef } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient } from '../app.js';
 import { agentMcpConfig } from '../agent-mcp.js';
 import { copyToClipboard } from '../clipboard.js';

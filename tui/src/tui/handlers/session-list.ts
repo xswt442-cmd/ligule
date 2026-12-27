@@ -1,7 +1,7 @@
 // 会话列表与搜索命令：列表由 Host 扫描记录后交给选择器，搜索由 Host 返回会话与事件序号。
 // TUI 不直接访问记录目录；异步结果要同时核对所属会话与选择器代次。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { Locale, SessionSummary } from '@ligule/core/tui.js';
 import type { TuiClient } from '../app.js';
 import { findLines } from '../commands.js';

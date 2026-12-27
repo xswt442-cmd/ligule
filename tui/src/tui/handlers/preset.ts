@@ -1,7 +1,7 @@
 // 任务预设命令：列出、预览与在当前活动父任务下启动预设子任务。
 // 预设目录与执行都由 Host 负责；TUI 只显示结果，并登记新的子任务引用供后续查看。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient, TuiSubrunReference } from '../app.js';
 import { parsePresetCommand, type PresetCommand } from '../commands.js';
 import { errorCode } from '../error-text.js';

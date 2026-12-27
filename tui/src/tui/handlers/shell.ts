@@ -1,5 +1,5 @@
 // 本地界面命令：退出与帮助面板。两者只改动当前界面状态，不触发 Host 请求。
-import { useCallback } from 'react';
+import { useCallback } from '../renderer/index.js';
 
 export type ShellCommandDeps = {
   readonly exitTui: (savedDraft?: string) => void;

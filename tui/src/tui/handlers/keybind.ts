@@ -1,6 +1,6 @@
 // 快捷键绑定命令：查看、修改、恢复默认与解决冲突。
 // 动作名称保持稳定；显示文本和实际按键行为共用同一份配置，冲突在保存前拒绝。
-import { useCallback } from 'react';
+import { useCallback } from '../renderer/index.js';
 import { CURRENT, ENGLISH_LABELS, ENGLISH_VIEWS, KEYMAP, conflictsIn, defaultSpecs, formatKeys, parseSpec } from '../keymap.js';
 import type { TerminalAction } from '../keymap.js';
 import type { Locale } from '@ligule/core/tui.js';

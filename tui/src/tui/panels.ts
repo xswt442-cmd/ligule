@@ -1,6 +1,6 @@
-import { createElement, useEffect, useState } from 'react';
-import type { ReactElement, ReactNode } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { createElement, useEffect, useState } from './renderer/index.js';
+import type { ReactElement, ReactNode } from './renderer/index.js';
+import { Box, Text, useInput } from './renderer/index.js';
 import type { Locale } from '@ligule/core/tui.js';
 import { hit, keyHint } from './keymap.js';
 import { HELP_TABS, helpEntries, helpTabTitle, type HelpTab } from './help.js';

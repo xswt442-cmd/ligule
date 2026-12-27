@@ -1,6 +1,6 @@
-import { createElement as h } from 'react';
-import type { ReactElement } from 'react';
-import { Box, Text } from 'ink';
+import { createElement as h } from './renderer/index.js';
+import type { ReactElement } from './renderer/index.js';
+import { Box, Text } from './renderer/index.js';
 import { textOf, type Locale } from '@ligule/core/tui.js';
 import { displayWidth } from './commands.js';
 import { keyHint } from './keymap.js';

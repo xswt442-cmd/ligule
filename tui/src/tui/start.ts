@@ -1,8 +1,8 @@
 // TUI 与 Host 在同一进程中运行，通过 `core/src/host/memory.ts` 的内存连接通信。
 // TUI 使用与 Desktop 相同的协议，包括会话、轮次、通知和审批请求。
 // Ink 和 React 是可选依赖；缺少时 TUI 返回 `tui_dependency_missing`，其他 CLI 命令仍可使用。
-import { createElement } from 'react';
-import { render, type RenderOptions } from 'ink';
+import { createElement } from './renderer/index.js';
+import { render, type RenderOptions } from './renderer/index.js';
 import { createConnection, createInteractivePermissionContext, createMemoryConnectionPair, openHostRuntimeStorage, serveHost } from '@ligule/core/tui.js';
 import { connectTuiClientToDaemon, type DaemonTuiClientBridge } from './daemon-attach.js';
 import { App } from './app.js';

@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useEffect, type Dispatch, type RefObject, type SetStateAction } from './renderer/index.js';
 import type { HostExternalControlSnapshot, Locale, SessionEvent } from '@ligule/core/tui.js';
 import type { QuestionState, TuiClient } from './app.js';
 import { errorCode } from './error-text.js';

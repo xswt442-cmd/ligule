@@ -1,6 +1,6 @@
-import { createElement, useEffect, useState } from 'react';
-import type { ReactElement } from 'react';
-import { Text, useInput, usePaste } from 'ink';
+import { createElement, useEffect, useState } from './renderer/index.js';
+import type { ReactElement } from './renderer/index.js';
+import { Text, useInput, usePaste } from './renderer/index.js';
 import { textOf, type Locale, type SessionSummary } from '@ligule/core/tui.js';
 import { editDraft } from './draft.js';
 import { hit, keyHint } from './keymap.js';

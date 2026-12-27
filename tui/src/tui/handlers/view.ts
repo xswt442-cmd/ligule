@@ -1,8 +1,8 @@
 // 视图与本地交互命令：复制最近回答、导出会话记录、查看单条记录。
 // 复制读取已落盘记录后交给剪贴板；导出由 Host 排版并写入；查看只更新界面详情。
 import { resolve } from 'node:path';
-import { useCallback, useRef } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback, useRef } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { Locale } from '@ligule/core/tui.js';
 import type { TuiClient } from '../app.js';
 import { branchOf } from '../branch-reference.js';

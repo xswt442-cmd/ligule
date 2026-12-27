@@ -1,7 +1,7 @@
 // 会话记录维护命令：重命名、归档/取消归档，以及压缩上下文。
 // 名称与归档状态由 Host 写入记录，TUI 不维护第二份副本。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient, TuiStatus } from '../app.js';
 import { applyCompactionStatus, compactionStartAllowed } from '../compaction-status.js';
 import { errorCode } from '../error-text.js';

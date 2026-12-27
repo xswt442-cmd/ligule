@@ -1,7 +1,7 @@
 // 会话能力命令：系统权限、屏幕截图授权与浏览器状态。
 // 权限与截图由 Host 核验并持久化；外控只读会话只能观察，不能本地改变这些能力。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient, TuiStatus } from '../app.js';
 import { errorCode } from '../error-text.js';
 import type { TranscriptItem } from '../transcript.js';

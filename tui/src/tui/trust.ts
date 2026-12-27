@@ -1,5 +1,5 @@
-import { createElement, useState } from 'react';
-import { Box, Text, render, useInput, usePaste, type RenderOptions } from 'ink';
+import { createElement, useState } from './renderer/index.js';
+import { Box, Text, render, useInput, usePaste, type RenderOptions } from './renderer/index.js';
 import type { Locale } from '@ligule/core/tui.js';
 import { isTrusted, setTrusted, trustPathOf } from './trust-store.js';
 

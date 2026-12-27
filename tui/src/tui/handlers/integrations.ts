@@ -1,6 +1,6 @@
 // 外部集成命令：MCP Server 的增删/信任/工具清单、用户扩展开关、工作区信任撤销。
 // 这些命令只依赖 Host 连接、当前会话、通知出口与信任存储；MCP 信任待确认状态由本模块独占。
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from '../renderer/index.js';
 import type { TuiClient } from '../app.js';
 import { parseExtensionsCommand, parseMcpCommand, usageText, type McpTrustScope } from '../commands.js';
 import { errorCode, errorMessage } from '../error-text.js';

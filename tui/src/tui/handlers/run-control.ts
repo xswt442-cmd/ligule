@@ -1,7 +1,7 @@
 // 运行控制命令：界面队列的查看/暂停/继续/收回/清空，以及向当前运行追加输入。
 // 队列是界面暂存，命令不修改会话记录；steer 通过 Host 协议把输入交给当前运行。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { TuiClient, TuiStatus } from '../app.js';
 import { errorCode } from '../error-text.js';
 import { queuedLine } from '../queue-text.js';

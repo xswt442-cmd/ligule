@@ -1,7 +1,7 @@
 // 用量与请求诊断命令：/usage 输出 Host 的只读聚合与最近一次复审，/usage requests 管理本地请求诊断。
 // TUI 不自己累加事件；会话记录读不到时如实报错，不把“读不到”说成“没有”。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { Locale, UsageBucket, UsageSummary } from '@ligule/core/tui.js';
 import type { TuiClient } from '../app.js';
 import { errorCode } from '../error-text.js';

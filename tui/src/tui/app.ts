@@ -1,8 +1,8 @@
 // TUI 负责显示会话记录和流式内容，并将键盘操作转换为 Host 协议调用。
 // 协议帧由 `core/src/host/connection.ts` 处理；此处不直接读写帧。
 // 纯函数和命令表从此模块导出，供自动检查和界面复用。
-import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Box, Static, Text, useApp } from 'ink';
+import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './renderer/index.js';
+import { Box, Static, Text, useApp } from './renderer/index.js';
 import { answerOf, candidatesOf, describeChange, findUiCommand, localizedCommand, mentionToken, resolveSessionId, routeInput } from './commands.js';
 import { pushHistory } from '@ligule/core/tui.js';
 import { searchHistory } from './history.js';

@@ -1,7 +1,7 @@
 // 配置与权限类命令：凭据状态、模型选择、思考强度、工具模式、审批方式。
 // 这些命令共享“读当前状态、调用 Host、刷新界面状态”的路径，由 App 传入。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { Locale } from '@ligule/core/tui.js';
 import type { TuiClient, TuiStatus } from '../app.js';
 import { errorCode, errorMessage } from '../error-text.js';

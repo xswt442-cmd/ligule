@@ -1,6 +1,6 @@
 // 只读信息命令：当前工具清单与会话状态摘要。两者都只读取 Host 的 status.get，并同步界面状态。
-import { useCallback } from 'react';
-import type { MutableRefObject } from 'react';
+import { useCallback } from '../renderer/index.js';
+import type { MutableRefObject } from '../renderer/index.js';
 import type { Locale } from '@ligule/core/tui.js';
 import type { TuiClient, TuiStatus } from '../app.js';
 import { activeRunBudgetSegment, contextSegment } from '../status-line.js';

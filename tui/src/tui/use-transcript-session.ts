@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type RefObject } from 'react';
+import { useCallback, useRef, useState, type RefObject } from './renderer/index.js';
 import type { Locale, SessionEvent } from '@ligule/core/tui.js';
 import { maxTranscriptSequence, transcriptRows, type TranscriptItem } from './transcript.js';
 
