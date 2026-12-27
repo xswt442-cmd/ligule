@@ -16,6 +16,7 @@ import { createManagedProcessRegistry, managedProcessPlugin } from '../capabilit
 import { codemodeConfigOf } from '../codemode/config.js';
 import { lspConfigOf } from '../lsp/config.js';
 import type { LspService } from '../lsp/types.js';
+import type { WorktreeRecord, WorktreeService } from '../worktree/manager.js';
 import { createCodeModePlugin } from './code-mode.js';
 import { createLspPlugin, collectPostEditDiagnostics } from './lsp.js';
 import { permissionDenial } from '../kernel/permission.js';
@@ -116,6 +117,7 @@ export interface SubagentDeps {
   /** Optional durable task engine binding subrun lifecycles as child tasks of the parent turn. */
   readonly durable?: DurableEngine;
   readonly lspService?: LspService;
+  readonly worktreeService?: WorktreeService;
   readonly onModelUsage?: import('../kernel/loop.js').LoopOptions['onModelUsage'];
 }
 
@@ -173,6 +175,7 @@ interface ChildRunLifecycle {
   readonly onStarted: (child: ChildRunStarted) => void;
   readonly onContextPersisted?: () => void;
   readonly onProgress: (event: LoopProgressEvent) => void;
+  readonly onWorktreeCreated?: (worktree: WorktreeRecord) => void;
 }
 
 function deferred<TResult>() {
@@ -366,6 +369,11 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
         source,
         prepared,
         onSlotAcquired: releaseReservation,
+        onWorktreeCreated: (worktree) => {
+          record.worktreeId = worktree.id;
+          record.branch = worktree.branch;
+          record.worktreePath = worktree.worktreePath;
+        },
         onStarted: (child) => {
           record.sessionId = child.sessionId;
           record.runId = child.runId;
@@ -669,6 +677,7 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
             loopIterations: { type: 'integer', minimum: 1, description: 'optional child iteration limit; it cannot exceed the parent session limit' },
             modelCalls: { type: 'integer', minimum: 1, description: 'optional child model-call limit; it cannot exceed the parent session limit' },
             outputSchema: { type: 'object', description: 'Optional supported JSON Schema for the child result. A valid value must be submitted with the child-only ligule_delegation_result tool.' },
+            worktree: { type: 'boolean', description: 'Optional. When true, creates an isolated Git worktree and branch for this child run and binds its workspaceRoot and boundary to that worktree.' },
           },
           additionalProperties: false,
           required: ['task'],
@@ -750,6 +759,32 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
           try {
             const id = lifecycle?.sessionId ?? await registry.nextSessionId();
             const subrunId = lifecycle?.subrunId ?? id;
+            let isolatedWorktree: WorktreeRecord | undefined;
+            if (args.worktree === true) {
+              if (deps.worktreeService === undefined) {
+                throw new KernelError('worktree_service_unavailable', { detail: 'worktree isolation requested but WORKTREE_SERVICE is not configured' });
+              }
+              const repoRoot = typeof deps.config.workspaceRoot === 'string'
+                ? deps.config.workspaceRoot : boundaryOf(deps.config);
+              isolatedWorktree = await deps.worktreeService.createWorktree({
+                repoRoot,
+                branch: `ligule/${id}`,
+                ownerSessionId: id,
+              });
+              lifecycle?.onWorktreeCreated?.(isolatedWorktree);
+            }
+            const childConfig = isolatedWorktree === undefined
+              ? deps.config
+              : createConfig({
+                user: {
+                  ...(deps.config as Record<string, unknown>),
+                  workspaceRoot: isolatedWorktree.worktreePath,
+                  boundary: isolatedWorktree.worktreePath,
+                },
+              });
+            const worktreeFields = isolatedWorktree === undefined
+              ? {}
+              : { worktreeId: isolatedWorktree.id, branch: isolatedWorktree.branch, worktreePath: isolatedWorktree.worktreePath };
             // 首行在首次写入时生成；模式选择确定后再补入模式身份。
             let modeIdentity: {
               name: string;
@@ -772,9 +807,9 @@ const { session, acceptance, steering } = beginChildRun({
     ...(callId === undefined ? {} : { callId }),
   },
   meta: () => ({
-    projectRoot: typeof deps.config.workspaceRoot === 'string'
-      ? deps.config.workspaceRoot
-      : typeof deps.config.boundary === 'string' ? deps.config.boundary : undefined,
+    projectRoot: typeof childConfig.workspaceRoot === 'string'
+      ? childConfig.workspaceRoot
+      : typeof childConfig.boundary === 'string' ? childConfig.boundary : undefined,
     mode: modeIdentity,
   }),
 });
@@ -789,7 +824,7 @@ const { session, acceptance, steering } = beginChildRun({
             let undoPresetInstruction = () => {};
             try {
               const child = createKernel({
-                config: deps.config,
+                config: childConfig,
                 fileWriteQueue: deps.fileWriteQueue,
                 // 派生执行复用父会话的权限判定实例，包括拒绝次数与强制审批状态。
                 policy: deps.chain,
@@ -813,9 +848,9 @@ const { session, acceptance, steering } = beginChildRun({
                 },
               });
               // 派生执行继承父会话的插件工具，但不注册 `subagent`，从而禁止递归派生。
-              const media = createMediaStore({ boundary: boundaryOf(deps.config),
-                ...(typeof deps.config.workspaceRoot === 'string' ? { workspaceRoot: deps.config.workspaceRoot } : {}),
-                ...(typeof deps.config.userHome === 'string' ? { userHome: deps.config.userHome } : {}),
+              const media = createMediaStore({ boundary: boundaryOf(childConfig),
+                ...(typeof childConfig.workspaceRoot === 'string' ? { workspaceRoot: childConfig.workspaceRoot } : {}),
+                ...(typeof childConfig.userHome === 'string' ? { userHome: childConfig.userHome } : {}),
               }, id);
               let recordedScreenConsent = false;
               const authorizeScreenCapture = deps.authorizeScreenCapture === undefined ? undefined : async () => {
@@ -828,8 +863,8 @@ const { session, acceptance, steering } = beginChildRun({
               };
               const mcp = deps.createMcp === undefined ? undefined : await deps.createMcp(id, media);
               closeMcp = mcp === undefined ? undefined : () => mcp.close();
-              const childRoot = typeof deps.config.workspaceRoot === 'string'
-                ? deps.config.workspaceRoot : boundaryOf(deps.config);
+              const childRoot = typeof childConfig.workspaceRoot === 'string'
+                ? childConfig.workspaceRoot : boundaryOf(childConfig);
               const managedProcesses = parentTools.has('managed_process')
                 ? createManagedProcessRegistry({
                   validateWorkspaceTrust: async () => {
@@ -848,7 +883,7 @@ const { session, acceptance, steering } = beginChildRun({
                 ...(parentTools.has('read_image') ? [createReadImagePlugin({ media, supportsImages: () => provider.imageInput === true })] : []),
                 ...(parentTools.has('read_document') ? [createReadDocumentPlugin({ media, supportsImages: () => provider.imageInput === true })] : []),
                 ...(parentTools.has('present') || parentTools.has('open_resource') ? [createPresentPlugin({ sessionId: id,
-                  workspaceRoot: typeof deps.config.workspaceRoot === 'string' ? deps.config.workspaceRoot : boundaryOf(deps.config), session })] : []),
+                  workspaceRoot: typeof childConfig.workspaceRoot === 'string' ? childConfig.workspaceRoot : boundaryOf(childConfig), session })] : []),
                 ...(parentTools.has('screenshot') ? [createScreenshotPlugin({ media,
                   supportsImages: () => provider.imageInput === true,
                   authorize: authorizeScreenCapture,
@@ -1042,6 +1077,7 @@ const { session, acceptance, steering } = beginChildRun({
                       runId: acceptance.runId,
                       ...(runId === undefined ? {} : { parentRunId: runId }),
                       ...(callId === undefined ? {} : { parentCallId: callId }),
+                      ...worktreeFields,
                       path: session.path,
                       inbox: steering,
                       session,
@@ -1076,7 +1112,7 @@ const { session, acceptance, steering } = beginChildRun({
                       : failedRunResult(acceptance.runId, id,
                         typeof fields.code === 'string' ? fields.code : 'subagent_failed',
                         fields.diagnostics as KernelError['diagnostics'], validation, summary, evidenceOptions);
-                    const projectRoot = typeof deps.config.workspaceRoot === 'string' ? deps.config.workspaceRoot : boundaryOf(deps.config);
+                    const projectRoot = typeof childConfig.workspaceRoot === 'string' ? childConfig.workspaceRoot : boundaryOf(childConfig);
                     return await publishRunResult(session.directory, workspaceIdentity(projectRoot), id,
                       acceptance.runId, childRunResult);
                   },
@@ -1105,6 +1141,7 @@ const { session, acceptance, steering } = beginChildRun({
                   limits,
                   mode: resolvedMode?.name ?? null,
                   modeDigest: modeIdentity?.digest ?? null,
+                  ...worktreeFields,
                   result: failedRunResult(
                     acceptance.runId,
                     id,
@@ -1131,6 +1168,7 @@ const { session, acceptance, steering } = beginChildRun({
                 limits,
                 mode: resolvedMode?.name ?? null,
                 modeDigest: modeIdentity?.digest ?? null,
+                ...worktreeFields,
                 result: childRunResult ?? completedRunResult(acceptance.runId, id, result, {
                   ...(structuredSubmitted ? { structured: structuredResult } : {}),
                   validation,

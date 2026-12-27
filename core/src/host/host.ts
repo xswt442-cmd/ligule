@@ -132,6 +132,7 @@ import {
   EXEC_SERVICE,
   FS_SERVICE,
   LSP_SERVICE,
+  WORKTREE_SERVICE,
   MEMORY_SERVICE,
   MODEL_SERVICE,
   registerDefaultRuntimeServices,
@@ -462,6 +463,7 @@ export function createHost({
   const compactionService = runtime.resolve(COMPACTION_SERVICE);
   const memoryService = runtime.resolve(MEMORY_SERVICE);
   const lspService = runtime.resolve(LSP_SERVICE);
+  const worktreeService = runtime.resolve(WORKTREE_SERVICE);
   const lspOwnerId = randomUUID();
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
@@ -2263,6 +2265,7 @@ export function createHost({
     const subagents = createSubagentPlugin({
       durable,
       lspService,
+      worktreeService,
       config,
       fileWriteQueue,
       provider: live,

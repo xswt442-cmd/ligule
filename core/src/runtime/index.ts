@@ -20,6 +20,7 @@ export {
   MODEL_SERVICE,
   SANDBOX_SERVICE,
   SESSION_STORE_SERVICE,
+  WORKTREE_SERVICE,
   type CompactionService,
   type ExecHostService,
   type ExecService,
@@ -32,6 +33,7 @@ export {
   type RuntimeModelProvider,
   type SandboxService,
   type SessionStoreService,
+  type WorktreeService,
 } from './seams.js';
 export {
   createDefaultCompactionService,
@@ -41,6 +43,7 @@ export {
   createDefaultModelService,
   createDefaultSandboxService,
   createDefaultSessionStoreService,
+  createDefaultWorktreeService,
   registerDefaultRuntimeServices,
   type DefaultRuntimeServiceOverrides,
 } from './default-providers.js';

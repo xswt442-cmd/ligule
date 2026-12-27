@@ -17,7 +17,7 @@ interface SubrunContext {
 }
 
 function overridesOf(params: HostMethodParams): Parameters<SubagentRuntime['previewPreset']>[1] {
-  const { mode, outputTokens, thinkingEffort, loopIterations, modelCalls, outputSchema } = params;
+  const { mode, outputTokens, thinkingEffort, loopIterations, modelCalls, outputSchema, worktree } = params;
   return {
     ...(mode === undefined ? {} : { mode: mode as Parameters<SubagentRuntime['previewPreset']>[1]['mode'] }),
     ...(outputTokens === undefined ? {} : { outputTokens }),
@@ -25,6 +25,7 @@ function overridesOf(params: HostMethodParams): Parameters<SubagentRuntime['prev
     ...(loopIterations === undefined ? {} : { loopIterations }),
     ...(modelCalls === undefined ? {} : { modelCalls }),
     ...(outputSchema === undefined ? {} : { outputSchema }),
+    ...(worktree === undefined ? {} : { worktree: Boolean(worktree) }),
   };
 }
 

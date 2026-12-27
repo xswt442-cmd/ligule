@@ -568,7 +568,7 @@ export interface HostMethodMap {
     };
   };
   readonly 'subrun.start': {
-    readonly params: { readonly sessionId: string; readonly parentRunId: string; readonly task: string; readonly presetId?: string; readonly outputSchema?: Record<string, unknown> };
+    readonly params: { readonly sessionId: string; readonly parentRunId: string; readonly task: string; readonly presetId?: string; readonly outputSchema?: Record<string, unknown>; readonly worktree?: boolean };
     readonly result: HostSubrunReference;
   };
   readonly 'subrun.list': {

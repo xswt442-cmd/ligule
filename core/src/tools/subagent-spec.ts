@@ -38,6 +38,7 @@ export interface SubagentRunArguments {
   readonly loopIterations?: number;
   readonly modelCalls?: number;
   readonly outputSchema?: Record<string, unknown>;
+  readonly worktree?: boolean;
 }
 
 export interface AgentPresetPreview {

@@ -19,6 +19,9 @@ export interface SubrunReference {
   readonly runId: string;
   readonly parentRunId?: string;
   readonly parentCallId?: string;
+  readonly worktreeId?: string;
+  readonly branch?: string;
+  readonly worktreePath?: string;
 }
 
 export interface SubrunStatus extends SubrunReference {
@@ -53,6 +56,9 @@ export type SubrunRecord = {
   errorCode?: string;
   result?: Record<string, unknown>;
   work?: Promise<Record<string, unknown>>;
+  worktreeId?: string;
+  branch?: string;
+  worktreePath?: string;
   startedAt: number;
   updatedAt: number;
   completedAt?: number;
@@ -64,6 +70,9 @@ export function referenceOf(record: SubrunRecord): SubrunReference {
     subrunId: record.subrunId, sessionId: record.sessionId, runId: record.runId,
     ...(record.parentRunId === undefined ? {} : { parentRunId: record.parentRunId }),
     ...(record.parentCallId === undefined ? {} : { parentCallId: record.parentCallId }),
+    ...(record.worktreeId === undefined ? {} : { worktreeId: record.worktreeId }),
+    ...(record.branch === undefined ? {} : { branch: record.branch }),
+    ...(record.worktreePath === undefined ? {} : { worktreePath: record.worktreePath }),
   };
 }
 

@@ -1,0 +1,364 @@
+/**
+ * Native Git Worktree isolation manager backed by SQLite state storage.
+ *
+ * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import {
+  effectiveGitConfigNames,
+  GIT_EXECUTABLE,
+  hasExecutableGitFilterKey,
+  runBoundedGit,
+  sameFsPath,
+} from '../capability/git-safety.js';
+import { dataRoot } from '../data-root.js';
+import { KernelError } from '../kernel/error.js';
+import { workspaceIdentity as computeWorkspaceIdentity } from '../kernel/workspace.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
+
+const WORKTREE_GIT_TIMEOUT_MS = 15_000;
+const MAX_BRANCH_LENGTH = 200;
+const MAX_REF_LENGTH = 200;
+const INVALID_BRANCH_PATTERN = /[\u0000-\u0020\u007f~^:?*[\\\]]/u;
+
+export type WorktreeRecordStatus = 'active' | 'removed';
+
+export interface WorktreeRecord {
+  readonly id: string;
+  readonly workspaceIdentity: string;
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly baseRef: string | null;
+  readonly ownerSessionId: string | null;
+  readonly status: WorktreeRecordStatus;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface CreateWorktreeInput {
+  readonly repoRoot: string;
+  readonly branch: string;
+  readonly baseRef?: string;
+  readonly ownerSessionId?: string;
+}
+
+export interface WorktreeStatus {
+  readonly record: WorktreeRecord;
+  readonly exists: boolean;
+  readonly dirty: boolean;
+  readonly changedFiles: readonly string[];
+}
+
+export interface RemoveWorktreeOptions {
+  readonly force?: boolean;
+}
+
+export interface WorktreeService {
+  createWorktree(input: CreateWorktreeInput): Promise<WorktreeRecord>;
+  listWorktrees(workspaceIdentity?: string): readonly WorktreeRecord[];
+  getWorktreeStatus(id: string): Promise<WorktreeStatus>;
+  removeWorktree(id: string, options?: RemoveWorktreeOptions): Promise<WorktreeRecord>;
+}
+
+export interface CreateWorktreeServiceOptions {
+  readonly sqlite?: SqliteDatabase;
+  readonly rootDir?: string;
+}
+
+interface WorktreeRow {
+  readonly id: string;
+  readonly workspace_identity: string;
+  readonly repo_root: string;
+  readonly worktree_path: string;
+  readonly branch: string;
+  readonly base_ref: string | null;
+  readonly owner_session_id: string | null;
+  readonly status: WorktreeRecordStatus;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+function rowToRecord(row: WorktreeRow): WorktreeRecord {
+  return Object.freeze({
+    id: row.id,
+    workspaceIdentity: row.workspace_identity,
+    repoRoot: row.repo_root,
+    worktreePath: row.worktree_path,
+    branch: row.branch,
+    baseRef: row.base_ref,
+    ownerSessionId: row.owner_session_id,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+function workspaceHash(identity: string): string {
+  return createHash('sha256').update(identity).digest('hex').slice(0, 16);
+}
+
+export function validateBranchName(branch: string): string {
+  if (typeof branch !== 'string' || branch.length === 0 || branch.length > MAX_BRANCH_LENGTH) {
+    throw new KernelError('worktree_branch_invalid', { detail: 'branch name must be a non-empty string within 200 characters' });
+  }
+  if (branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.')) {
+    throw new KernelError('worktree_branch_invalid', { detail: `invalid branch name: ${branch}` });
+  }
+  if (branch.includes('..') || branch.includes('//') || branch.includes('@{') || branch.endsWith('.lock')) {
+    throw new KernelError('worktree_branch_invalid', { detail: `invalid branch name: ${branch}` });
+  }
+  if (INVALID_BRANCH_PATTERN.test(branch)) {
+    throw new KernelError('worktree_branch_invalid', { detail: `invalid branch name: ${branch}` });
+  }
+  const parts = branch.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part.startsWith('.') || part.endsWith('.lock'))) {
+    throw new KernelError('worktree_branch_invalid', { detail: `invalid branch name: ${branch}` });
+  }
+  return branch;
+}
+
+function validateBaseRef(baseRef: string | undefined): string | undefined {
+  if (baseRef === undefined) return undefined;
+  if (typeof baseRef !== 'string' || baseRef.length === 0 || baseRef.length > MAX_REF_LENGTH) {
+    throw new KernelError('worktree_base_ref_invalid', { detail: 'baseRef must be a non-empty string within 200 characters' });
+  }
+  if (baseRef.startsWith('-') || /[\u0000-\u0020\u007f]/u.test(baseRef)) {
+    throw new KernelError('worktree_base_ref_invalid', { detail: `invalid baseRef: ${baseRef}` });
+  }
+  return baseRef;
+}
+
+function normalizeExistingPath(value: string, errorCode: string): string {
+  try {
+    return realpathSync(value);
+  } catch (cause) {
+    throw new KernelError(errorCode, { cause, detail: value });
+  }
+}
+
+async function assertSafeGitRepository(repoRoot: string): Promise<string> {
+  if (GIT_EXECUTABLE === undefined) {
+    throw new KernelError('worktree_git_unavailable', { detail: 'git executable was not found in PATH' });
+  }
+  const normalizedRoot = normalizeExistingPath(repoRoot, 'worktree_repo_not_found');
+  const top = await runBoundedGit(['rev-parse', '--show-toplevel'], normalizedRoot, { maxOutputBytes: 16 * 1024 });
+  if (top.kind !== 'exit' || top.code !== 0) {
+    throw new KernelError('worktree_not_repository', { detail: normalizedRoot });
+  }
+  const rawTop = new TextDecoder('utf-8', { fatal: true }).decode(top.stdout).trim();
+  const topLevel = normalizeExistingPath(rawTop, 'worktree_not_repository');
+  if (!sameFsPath(topLevel, normalizedRoot)) {
+    throw new KernelError('worktree_repo_root_mismatch', { detail: `${normalizedRoot} is not repository root ${topLevel}` });
+  }
+  const config = await effectiveGitConfigNames(topLevel);
+  if (config.kind !== 'exit' || config.code !== 0) {
+    throw new KernelError('worktree_git_config_failed', { detail: topLevel });
+  }
+  if (hasExecutableGitFilterKey(config.stdout)) {
+    throw new KernelError('worktree_unsupported_filter', { detail: topLevel });
+  }
+  return topLevel;
+}
+
+async function assertFilterUnchanged(root: string): Promise<void> {
+  const config = await effectiveGitConfigNames(root);
+  if (config.kind !== 'exit' || config.code !== 0 || hasExecutableGitFilterKey(config.stdout)) {
+    throw new KernelError('worktree_unsupported_filter', { detail: root });
+  }
+}
+
+function parsePorcelainPaths(stdout: Buffer): readonly string[] {
+  const records = stdout.toString('utf8').split('\0').filter((entry) => entry !== '');
+  const paths: string[] = [];
+  for (let index = 0; index < records.length; index += 1) {
+    const entry = records[index]!;
+    if (entry.length < 4) continue;
+    const x = entry[0]!;
+    const y = entry[1]!;
+    paths.push(entry.slice(3));
+    if (x === 'R' || y === 'R' || x === 'C' || y === 'C') {
+      index += 1;
+    }
+  }
+  return paths;
+}
+
+function decodeStderr(stderr: Buffer): string {
+  return stderr.toString('utf8').trim().slice(0, 400);
+}
+
+export function createWorktreeService(options: CreateWorktreeServiceOptions = {}): WorktreeService {
+  const sqlite = options.sqlite;
+  const configuredRoot = options.rootDir ?? join(dataRoot(), 'worktrees');
+  const memoryRecords = new Map<string, WorktreeRecord>();
+
+  function getRecord(id: string): WorktreeRecord {
+    if (sqlite !== undefined) {
+      const row = sqlite.prepare('SELECT * FROM worktrees WHERE id = ?;').get(id) as WorktreeRow | undefined;
+      if (row === undefined) {
+        throw new KernelError('worktree_not_found', { detail: id });
+      }
+      return rowToRecord(row);
+    }
+    const existing = memoryRecords.get(id);
+    if (existing === undefined) {
+      throw new KernelError('worktree_not_found', { detail: id });
+    }
+    return existing;
+  }
+
+  function insertRecord(record: WorktreeRecord): void {
+    if (sqlite !== undefined) {
+      sqlite.prepare(`
+        INSERT INTO worktrees (
+          id, workspace_identity, repo_root, worktree_path, branch,
+          base_ref, owner_session_id, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+      `).run(
+        record.id,
+        record.workspaceIdentity,
+        record.repoRoot,
+        record.worktreePath,
+        record.branch,
+        record.baseRef,
+        record.ownerSessionId,
+        record.status,
+        record.createdAt,
+        record.updatedAt,
+      );
+      return;
+    }
+    memoryRecords.set(record.id, record);
+  }
+
+  function markRemoved(id: string, updatedAt: number): WorktreeRecord {
+    if (sqlite !== undefined) {
+      sqlite.prepare(`
+        UPDATE worktrees SET status = 'removed', updated_at = ? WHERE id = ?;
+      `).run(updatedAt, id);
+      return getRecord(id);
+    }
+    const current = getRecord(id);
+    const updated: WorktreeRecord = Object.freeze({ ...current, status: 'removed', updatedAt });
+    memoryRecords.set(id, updated);
+    return updated;
+  }
+
+  async function inspectStatus(record: WorktreeRecord): Promise<WorktreeStatus> {
+    if (record.status === 'removed' || !existsSync(record.worktreePath)) {
+      return Object.freeze({ record, exists: false, dirty: false, changedFiles: [] });
+    }
+    const realWorktreePath = normalizeExistingPath(record.worktreePath, 'worktree_path_invalid');
+    const config = await effectiveGitConfigNames(realWorktreePath);
+    if (config.kind !== 'exit' || config.code !== 0 || hasExecutableGitFilterKey(config.stdout)) {
+      throw new KernelError('worktree_unsupported_filter', { detail: realWorktreePath });
+    }
+    const status = await runBoundedGit(
+      ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all', '--no-ahead-behind'],
+      realWorktreePath,
+      { timeoutMs: WORKTREE_GIT_TIMEOUT_MS },
+    );
+    if (status.kind !== 'exit' || status.code !== 0) {
+      throw new KernelError('worktree_status_failed', {
+        detail: status.kind === 'exit' ? decodeStderr(status.stderr) : status.kind,
+      });
+    }
+    await assertFilterUnchanged(realWorktreePath);
+    const changedFiles = parsePorcelainPaths(status.stdout);
+    return Object.freeze({
+      record,
+      exists: true,
+      dirty: changedFiles.length > 0,
+      changedFiles,
+    });
+  }
+
+  return Object.freeze({
+    async createWorktree(input: CreateWorktreeInput): Promise<WorktreeRecord> {
+      const branch = validateBranchName(input.branch);
+      const baseRef = validateBaseRef(input.baseRef);
+      const repoRoot = await assertSafeGitRepository(input.repoRoot);
+      const wsIdentity = computeWorkspaceIdentity(repoRoot);
+      const id = `wt-${randomUUID().slice(0, 12)}`;
+      const baseParent = resolve(configuredRoot, workspaceHash(wsIdentity));
+      mkdirSync(baseParent, { recursive: true });
+      const normalizedParent = realpathSync(baseParent);
+      const targetPath = join(normalizedParent, id);
+
+      const args = ['worktree', 'add', '-b', branch, targetPath];
+      if (baseRef !== undefined) args.push(baseRef);
+      const created = await runBoundedGit(args, repoRoot, { timeoutMs: WORKTREE_GIT_TIMEOUT_MS });
+      if (created.kind !== 'exit' || created.code !== 0) {
+        throw new KernelError('worktree_create_failed', {
+          detail: created.kind === 'exit' ? decodeStderr(created.stderr) : created.kind,
+        });
+      }
+      await assertFilterUnchanged(repoRoot);
+      const realWorktreePath = realpathSync(targetPath);
+      if (!sameFsPath(dirname(realWorktreePath), normalizedParent)) {
+        throw new KernelError('worktree_path_boundary_violation', { detail: realWorktreePath });
+      }
+      const now = Date.now();
+      const record: WorktreeRecord = Object.freeze({
+        id,
+        workspaceIdentity: wsIdentity,
+        repoRoot,
+        worktreePath: realWorktreePath,
+        branch,
+        baseRef: baseRef ?? null,
+        ownerSessionId: input.ownerSessionId ?? null,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      });
+      insertRecord(record);
+      return record;
+    },
+
+    listWorktrees(wsIdentity?: string): readonly WorktreeRecord[] {
+      if (sqlite !== undefined) {
+        const rows = wsIdentity === undefined
+          ? sqlite.prepare('SELECT * FROM worktrees ORDER BY created_at DESC;').all() as unknown as WorktreeRow[]
+          : sqlite.prepare('SELECT * FROM worktrees WHERE workspace_identity = ? ORDER BY created_at DESC;').all(wsIdentity) as unknown as WorktreeRow[];
+        return rows.map(rowToRecord);
+      }
+      const items = [...memoryRecords.values()];
+      const filtered = wsIdentity === undefined
+        ? items
+        : items.filter((item) => item.workspaceIdentity === wsIdentity);
+      return filtered.sort((left, right) => right.createdAt - left.createdAt);
+    },
+
+    async getWorktreeStatus(id: string): Promise<WorktreeStatus> {
+      return inspectStatus(getRecord(id));
+    },
+
+    async removeWorktree(id: string, removeOptions: RemoveWorktreeOptions = {}): Promise<WorktreeRecord> {
+      const record = getRecord(id);
+      if (record.status === 'removed') return record;
+      const force = removeOptions.force === true;
+      const status = await inspectStatus(record);
+      if (status.exists && status.dirty && !force) {
+        throw new KernelError('worktree_dirty', {
+          detail: `worktree ${id} has ${status.changedFiles.length} uncommitted or untracked path(s)`,
+        });
+      }
+      const repoRoot = await assertSafeGitRepository(record.repoRoot);
+      if (status.exists) {
+        const args = force
+          ? ['worktree', 'remove', '--force', record.worktreePath]
+          : ['worktree', 'remove', record.worktreePath];
+        const removed = await runBoundedGit(args, repoRoot, { timeoutMs: WORKTREE_GIT_TIMEOUT_MS });
+        if (removed.kind !== 'exit' || removed.code !== 0) {
+          throw new KernelError('worktree_remove_failed', {
+            detail: removed.kind === 'exit' ? decodeStderr(removed.stderr) : removed.kind,
+          });
+        }
+      }
+      return markRemoved(id, Date.now());
+    },
+  });
+}

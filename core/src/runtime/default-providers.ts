@@ -35,6 +35,7 @@ import { lspConfigOf } from '../lsp/config.js';
 import type { LspConfig } from '../lsp/types.js';
 import { createLspService } from '../lsp/manager.js';
 import type { LspService } from '../lsp/types.js';
+import { createWorktreeService, type WorktreeService } from '../worktree/manager.js';
 import {
   asExecHostHandle,
   createContainerExecHost,
@@ -59,6 +60,7 @@ import {
   MODEL_SERVICE,
   SANDBOX_SERVICE,
   SESSION_STORE_SERVICE,
+  WORKTREE_SERVICE,
   type CompactionService,
   type ExecHostService,
   type ExecService,
@@ -299,6 +301,10 @@ export function createDefaultSessionStoreService(sqlite?: SqliteDatabase): Sessi
   });
 }
 
+export function createDefaultWorktreeService(sqlite?: SqliteDatabase): WorktreeService {
+  return createWorktreeService(sqlite === undefined ? {} : { sqlite });
+}
+
 export function createDefaultCompactionService(): CompactionService {
   return Object.freeze({
     createCompaction: (options: Parameters<typeof createCompaction>[0]) => createCompaction({
@@ -323,6 +329,7 @@ export interface DefaultRuntimeServiceOverrides {
   readonly compaction?: CompactionService;
   readonly memory?: MemoryService;
   readonly lsp?: LspService;
+  readonly worktree?: WorktreeService;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
   readonly durable?: DurableEngine;
@@ -397,6 +404,10 @@ export function registerDefaultRuntimeServices(
         ...(effectiveLspConfig === undefined ? {} : { config: effectiveLspConfig }),
         spawnProcess: lspSpawnProcess,
       }),
+    );
+    register(
+      WORKTREE_SERVICE,
+      overrides.worktree ?? createDefaultWorktreeService(overrides.sqlite),
     );
   } catch (error) {
     const cleanupErrors: unknown[] = [];

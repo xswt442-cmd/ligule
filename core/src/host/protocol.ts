@@ -636,6 +636,7 @@ export const METHODS = Object.freeze({
       loopIterations: { type: 'integer', minimum: 1 },
       modelCalls: { type: 'integer', minimum: 1 },
       outputSchema: { type: 'object' },
+      worktree: { type: 'boolean' },
     }, required: ['sessionId', 'parentRunId', 'task'] },
   },
   'subrun.list': {
