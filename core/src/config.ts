@@ -191,6 +191,16 @@ export function createConfig(layers: unknown): ConfigSnapshot {
       });
     }
   }
+  // 不可信的项目配置层禁止隐式声明可执行 LSP 命令或参数。
+  for (const name of ['project', 'local'] as const) {
+    const layer = layers[name];
+    if (!isPlainObject(layer) || !isPlainObject(layer.lsp)) continue;
+    if (layer.lsp.servers !== undefined) {
+      throw new KernelError('lsp_config_untrusted_layer', {
+        detail: `lsp.servers cannot be declared in the ${name} configuration layer`,
+      });
+    }
+  }
   deepFreeze(snapshot);
   return snapshot;
 }

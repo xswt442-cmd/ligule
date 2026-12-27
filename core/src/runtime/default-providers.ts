@@ -31,6 +31,9 @@ import { readSessionRecord } from '../session/record.js';
 import { createSessionLog } from '../session/session.js';
 import { createSqliteSessionBridge } from '../session/sqlite-bridge.js';
 import { createMemoryService } from '../memory/service.js';
+import { lspConfigOf } from '../lsp/config.js';
+import { createLspService } from '../lsp/manager.js';
+import type { LspService } from '../lsp/types.js';
 import type { DurableEngine } from '../durable/engine.js';
 import type { MemoryConfig } from '../memory/config.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
@@ -39,6 +42,7 @@ import {
   COMPACTION_SERVICE,
   EXEC_SERVICE,
   FS_SERVICE,
+  LSP_SERVICE,
   MEMORY_SERVICE,
   MODEL_SERVICE,
   SANDBOX_SERVICE,
@@ -267,6 +271,7 @@ export interface DefaultRuntimeServiceOverrides {
   readonly sessionStore?: SessionStoreService;
   readonly compaction?: CompactionService;
   readonly memory?: MemoryService;
+  readonly lsp?: LspService;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
   readonly durable?: DurableEngine;
@@ -310,6 +315,12 @@ export function registerDefaultRuntimeServices(
         ...(overrides.config === undefined ? {} : {
           resolveProvider: () => resolvedModelService.resolveRoleProvider(overrides.config!, 'memory'),
         }),
+      }),
+    );
+    register(
+      LSP_SERVICE,
+      overrides.lsp ?? createLspService({
+        ...(overrides.config === undefined ? {} : { config: lspConfigOf(overrides.config) }),
       }),
     );
   } catch (error) {

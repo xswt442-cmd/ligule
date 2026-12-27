@@ -131,6 +131,7 @@ export interface CompactionService {
 }
 
 import type { MemoryConfig } from '../memory/config.js';
+import type { LspService } from '../lsp/types.js';
 import type { MemoryExtractionRecord } from '../memory/extract.js';
 import type { DurableTaskRecord } from '../durable/types.js';
 import type { SessionEvent } from '../session/event-types.js';
@@ -190,3 +191,5 @@ export const SANDBOX_SERVICE: ServiceToken<SandboxService> = createServiceToken<
 export const SESSION_STORE_SERVICE: ServiceToken<SessionStoreService> = createServiceToken<SessionStoreService>('runtime.sessionStore');
 export const COMPACTION_SERVICE: ServiceToken<CompactionService> = createServiceToken<CompactionService>('runtime.compaction');
 export const MEMORY_SERVICE: ServiceToken<MemoryService> = createServiceToken<MemoryService>('runtime.memory');
+export const LSP_SERVICE: ServiceToken<LspService> = createServiceToken<LspService>('runtime.lsp');
+export type { LspService } from '../lsp/types.js';
