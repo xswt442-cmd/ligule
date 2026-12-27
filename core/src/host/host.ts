@@ -108,6 +108,7 @@ import { createMediaStore } from '../capability/media.js';
 import { checkedImageReferences } from '../media.js';
 import { createSkillPlugin } from '../tools/skill.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
+import { createTeamMessageBoard, createTeamTaskStore } from '../team/index.js';
 import { createCustomToolsPlugin, discoverCustomTools } from '../tools/custom.js';
 import { mcpServerConfigs } from '../capability/mcp.js';
 import { createRunSteeringInbox } from '../kernel/run-steering.js';
@@ -464,6 +465,8 @@ export function createHost({
   const memoryService = runtime.resolve(MEMORY_SERVICE);
   const lspService = runtime.resolve(LSP_SERVICE);
   const worktreeService = runtime.resolve(WORKTREE_SERVICE);
+  const teamTaskStore = sqlite === undefined ? undefined : createTeamTaskStore(sqlite);
+  const teamMessageBoard = sqlite === undefined ? undefined : createTeamMessageBoard(sqlite);
   const lspOwnerId = randomUUID();
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
@@ -2430,6 +2433,10 @@ export function createHost({
       lspConfig: lspConfigOf(env.config),
       deferredTools,
       deferThreshold: toolsDeferThresholdOf(env.config),
+      ...(teamTaskStore === undefined ? {} : { teamTaskStore }),
+      ...(teamMessageBoard === undefined ? {} : { teamMessageBoard }),
+      teamId: id,
+      teamEnabled: isRecord(env.config.team) && env.config.team.enabled === true,
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,

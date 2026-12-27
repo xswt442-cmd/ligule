@@ -20,7 +20,10 @@ import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
 import { createLspPlugin } from '../tools/lsp.js';
+import { createTeamTools } from '../tools/team.js';
 import { createToolSearchPlugin, type DeferredToolState } from '../tools/tool-search.js';
+import type { TeamMessageBoard } from '../team/messages.js';
+import type { TeamTaskStore } from '../team/tasks.js';
 import type { LspConfig, LspService } from '../lsp/types.js';
 import { codemodeConfigOf, type CodemodeConfig } from '../codemode/config.js';
 import type { MemoryConfig } from '../memory/config.js';
@@ -65,12 +68,16 @@ interface SessionPluginContext {
   readonly lspConfig?: LspConfig;
   readonly deferredTools?: DeferredToolState;
   readonly deferThreshold?: number;
+  readonly teamTaskStore?: TeamTaskStore;
+  readonly teamMessageBoard?: TeamMessageBoard;
+  readonly teamId?: string;
+  readonly teamEnabled?: boolean;
   currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, currentPermission,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, teamTaskStore, teamMessageBoard, teamId, teamEnabled, currentPermission,
 }: SessionPluginContext) {
   const effectiveCodemodeConfig = codemodeConfig ?? codemodeConfigOf({});
   return loadAssembly(kernel, [
@@ -118,6 +125,14 @@ export function assembleSessionPlugins({
         })]
       : []),
     ...(customTool === undefined ? [] : [customTool]),
+    ...(teamEnabled === true && teamTaskStore !== undefined && teamMessageBoard !== undefined
+      ? [createTeamTools({
+          taskStore: teamTaskStore,
+          messageBoard: teamMessageBoard,
+          teamId: teamId ?? id,
+          sessionId: id,
+        })]
+      : []),
     subagents,
   ]);
 }

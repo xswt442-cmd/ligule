@@ -24,6 +24,7 @@ import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
 import { createLspPlugin } from '../tools/lsp.js';
+import { createTeamTools } from '../tools/team.js';
 import { lspConfigOf } from '../lsp/config.js';
 import { createLspService } from '../lsp/manager.js';
 import { createDeferredToolState, createToolSearchPlugin } from '../tools/tool-search.js';
@@ -89,6 +90,22 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
       : []),
     ...(lspService.enabled
       ? [createLspPlugin({ lspService, lspConfig: lspConfigOf(config) })]
+      : []),
+    ...(typeof config.team === 'object' && config.team !== null && (config.team as Record<string, unknown>).enabled === true
+      ? [createTeamTools({
+          taskStore: {
+            createTask: () => { throw new KernelError('settings_catalog_not_executable'); },
+            updateTask: () => { throw new KernelError('settings_catalog_not_executable'); },
+            getTask: () => { throw new KernelError('settings_catalog_not_executable'); },
+            listTasks: () => { throw new KernelError('settings_catalog_not_executable'); },
+          },
+          messageBoard: {
+            sendMessage: () => { throw new KernelError('settings_catalog_not_executable'); },
+            readMessages: () => { throw new KernelError('settings_catalog_not_executable'); },
+          },
+          teamId: 'settings-catalog',
+          sessionId: 'settings-catalog',
+        })]
       : []),
     ...(toolsDeferThresholdOf(config) > 0
       ? [createToolSearchPlugin({ kernel, state: createDeferredToolState() })]
