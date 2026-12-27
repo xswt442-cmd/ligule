@@ -39,11 +39,22 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     assert.deepEqual(v3.appliedVersions, [3]);
 
     // Upgrade to v4.
-    const v4 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const v4 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS.slice(0, 4));
     assert.equal(v4.currentVersion, 4);
     assert.deepEqual(v4.appliedVersions, [4]);
     const tombstoneCols = db.prepare('PRAGMA table_info(memory_tombstones);').all() as { name: string }[];
     assert.ok(tombstoneCols.some((c) => c.name === 'forgotten_extraction_ids_json'));
+
+    // Upgrade to v5.
+    const v5 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    assert.equal(v5.currentVersion, 5);
+    assert.deepEqual(v5.appliedVersions, [5]);
+    const tableNames = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table';").all() as { name: string }[]).map((r) => r.name),
+    );
+    for (const table of ['worktrees', 'team_tasks', 'team_messages', 'goals']) {
+      assert.ok(tableNames.has(table), `missing table ${table}`);
+    }
 
     // Existing v1 rows survive untouched.
     const sessionRow = db.prepare('SELECT id, title, last_seq FROM sessions WHERE id = ?;').get('s-legacy') as { id: string; title: string; last_seq: number };

@@ -48,11 +48,11 @@ test('sqlite transactions roll back completely on error and support nested savep
 test('applyMigrations is idempotent, validates sequence, and rejects future database versions', () => {
   const db = openSqliteDatabase({ path: ':memory:' });
   const first = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
-  assert.equal(first.currentVersion, 4);
-  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4]);
+  assert.equal(first.currentVersion, 5);
+  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4, 5]);
 
   const second = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
-  assert.equal(second.currentVersion, 4);
+  assert.equal(second.currentVersion, 5);
   assert.deepEqual(second.appliedVersions, []);
 
   assert.throws(
