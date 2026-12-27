@@ -6,6 +6,31 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 新增统一 `ExecHost` 执行世界契约（`EXEC_HOST_SERVICE`）与 `local`、`ssh`、`container` 三种提供方。支持协议 `1.0` 握手校验与 `ligule exec-host list|check <handle>`。
+- 已发送至 `ExecHost` 的调用断线后拒绝自动重放，直接返回 `exec_host_outcome_unknown`。SSH 强制 `StrictHostKeyChecking=yes` 与 `BatchMode=yes`，容器限制挂载在已授权目录内。
+- 新增本地安全 Web 网关（`core/src/web/`）与 `ligule web` 命令，默认绑定 `127.0.0.1:3080`。启动 Token 经常量时间比较换取 `HttpOnly; SameSite=Strict` 会话 Cookie。
+- 网关校验 `Host`、`Origin` 与静态路径边界，WebSocket 入站帧上限为 `128 KiB`。检测到 SSH 环境变量时仅打印访问地址。
+
+**变更**
+
+- 终端界面改用内置差分渲染引擎（`tui/src/tui/renderer/`），支持按行 Diff 与 `CSI ? 2026` 同步输出。
+- 输入解析支持 Bracketed Paste 折叠、CJK 宽字符折行与现有键盘交互，`tui/package.json` 已移除 `react`、`ink` 与 `@types/react`。
+
+### English
+
+**Added (experimental)**
+
+- Added unified `ExecHost` execution-world contracts (`EXEC_HOST_SERVICE`) with `local`, `ssh`, and `container` providers, protocol `1.0` handshake verification, non-replaying failure on mid-flight disconnect (`exec_host_outcome_unknown`), strict SSH host key checking (`StrictHostKeyChecking=yes` / `BatchMode=yes`), container mount boundaries, and `ligule exec-host list|check <handle>` CLI commands.
+- Added the local Web gateway (`core/src/web/`) and `ligule web` command binding `127.0.0.1:3080` by default with one-time launch token to `HttpOnly; SameSite=Strict` session cookie exchange, `Host`/`Origin` validation, `resolveWithin()` static traversal guards, an RFC 6455 WebSocket bridge (`128 KiB` inbound cap), and automatic browser-open suppression under SSH environments.
+
+**Changed**
+
+- Replaced React/Ink in the terminal UI with a built-in differential terminal renderer (`tui/src/tui/renderer/`) supporting line-by-line diffing, `CSI ? 2026` synchronized output, bracketed paste collapsing, CJK-aware wrapping, and existing keyboard interactions. Removed `react`, `ink`, and `@types/react` from `tui/package.json`.
+
 ## [0.1.7] - 2026-12-27
 
 ### 简体中文

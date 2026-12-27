@@ -6,6 +6,21 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 前端新增统一 `ClientTransport` 传输抽象（`desktop/frontend/src/transport/`），封装 Electron Preload IPC 与同源 WebSocket。
+- WebSocket 传输支持指数退避重连与游标回放，构建产物可由 `ligule web` 直接托管。
+- 随共享 Core 新增统一 `ExecHost` 执行世界契约（`local`、`ssh`、`container`）。同步新增本地 Web 网关（`core/src/web/`）。
+
+### English
+
+**Added (experimental)**
+
+- Added a unified `ClientTransport` abstraction (`desktop/frontend/src/transport/`) supporting both Electron Preload IPC (`createIpcTransport`) and same-origin browser WebSocket (`createWsTransport` with exponential backoff reconnect and cursor replay), allowing the built frontend bundle to run under `ligule web` while preserving native desktop capabilities.
+- Adopted unified `ExecHost` execution-world contracts (`local`, `ssh`, `container`) and the local Web gateway (`core/src/web/`) from shared Core.
+
 ## [0.1.7] - 2026-12-27
 
 ### 简体中文
