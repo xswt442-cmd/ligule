@@ -165,6 +165,52 @@ export async function verifyDependencyFixtures({ repositoryRoot, config, tempRoo
       'durable_to_runtime_positive_fixture',
     );
 
+    // v0.1.7 layered boundary fixtures: capability -> codemode/lsp, codemode/lsp -> host/daemon
+    await writeFixture(fixtureRoot, 'core/src/codemode/box.ts', 'export const box = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/lsp/mgr.ts', 'export const mgr = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-codemode.ts', "import { box } from '../codemode/box.js';\nexport const x = box;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-codemode.ts'], fixtureRoot),
+      1,
+      'capability_to_codemode_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-lsp.ts', "import { mgr } from '../lsp/mgr.js';\nexport const x = mgr;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-lsp.ts'], fixtureRoot),
+      1,
+      'capability_to_lsp_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/codemode/leak-host.ts', "import { createHost } from '../host/host.js';\nexport const h = createHost;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/codemode/leak-host.ts'], fixtureRoot),
+      2,
+      'codemode_to_host_negative_fixture',
+      'codemode-no-host-or-daemon-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/codemode/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const s = srv;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/codemode/leak-daemon.ts'], fixtureRoot),
+      1,
+      'codemode_to_daemon_negative_fixture',
+      'codemode-no-host-or-daemon-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/lsp/leak-host.ts', "import { createHost } from '../host/host.js';\nexport const h = createHost;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/lsp/leak-host.ts'], fixtureRoot),
+      2,
+      'lsp_to_host_negative_fixture',
+      'lsp-no-host-or-daemon-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/lsp/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const s = srv;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/lsp/leak-daemon.ts'], fixtureRoot),
+      1,
+      'lsp_to_daemon_negative_fixture',
+      'lsp-no-host-or-daemon-imports',
+    );
+
     await writeFixture(fixtureRoot, 'desktop/frontend/package.json', '{"name":"fixture-frontend","devDependencies":{"vite":"8.3.2"}}\n');
     await writeFixture(fixtureRoot, 'node_modules/vite/package.json', '{"name":"vite","version":"8.3.2","main":"index.js"}\n');
     await writeFixture(fixtureRoot, 'node_modules/vite/index.js', 'export const defineConfig = config => config;\n');

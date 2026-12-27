@@ -95,7 +95,19 @@ module.exports = {
       name: 'capability-no-kernel-or-session-runtime-imports',
       severity: 'error',
       from: { path: '^core/src/capability/' },
-      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory)/', dependencyTypesNot: ['type-only'] },
+      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp)/', dependencyTypesNot: ['type-only'] },
+    },
+    {
+      name: 'codemode-no-host-or-daemon-imports',
+      severity: 'error',
+      from: { path: '^core/src/codemode/' },
+      to: { path: '^core/src/(host|daemon)/' },
+    },
+    {
+      name: 'lsp-no-host-or-daemon-imports',
+      severity: 'error',
+      from: { path: '^core/src/lsp/' },
+      to: { path: '^core/src/(host|daemon)/' },
     },
     {
       name: 'durable-no-host-or-daemon-imports',
