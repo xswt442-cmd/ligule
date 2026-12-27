@@ -14,7 +14,7 @@ import { KernelError } from '../errors.js';
 
 export const DAEMON_PROTOCOL_VERSION = 1;
 
-export type DaemonClientKind = 'cli' | 'tui' | 'desktop' | 'control';
+export type DaemonClientKind = 'cli' | 'tui' | 'desktop' | 'web' | 'control';
 
 export interface DaemonHandshakeRequest {
   readonly kind: 'handshake';
@@ -124,7 +124,7 @@ export function cleanupSocketEndpoint(endpoint: string): void {
   rmSync(endpoint, { force: true });
 }
 
-const VALID_CLIENTS = new Set<string>(['cli', 'tui', 'desktop', 'control']);
+const VALID_CLIENTS = new Set<string>(['cli', 'tui', 'desktop', 'web', 'control']);
 
 export function validateDaemonHandshake(
   message: unknown,
@@ -198,7 +198,7 @@ export function validateDaemonHandshake(
     };
   }
   // Control credential can never escalate to `human`, even if the handshake claims `client: 'tui'`.
-  const role: 'human' | 'controller' = isUiToken && (msg.client === 'tui' || msg.client === 'desktop')
+  const role: 'human' | 'controller' = isUiToken && (msg.client === 'tui' || msg.client === 'desktop' || msg.client === 'web')
     ? 'human'
     : 'controller';
   return {

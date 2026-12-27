@@ -5,10 +5,12 @@
  */
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { KernelError } from '../errors.js';
 import { isWithin } from '../capability/paths.js';
+import { isRecord } from '../shared/guards.js';
 import type { PermissionNetwork } from '../permission.js';
 import {
   asExecHostHandle,
@@ -38,20 +40,34 @@ export interface ContainerExecHostConfig {
   readonly displayName?: string;
   readonly network?: PermissionNetwork;
   readonly dockerExecutable?: string;
-  readonly extraMounts?: readonly string[];
 }
 
-const FORBIDDEN_MOUNT_SUBSTRINGS = [
+const FORBIDDEN_MOUNT_SEGMENTS = new Set([
   'docker.sock',
   '.ssh',
   '.aws',
   '.gnupg',
-  '.config/gcloud',
-  '.config\\gcloud',
-] as const;
+]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function assertSafeDockerImage(image: string, handle: string): string {
+  const trimmed = image.trim();
+  if (trimmed === '' || trimmed.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new KernelError('exec_host_config_invalid', {
+      detail: `exec_host.container.${handle}.image must not be empty, start with '-', or contain whitespace/control characters`,
+    });
+  }
+  return trimmed;
+}
+
+function realOrResolved(target: string): string {
+  const resolved = resolve(target);
+  return existsSync(resolved) ? realpathSync(resolved) : resolved;
+}
+
+function isFilesystemRoot(rawMount: string, resolvedMount: string): boolean {
+  const trimmed = rawMount.trim();
+  if (trimmed === '/' || resolvedMount === resolve('/')) return true;
+  return /^[A-Za-z]:[\\/]?$/.test(trimmed) || /^[A-Za-z]:[\\/]?$/.test(resolvedMount);
 }
 
 export function parseContainerExecHostConfigs(userLayer: Record<string, unknown> | undefined): readonly ContainerExecHostConfig[] {
@@ -70,18 +86,18 @@ export function parseContainerExecHostConfigs(userLayer: Record<string, unknown>
     if (!isRecord(entry) || typeof entry.image !== 'string' || entry.image.trim() === '') {
       throw new KernelError('exec_host_config_invalid', { detail: `exec_host.container.${handle}.image must be a non-empty string` });
     }
+    const image = assertSafeDockerImage(entry.image, handle);
     if (entry.network !== undefined && entry.network !== 'policy' && entry.network !== 'unrestricted' && entry.network !== 'disabled') {
       throw new KernelError('exec_host_config_invalid', { detail: `exec_host.container.${handle}.network must be policy, unrestricted, or disabled` });
     }
-    if (entry.extraMounts !== undefined && (!Array.isArray(entry.extraMounts) || entry.extraMounts.some((m) => typeof m !== 'string'))) {
-      throw new KernelError('exec_host_config_invalid', { detail: `exec_host.container.${handle}.extraMounts must be an array of strings` });
+    if (entry.extraMounts !== undefined) {
+      throw new KernelError('exec_host_config_invalid', { detail: `exec_host.container.${handle}.extraMounts is not allowed; only workspaceRoot and additionalWritableRoots are mounted` });
     }
     configs.push(Object.freeze({
       handle,
-      image: entry.image.trim(),
+      image,
       ...(typeof entry.displayName === 'string' ? { displayName: entry.displayName } : {}),
       ...(entry.network === undefined ? {} : { network: entry.network }),
-      ...(entry.extraMounts === undefined ? {} : { extraMounts: Object.freeze([...entry.extraMounts]) }),
     }));
   }
   return Object.freeze(configs);
@@ -89,8 +105,8 @@ export function parseContainerExecHostConfigs(userLayer: Record<string, unknown>
 
 /**
  * Enforce hard container bind-mount boundaries: only authorized `workspaceRoot` and
- * `additionalWritableRoots` are permitted. Rejects `/`, home directory, `docker.sock`,
- * and host credential directories fail-closed.
+ * `additionalWritableRoots` are permitted. Rejects `/`, drive roots, home directory,
+ * `docker.sock`, and host credential directories fail-closed (with symlink resolution).
  */
 export function validateContainerMounts(
   mounts: readonly string[],
@@ -98,23 +114,28 @@ export function validateContainerMounts(
   homeDirectory: string = homedir(),
 ): readonly string[] {
   const allowedRoots = [
-    resolve(policy.workspaceRoot),
-    ...(policy.additionalWritableRoots ?? []).map((root) => resolve(root)),
+    realOrResolved(policy.workspaceRoot),
+    ...(policy.additionalWritableRoots ?? []).map((root) => realOrResolved(root)),
   ];
-  const resolvedHome = resolve(homeDirectory);
+  const resolvedHome = realOrResolved(homeDirectory);
   const validated: string[] = [];
 
   for (const rawMount of mounts) {
-    const normalizedLower = rawMount.toLowerCase();
-    for (const forbidden of FORBIDDEN_MOUNT_SUBSTRINGS) {
-      if (normalizedLower.includes(forbidden)) {
+    const resolvedMount = realOrResolved(rawMount);
+    const segments = resolvedMount.replace(/\\/g, '/').toLowerCase().split('/').filter((s) => s !== '');
+    for (const segment of segments) {
+      if (FORBIDDEN_MOUNT_SEGMENTS.has(segment)) {
         throw new KernelError('exec_host_container_mount_forbidden', {
-          detail: `refusing to mount sensitive path ${rawMount} (matched ${forbidden})`,
+          detail: `refusing to mount sensitive path ${rawMount} (matched ${segment})`,
         });
       }
     }
-    const resolvedMount = resolve(rawMount);
-    if (rawMount.trim() === '/' || resolvedMount === resolve('/') || resolvedMount === resolvedHome) {
+    if (segments.join('/').includes('.config/gcloud')) {
+      throw new KernelError('exec_host_container_mount_forbidden', {
+        detail: `refusing to mount sensitive path ${rawMount} (matched .config/gcloud)`,
+      });
+    }
+    if (isFilesystemRoot(rawMount, resolvedMount) || resolvedMount === resolvedHome) {
       throw new KernelError('exec_host_container_mount_forbidden', {
         detail: `refusing to mount root or home directory: ${rawMount}`,
       });
@@ -135,30 +156,39 @@ export function buildDockerRunArgs(
   policy: SandboxExecutionPolicy,
   command: readonly string[],
   homeDirectory?: string,
+  options?: {
+    readonly workdir?: string;
+    readonly env?: Readonly<Record<string, string>>;
+    readonly networkMode?: PermissionNetwork;
+  },
 ): string[] {
-  if (!config.image.trim()) {
-    throw new KernelError('exec_host_config_invalid', { detail: 'container image must be specified' });
-  }
+  const image = assertSafeDockerImage(config.image, config.handle);
   const mountsToCheck = [
     policy.workspaceRoot,
     ...(policy.additionalWritableRoots ?? []),
-    ...(config.extraMounts ?? []),
   ];
   const validatedMounts = validateContainerMounts(mountsToCheck, policy, homeDirectory);
-  const networkMode: PermissionNetwork = config.network ?? 'disabled';
+  const networkMode: PermissionNetwork = options?.networkMode ?? config.network ?? 'disabled';
+  const readOnlySuffix = policy.mode === 'read-only' ? ':ro' : '';
 
-  const args: string[] = ['run', '--rm', '--name', containerName, '-w', '/workspace'];
-  if (networkMode === 'disabled') {
+  const args: string[] = ['run', '--rm', '--name', containerName, '-w', options?.workdir ?? '/workspace'];
+  // Fail-closed: both `disabled` and unimplemented `policy` isolate container networking.
+  if (networkMode !== 'unrestricted') {
     args.push('--network', 'none');
   }
+  if (options?.env !== undefined) {
+    for (const [key, value] of Object.entries(options.env)) {
+      args.push('-e', `${key}=${value}`);
+    }
+  }
   const workspaceMount = validatedMounts[0]!;
-  args.push('-v', `${workspaceMount}:/workspace${policy.mode === 'read-only' ? ':ro' : ''}`);
+  args.push('-v', `${workspaceMount}:/workspace${readOnlySuffix}`);
   for (let i = 1; i < validatedMounts.length; i += 1) {
     const mount = validatedMounts[i]!;
     if (mount === workspaceMount) continue;
-    args.push('-v', `${mount}:${mount}`);
+    args.push('-v', `${mount}:${mount}${readOnlySuffix}`);
   }
-  args.push(config.image, ...command);
+  args.push(image, ...command);
   return args;
 }
 
@@ -213,10 +243,12 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
   const handle: ExecHostHandle = asExecHostHandle(config.handle);
   const dockerExe = config.dockerExecutable ?? 'docker';
   const activeContainers = new Set<string>();
+  const pendingCleanups: Promise<void>[] = [];
+  const cleanupErrors: unknown[] = [];
 
   const capabilities: ExecHostAuthResponse = Object.freeze({
     protocol: EXEC_HOST_PROTOCOL_VERSION,
-    capabilities: Object.freeze(['fs', 'exec', 'ripgrep', 'copy'] as const),
+    capabilities: Object.freeze(['fs', 'exec', 'ripgrep', 'lsp', 'copy'] as const),
     platform: 'linux-container',
     cwd: '/workspace',
     home: '/root',
@@ -240,14 +272,35 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
     policy: SandboxExecutionPolicy,
     command: readonly string[],
     signal?: AbortSignal,
+    opts?: { readonly workdir?: string; readonly env?: Readonly<Record<string, string>>; readonly timeoutMs?: number },
   ): Promise<ExecHostExecResult> => {
     const containerName = `ligule-${randomUUID().slice(0, 12)}`;
-    const args = buildDockerRunArgs(config, containerName, policy, command);
+    const args = buildDockerRunArgs(config, containerName, policy, command, undefined, {
+      workdir: opts?.workdir,
+      env: opts?.env,
+    });
     activeContainers.add(containerName);
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) controller.abort();
+    const timer = opts?.timeoutMs !== undefined && opts.timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, opts.timeoutMs)
+      : undefined;
     try {
-      return await runDockerCommand(dockerExe, args, signal);
+      const res = await runDockerCommand(dockerExe, args, controller.signal);
+      if (timedOut || controller.signal.aborted) {
+        return { exitCode: null, stdout: res.stdout, stderr: res.stderr, outcome: 'cancelled' };
+      }
+      return res;
     } finally {
-      if (signal?.aborted) {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (timedOut || controller.signal.aborted) {
         await removeContainer(containerName);
       } else {
         activeContainers.delete(containerName);
@@ -318,9 +371,24 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
     }),
     capabilities,
     fs: fsApi,
+    async probe(signal?: AbortSignal): Promise<ExecHostAuthResponse> {
+      const infoRes = await runDockerCommand(dockerExe, ['info', '--format', '{{.OSType}}'], signal);
+      if (infoRes.exitCode !== 0) {
+        throw new KernelError('exec_host_docker_unavailable', { detail: infoRes.stderr.trim() || 'docker daemon unavailable' });
+      }
+      const inspectRes = await runDockerCommand(dockerExe, ['image', 'inspect', '--format', '{{.Id}}', config.image], signal);
+      if (inspectRes.exitCode !== 0) {
+        throw new KernelError('exec_host_docker_image_missing', { detail: inspectRes.stderr.trim() || `image ${config.image} not found locally` });
+      }
+      return capabilities;
+    },
     async exec(request: ExecHostExecRequest): Promise<ExecHostExecResult> {
       const cmd = request.args === undefined ? ['sh', '-lc', request.command] : [request.command, ...request.args];
-      return execInContainer(request.policy, cmd, request.signal);
+      return execInContainer(request.policy, cmd, request.signal, {
+        workdir: request.cwd,
+        env: request.env,
+        timeoutMs: request.timeoutMs,
+      });
     },
     async ripgrep(request: ExecHostRipgrepRequest): Promise<ExecHostRipgrepResult> {
       const limit = request.limit ?? 200;
@@ -338,7 +406,10 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
     },
     spawnLsp(request: ExecHostLspSpawnRequest): ExecHostLspProcess {
       const containerName = `ligule-lsp-${randomUUID().slice(0, 12)}`;
-      const args = buildDockerRunArgs(config, containerName, request.policy, [request.command, ...(request.args ?? [])]);
+      const args = buildDockerRunArgs(config, containerName, request.policy, [request.command, ...(request.args ?? [])], undefined, {
+        workdir: request.cwd,
+        env: request.env,
+      });
       activeContainers.add(containerName);
       const child = spawn(dockerExe, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.on('close', () => { activeContainers.delete(containerName); });
@@ -347,7 +418,18 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
         stdin: child.stdin,
         stdout: child.stdout,
         stderr: child.stderr,
-        kill: (signal?: NodeJS.Signals) => { child.kill(signal); },
+        kill: (signal?: NodeJS.Signals) => {
+          child.kill(signal);
+          const task = removeContainer(containerName).then(
+            () => undefined,
+            (error: unknown) => {
+              cleanupErrors.push(error);
+            },
+          );
+          pendingCleanups.push(task);
+        },
+        onExit: (listener) => { child.once('exit', listener); },
+        onError: (listener) => { child.once('error', listener); },
       };
     },
     async copy(request: ExecHostCopyRequest): Promise<ExecHostCopyResult> {
@@ -367,6 +449,13 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
     },
     async dispose(): Promise<void> {
       const errors: unknown[] = [];
+      if (pendingCleanups.length > 0) {
+        const batch = pendingCleanups.splice(0, pendingCleanups.length);
+        await Promise.allSettled(batch);
+      }
+      if (cleanupErrors.length > 0) {
+        errors.push(...cleanupErrors.splice(0, cleanupErrors.length));
+      }
       for (const name of [...activeContainers]) {
         try {
           await removeContainer(name);

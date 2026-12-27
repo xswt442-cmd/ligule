@@ -18,6 +18,8 @@ import {
 export const DEFAULT_WEB_HOST = '127.0.0.1';
 export const DEFAULT_WEB_PORT = 3080;
 export const WEB_SESSION_COOKIE = 'ligule_web_session';
+const MAX_WEB_SESSIONS = 64;
+const WEB_SESSION_TTL_MS = 24 * 60 * 60 * 1_000;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
@@ -112,13 +114,25 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
   }
 
   const launchToken = options.launchToken ?? randomBytes(32).toString('base64url');
-  const validSessions = new Set<string>();
+  let launchTokenUsed = false;
+  const validSessions = new Map<string, number>();
   const activeSockets = new Set<WebSocketConnection>();
   const staticRoot = options.staticDir === undefined ? undefined : resolve(options.staticDir);
 
   let boundPort = requestedPort;
   let allowedHosts = new Set<string>();
   let allowedOrigins = new Set<string>();
+
+  const pruneSessions = (now: number): void => {
+    for (const [id, expiresAt] of validSessions.entries()) {
+      if (expiresAt <= now) validSessions.delete(id);
+    }
+    while (validSessions.size > MAX_WEB_SESSIONS) {
+      const oldest = validSessions.keys().next().value;
+      if (oldest === undefined) break;
+      validSessions.delete(oldest);
+    }
+  };
 
   const isAllowedHost = (req: IncomingMessage): boolean => {
     const hostHeader = req.headers.host;
@@ -133,16 +147,13 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
   };
 
   const isAuthenticated = (req: IncomingMessage): boolean => {
+    pruneSessions(Date.now());
     const cookies = parseCookies(req.headers.cookie);
     const cookieValue = cookies.get(WEB_SESSION_COOKIE);
     if (cookieValue !== undefined) {
-      for (const sessionId of validSessions) {
+      for (const sessionId of validSessions.keys()) {
         if (safeEqual(cookieValue, sessionId)) return true;
       }
-    }
-    const headerToken = req.headers['x-ligule-token'];
-    if (typeof headerToken === 'string' && safeEqual(headerToken, launchToken)) {
-      return true;
     }
     return false;
   };
@@ -192,13 +203,19 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       const decodedPath = rawDecodedPath;
 
       if (parsedUrl.pathname === '/auth') {
+        if (launchTokenUsed) {
+          sendError(res, 401, 'web_token_used');
+          return;
+        }
         const token = parsedUrl.searchParams.get('token') ?? '';
         if (!safeEqual(token, launchToken)) {
           sendError(res, 401, 'web_token_invalid');
           return;
         }
+        launchTokenUsed = true;
         const sessionId = randomBytes(32).toString('base64url');
-        validSessions.add(sessionId);
+        validSessions.set(sessionId, Date.now() + WEB_SESSION_TTL_MS);
+        pruneSessions(Date.now());
         res.writeHead(303, {
           Location: '/',
           'Set-Cookie': `${WEB_SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Strict`,
@@ -211,6 +228,10 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       if (parsedUrl.pathname === '/api/health') {
         if (!isAuthenticated(req)) {
           sendError(res, 401, 'web_auth_required');
+          return;
+        }
+        if (req.headers.origin !== undefined && !isAllowedOrigin(req)) {
+          sendError(res, 403, 'web_origin_forbidden');
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -231,11 +252,12 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         return;
       }
 
+      if (!isAuthenticated(req)) {
+        sendError(res, 401, 'web_auth_required');
+        return;
+      }
+
       if (staticRoot === undefined) {
-        if (!isAuthenticated(req)) {
-          sendError(res, 401, 'web_auth_required');
-          return;
-        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<!doctype html><html><head><meta charset="utf-8"><title>Ligule Web</title></head><body><h1>Ligule Web Gateway</h1></body></html>');
         return;
@@ -259,8 +281,13 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
           sendError(res, 404, 'web_static_not_found');
           return;
         }
-        targetPath = await resolveWithin(staticRoot, 'index.html', { cwd: staticRoot });
-        fileInfo = await stat(targetPath);
+        try {
+          targetPath = await resolveWithin(staticRoot, 'index.html', { cwd: staticRoot });
+          fileInfo = await stat(targetPath);
+        } catch {
+          sendError(res, 404, 'web_static_not_found');
+          return;
+        }
       }
       if (!fileInfo.isFile()) {
         sendError(res, 404, 'web_static_not_found');
@@ -296,7 +323,14 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       socket.destroy();
       return;
     }
-    const url = new URL(req.url ?? '/', `http://${formatHostHeader(host, boundPort)}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://${formatHostHeader(host, boundPort)}`);
+    } catch {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== '/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -358,6 +392,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         ws.close(1001, 'server shutting down');
       }
       activeSockets.clear();
+      server.closeIdleConnections?.();
       await new Promise<void>((resolveClose, rejectClose) => {
         server.close((error) => {
           if (error) rejectClose(error);

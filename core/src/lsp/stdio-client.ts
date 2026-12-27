@@ -106,6 +106,23 @@ export function encodeLspFrame(payload: unknown): Buffer {
   return Buffer.concat([header, body]);
 }
 
+export interface LspSpawnedProcess {
+  readonly pid: number | undefined;
+  readonly stdin: NodeJS.WritableStream;
+  readonly stdout: NodeJS.ReadableStream;
+  readonly stderr: NodeJS.ReadableStream;
+  kill(signal?: NodeJS.Signals): void;
+  readonly onExit?: (listener: (code: number | null, signal: NodeJS.Signals | null) => void) => void;
+  readonly onError?: (listener: (error: Error) => void) => void;
+}
+
+export type LspProcessSpawner = (spec: {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string>>;
+}) => LspSpawnedProcess | Promise<LspSpawnedProcess>;
+
 export interface LspStdioClientOptions {
   readonly command: string;
   readonly args: readonly string[];
@@ -113,6 +130,7 @@ export interface LspStdioClientOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly requestTimeoutMs: number;
   readonly maxFrameBytes?: number;
+  readonly spawnProcess?: LspProcessSpawner;
   readonly onNotification?: (method: string, params: unknown) => void;
   readonly onFatalError?: (error: Error) => void;
 }
@@ -147,20 +165,37 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     ...(options.env ?? {}),
   };
 
-  let child: ChildProcessWithoutNullStreams;
+  let proc: LspSpawnedProcess;
   let winJob: OwnedProcessJob | undefined;
   const isPosix = process.platform !== 'win32';
+  const usingCustomSpawner = options.spawnProcess !== undefined;
 
   try {
-    if (isPosix) {
-      child = spawn(process.execPath, [POSIX_LAUNCHER_PATH, options.command, ...options.args], {
+    if (options.spawnProcess !== undefined) {
+      proc = await options.spawnProcess({
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        ...(options.env === undefined ? {} : { env: options.env }),
+      });
+    } else if (isPosix) {
+      const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [POSIX_LAUNCHER_PATH, options.command, ...options.args], {
         cwd: options.cwd,
         env: spawnEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+      proc = {
+        pid: child.pid,
+        stdin: child.stdin,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        kill: (sig) => { child.kill(sig); },
+        onExit: (cb) => { child.once('exit', cb); },
+        onError: (cb) => { child.once('error', cb); },
+      };
     } else {
       winJob = await createOwnedProcessJob({ assignCurrentProcess: false });
-      child = spawn(options.command, [...options.args], {
+      const child: ChildProcessWithoutNullStreams = spawn(options.command, [...options.args], {
         cwd: options.cwd,
         env: spawnEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -169,6 +204,15 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
       if (child.pid !== undefined) {
         winJob.assignPid(child.pid);
       }
+      proc = {
+        pid: child.pid,
+        stdin: child.stdin,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        kill: (sig) => { child.kill(sig); },
+        onExit: (cb) => { child.once('exit', cb); },
+        onError: (cb) => { child.once('error', cb); },
+      };
     }
   } catch (error) {
     winJob?.close();
@@ -190,18 +234,22 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
   let stderrBytes = 0;
 
   const killProcessTree = (): void => {
+    if (usingCustomSpawner) {
+      if (!exited) proc.kill('SIGKILL');
+      return;
+    }
     if (winJob !== undefined) {
       winJob.close();
       winJob = undefined;
       return;
     }
-    if (child.pid !== undefined && !posixGroupKilled) {
+    if (proc.pid !== undefined && !posixGroupKilled) {
       posixGroupKilled = true;
       try {
-        process.kill(-child.pid, 'SIGKILL');
+        process.kill(-proc.pid, 'SIGKILL');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH' && !exited) {
-          child.kill('SIGKILL');
+          proc.kill('SIGKILL');
         }
       }
     }
@@ -216,11 +264,13 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     }
   };
 
+  const isStdinDestroyed = (): boolean => Boolean((proc.stdin as { destroyed?: boolean }).destroyed);
+
   const writeFrame = (payload: unknown): void => {
-    if (closed || exited || child.stdin.destroyed) {
+    if (closed || exited || isStdinDestroyed()) {
       throw new KernelError('lsp_client_closed', { detail: 'LSP stdio client is closed' });
     }
-    child.stdin.write(encodeLspFrame(payload));
+    proc.stdin.write(encodeLspFrame(payload));
   };
 
   const handleServerMessage = (raw: unknown): void => {
@@ -272,7 +322,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     options.onFatalError?.(error);
   };
 
-  child.stdin.on('error', (error) => {
+  proc.stdin.on('error', (error: Error) => {
     if (closed) return;
     const wrapped = new KernelError('lsp_server_error', {
       cause: error,
@@ -281,7 +331,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     terminateForProtocolError(wrapped);
   });
 
-  child.stdout.on('data', (chunk: Buffer) => {
+  proc.stdout.on('data', (chunk: Buffer) => {
     try {
       const messages = decoder.push(chunk);
       for (const message of messages) {
@@ -295,7 +345,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     }
   });
 
-  child.stderr.on('data', (chunk: Buffer) => {
+  proc.stderr.on('data', (chunk: Buffer) => {
     if (stderrBytes >= 8 * 1024) return;
     const text = chunk.toString('utf8');
     stderrChunks.push(text);
@@ -303,7 +353,10 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
   });
 
   const exitPromise = new Promise<void>((resolve) => {
-    child.once('error', (error) => {
+    let settled = false;
+    const onError = (error: Error): void => {
+      if (settled) return;
+      settled = true;
       exited = true;
       const errno = (error as NodeJS.ErrnoException).code;
       const detail = errno === 'ENOENT'
@@ -315,8 +368,10 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
       }));
       killProcessTree();
       resolve();
-    });
-    child.once('exit', (code, signal) => {
+    };
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
       exited = true;
       if (!closed) {
         const stderrTail = stderrChunks.join('').trim();
@@ -326,7 +381,13 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
       }
       killProcessTree();
       resolve();
-    });
+    };
+    if (proc.onError !== undefined) proc.onError(onError);
+    if (proc.onExit !== undefined) {
+      proc.onExit(onExit);
+    } else {
+      proc.stdout.once('close', () => onExit(null, null));
+    }
   });
 
   const request = async <T = unknown>(
@@ -403,8 +464,8 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
       }
       closed = true;
       failAllPending(new KernelError('lsp_client_closed', { detail: 'LSP client closed' }));
-      if (!child.stdin.destroyed) {
-        child.stdin.end();
+      if (!isStdinDestroyed()) {
+        proc.stdin.end();
       }
       if (!exited) {
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -427,7 +488,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
 
   return {
     get pid() {
-      return child.pid;
+      return proc.pid;
     },
     get alive() {
       return !closed && !exited;

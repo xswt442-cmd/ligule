@@ -5,6 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -12,6 +13,8 @@ import { pipeline } from 'node:stream/promises';
 import { KernelError } from '../errors.js';
 import { isWithin, resolveWithin } from '../capability/paths.js';
 import { resolveRipgrep, searchWithRipgrep } from '../capability/ripgrep.js';
+import { runManagedExec } from '../capability/exec.js';
+import { createPermissionContext } from '../permission.js';
 import { detectPermissionCapabilities } from '../capability/permission-capabilities.js';
 import {
   asExecHostHandle,
@@ -175,6 +178,18 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
 
   const activeChildren = new Set<ReturnType<typeof spawn>>();
 
+  const killTree = (child: ReturnType<typeof spawn>, signal?: NodeJS.Signals): void => {
+    if (process.platform !== 'win32' && child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, signal ?? 'SIGTERM');
+        return;
+      } catch {
+        // Fall through to direct child kill when process group already exited.
+      }
+    }
+    child.kill(signal);
+  };
+
   return Object.freeze({
     info: Object.freeze({
       handle,
@@ -183,6 +198,17 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
     }),
     capabilities,
     fs: fsApi,
+    async probe(): Promise<ExecHostAuthResponse> {
+      const freshSandbox = options.sandbox ?? await defaultSandboxInfo();
+      return Object.freeze({
+        protocol: EXEC_HOST_PROTOCOL_VERSION,
+        capabilities: Object.freeze(['fs', 'exec', 'ripgrep', 'lsp', 'copy'] as const),
+        platform: process.platform,
+        cwd,
+        home: await resolveHomeDirectory(),
+        sandbox: freshSandbox,
+      });
+    },
     async exec(request: ExecHostExecRequest): Promise<ExecHostExecResult> {
       assertExecSandbox(request.policy, sandbox);
       const targetCwd = request.cwd === undefined
@@ -195,18 +221,75 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
         return { exitCode: null, stdout: '', stderr: '', outcome: 'cancelled' };
       }
 
+      if (request.policy.mode !== 'full-access') {
+        const snapshot = await detectPermissionCapabilities();
+        const permission = createPermissionContext(
+          request.policy.mode,
+          'disabled',
+          snapshot,
+          { profiles: snapshot.profiles, workspaceTrusted: true },
+        );
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        request.signal?.addEventListener('abort', onAbort, { once: true });
+        let timedOut = false;
+        const timer = request.timeoutMs !== undefined && request.timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+            }, request.timeoutMs)
+          : undefined;
+        const commandText = request.args === undefined
+          ? request.command
+          : [request.command, ...request.args].map((part) => (/\s|["']/u.test(part) ? JSON.stringify(part) : part)).join(' ');
+        try {
+          const managed = await runManagedExec<{ readonly exitCode: number; readonly text: string }>(
+            { command: commandText, cwd: targetCwd },
+            {
+              config: {
+                workspaceRoot: request.policy.workspaceRoot,
+                boundary: request.policy.workspaceRoot,
+                ...(request.timeoutMs !== undefined && request.timeoutMs > 0
+                  ? { limits: { execTimeoutMs: request.timeoutMs } as NonNullable<Parameters<typeof runManagedExec>[1]['config']['limits']> }
+                  : {}),
+              },
+              permission,
+              signal: controller.signal,
+            },
+            async (lease) => {
+              const exitCode = await lease.completion;
+              return { exitCode, text: lease.logs() };
+            },
+          );
+          if (timedOut || controller.signal.aborted) {
+            return { exitCode: null, stdout: managed.text, stderr: '', outcome: 'cancelled' };
+          }
+          return {
+            exitCode: managed.exitCode,
+            stdout: managed.text,
+            stderr: '',
+            outcome: 'exited',
+          };
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+          request.signal?.removeEventListener('abort', onAbort);
+        }
+      }
+
       return new Promise<ExecHostExecResult>((resolvePromise, rejectPromise) => {
         const useShell = request.args === undefined;
         const child = useShell
           ? spawn(request.command, {
               cwd: targetCwd,
               shell: true,
+              detached: process.platform !== 'win32',
               windowsHide: true,
               env: { ...process.env, ...request.env },
             })
           : spawn(request.command, [...request.args], {
               cwd: targetCwd,
               shell: false,
+              detached: process.platform !== 'win32',
               windowsHide: true,
               env: { ...process.env, ...request.env },
             });
@@ -228,7 +311,7 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
 
         const killChild = () => {
           cancelled = true;
-          child.kill();
+          killTree(child);
         };
 
         const onAbort = () => killChild();
@@ -270,26 +353,32 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
     },
     spawnLsp(request: ExecHostLspSpawnRequest): ExecHostLspProcess {
       assertExecSandbox(request.policy, sandbox);
-      const targetCwd = request.cwd === undefined
-        ? request.policy.workspaceRoot
-        : resolve(request.policy.workspaceRoot, request.cwd);
-      if (!isWithin(request.policy.workspaceRoot, targetCwd)) {
-        throw new KernelError('path_escapes_boundary', { detail: `LSP cwd ${targetCwd} escapes workspaceRoot` });
+      const rawRoot = resolve(request.policy.workspaceRoot);
+      const realRoot = existsSync(rawRoot) ? realpathSync(rawRoot) : rawRoot;
+      const candidateCwd = request.cwd === undefined ? rawRoot : resolve(rawRoot, request.cwd);
+      const realCwd = existsSync(candidateCwd) ? realpathSync(candidateCwd) : candidateCwd;
+      if (!isWithin(realRoot, realCwd)) {
+        throw new KernelError('path_escapes_boundary', { detail: `LSP cwd ${candidateCwd} escapes workspaceRoot` });
       }
       const child = spawn(request.command, request.args ? [...request.args] : [], {
-        cwd: targetCwd,
+        cwd: realCwd,
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         env: { ...process.env, ...request.env },
       });
       activeChildren.add(child);
-      child.on('close', () => { activeChildren.delete(child); });
+      child.on('close', () => {
+        activeChildren.delete(child);
+      });
       return {
         pid: child.pid,
         stdin: child.stdin,
         stdout: child.stdout,
         stderr: child.stderr,
-        kill: (signal?: NodeJS.Signals) => { child.kill(signal); },
+        kill: (signal?: NodeJS.Signals) => { killTree(child, signal); },
+        onExit: (listener) => { child.once('exit', listener); },
+        onError: (listener) => { child.once('error', listener); },
       };
     },
     async copy(request: ExecHostCopyRequest): Promise<ExecHostCopyResult> {
@@ -325,7 +414,7 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
     },
     dispose(): void {
       for (const child of activeChildren) {
-        child.kill();
+        killTree(child);
       }
       activeChildren.clear();
     },

@@ -135,26 +135,34 @@ export class ExecHostRpcClient {
     this.unsubscribeClose();
     this.transport = transport;
     this.unsubscribeMessage = transport.onMessage((frame) => {
-      this.handleFrame(frame);
+      try {
+        this.handleFrame(frame);
+      } catch (error) {
+        this.failPendingDispatched('exec_host_frame_invalid', error);
+      }
     });
     this.unsubscribeClose = transport.onClose((reason) => {
       this.failPendingDispatched('exec_host_outcome_unknown', reason);
     });
   }
 
-  private handleFrame(frame: Buffer): void {
-    const parsed: unknown = JSON.parse(frame.toString('utf8'));
-    if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) return;
-    const response = parsed as ExecHostRpcResponse;
-    const entry = this.pending.get(response.id);
-    if (entry === undefined) return;
-    this.pending.delete(response.id);
-    if (entry.timer !== undefined) clearTimeout(entry.timer);
-    if (response.error !== undefined) {
-      entry.reject(new KernelError('exec_host_rpc_error', { detail: response.error.message }));
-      return;
+  private readonly decoder = new ExecHostFrameDecoder();
+
+  private handleFrame(chunk: Buffer): void {
+    const messages = this.decoder.push(chunk);
+    for (const parsed of messages) {
+      if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) continue;
+      const response = parsed as ExecHostRpcResponse;
+      const entry = this.pending.get(response.id);
+      if (entry === undefined) continue;
+      this.pending.delete(response.id);
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      if (response.error !== undefined) {
+        entry.reject(new KernelError('exec_host_rpc_error', { detail: response.error.message }));
+        continue;
+      }
+      entry.resolve(response.result);
     }
-    entry.resolve(response.result);
   }
 
   private failPendingDispatched(code: string, reason?: unknown): void {

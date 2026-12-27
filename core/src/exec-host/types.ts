@@ -133,6 +133,8 @@ export interface ExecHostLspProcess {
   readonly stdout: NodeJS.ReadableStream;
   readonly stderr: NodeJS.ReadableStream;
   kill(signal?: NodeJS.Signals): void;
+  readonly onExit?: (listener: (code: number | null, signal: NodeJS.Signals | null) => void) => void;
+  readonly onError?: (listener: (error: Error) => void) => void;
 }
 
 export interface ExecHostCopyRequest {
@@ -151,6 +153,7 @@ export interface ExecHost {
   readonly info: ExecHostInfo;
   readonly capabilities: ExecHostAuthResponse;
   readonly fs: ExecHostFsApi;
+  probe(signal?: AbortSignal): Promise<ExecHostAuthResponse>;
   exec(request: ExecHostExecRequest): Promise<ExecHostExecResult>;
   ripgrep(request: ExecHostRipgrepRequest): Promise<ExecHostRipgrepResult>;
   spawnLsp(request: ExecHostLspSpawnRequest): ExecHostLspProcess;
@@ -163,6 +166,7 @@ export interface ExecHostRegistry {
   list(): readonly ExecHostInfo[];
   get(handle: ExecHostHandle): ExecHost;
   capabilities(handle: ExecHostHandle): ExecHostAuthResponse;
+  probe(handle: ExecHostHandle, signal?: AbortSignal): Promise<ExecHostAuthResponse>;
   copy(
     from: ExecHostHandle,
     sourcePath: string,

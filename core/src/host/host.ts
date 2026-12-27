@@ -18,7 +18,6 @@ import {
 } from '../memory/index.js';
 import { codemodeConfigOf } from '../codemode/config.js';
 import { lspConfigOf } from '../lsp/config.js';
-import { createLspService } from '../lsp/manager.js';
 import { collectPostEditDiagnostics } from '../tools/lsp.js';
 import { CORE_DIRECT_TOOLS, createDeferredToolState } from '../tools/tool-search.js';
 import { toolsDeferThresholdOf } from '../config.js';
@@ -452,7 +451,7 @@ export function createHost({
     config,
     ...(configLayers?.user === undefined ? {} : { userConfigLayer: configLayers.user }),
     memoryConfig: memoryConfigOf(config),
-    ...(externalRuntime === undefined ? { lsp: createLspService({ config: hostLspConfig }) } : {}),
+    ...(externalRuntime === undefined ? { lspConfig: hostLspConfig } : {}),
   });
   const modelService = runtime.resolve(MODEL_SERVICE);
   const fsService = runtime.resolve(FS_SERVICE);

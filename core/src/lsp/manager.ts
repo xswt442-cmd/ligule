@@ -11,7 +11,7 @@ import { isWithin, resolveWithin } from '../capability/paths.js';
 import { KernelError } from '../errors.js';
 import { isTrusted } from '../kernel/workspace-trust.js';
 import { DEFAULT_LSP_CONFIG, matchLspServer } from './config.js';
-import { createLspStdioClient, type LspStdioClient } from './stdio-client.js';
+import { createLspStdioClient, type LspProcessSpawner, type LspStdioClient } from './stdio-client.js';
 import type {
   LspConfig,
   LspDiagnostic,
@@ -32,6 +32,7 @@ export interface LspServiceOptions {
   readonly config?: LspConfig;
   readonly isTrusted?: (workspaceRoot: string) => Promise<boolean>;
   readonly onError?: (error: Error) => void;
+  readonly spawnProcess?: LspProcessSpawner;
 }
 
 interface DiagnosticsWaiter {
@@ -310,6 +311,7 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
         args: serverConfig.args,
         cwd: realWorkspaceRoot,
         ...(serverConfig.env === undefined ? {} : { env: serverConfig.env }),
+        ...(options.spawnProcess === undefined ? {} : { spawnProcess: options.spawnProcess }),
         requestTimeoutMs: launchOptions.requestTimeoutMs ?? config.requestTimeoutMs,
         onNotification(method, params) {
           if (method !== 'textDocument/publishDiagnostics' || !isObjectRecord(params)) return;

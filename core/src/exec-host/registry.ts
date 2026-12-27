@@ -51,6 +51,9 @@ export function createExecHostRegistry(initialHosts: readonly ExecHost[] = []): 
     capabilities(handle: ExecHostHandle): ExecHostAuthResponse {
       return get(handle).capabilities;
     },
+    probe(handle: ExecHostHandle, signal?: AbortSignal): Promise<ExecHostAuthResponse> {
+      return get(handle).probe(signal);
+    },
     async copy(
       from: ExecHostHandle,
       sourcePath: string,

@@ -9,6 +9,12 @@ import type { IncomingMessage } from 'node:http';
 
 export const WEB_WS_MAX_FRAME_BYTES = 128 * 1024;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const WS_OPCODE_CONT = 0x0;
+const WS_OPCODE_TEXT = 0x1;
+const WS_OPCODE_BINARY = 0x2;
+const WS_OPCODE_CLOSE = 0x8;
+const WS_OPCODE_PING = 0x9;
+const WS_OPCODE_PONG = 0xA;
 
 export type WebClientKind = 'web';
 
@@ -94,10 +100,15 @@ export function upgradeToWebSocket(
       body.writeUInt16BE(code, 0);
       reasonBuf.copy(body, 2);
       if (!socket.destroyed) {
-        socket.end(encodeWebSocketFrame(0x8, body));
+        socket.end(encodeWebSocketFrame(WS_OPCODE_CLOSE, body));
+        const destroyTimer = setTimeout(() => {
+          if (!socket.destroyed) socket.destroy();
+        }, 100);
+        destroyTimer.unref?.();
       }
-    } finally {
+    } catch {
       if (!socket.destroyed) socket.destroy();
+    } finally {
       handlers.onClose?.(conn);
     }
   };
@@ -136,11 +147,13 @@ export function upgradeToWebSocket(
       const result = handlers.onMessage(conn, parsed);
       if (result instanceof Promise) {
         void result.catch((error) => {
-          handlers.onError?.(conn, error);
+          if (handlers.onError !== undefined) handlers.onError(conn, error);
+          else failClosed(1011, error instanceof Error ? error.message : 'handler error');
         });
       }
     } catch (error) {
-      handlers.onError?.(conn, error);
+      if (handlers.onError !== undefined) handlers.onError(conn, error);
+      else failClosed(1011, error instanceof Error ? error.message : 'handler error');
     }
   };
 
@@ -199,19 +212,19 @@ export function upgradeToWebSocket(
       }
       buffer = buffer.subarray(frameSize);
 
-      if (opcode === 0x8) {
+      if (opcode === WS_OPCODE_CLOSE) {
         closeSocket(1000, 'closed by client');
         return;
       }
-      if (opcode === 0x9) {
-        if (!socket.destroyed) socket.write(encodeWebSocketFrame(0xA, payload));
+      if (opcode === WS_OPCODE_PING) {
+        if (!socket.destroyed) socket.write(encodeWebSocketFrame(WS_OPCODE_PONG, payload));
         continue;
       }
-      if (opcode === 0xA) {
+      if (opcode === WS_OPCODE_PONG) {
         continue;
       }
 
-      if (opcode === 0x0) {
+      if (opcode === WS_OPCODE_CONT) {
         if (fragmentedOpcode === null) {
           failClosed(1002, 'unexpected continuation frame');
           return;
@@ -228,18 +241,23 @@ export function upgradeToWebSocket(
           fragmentedOpcode = null;
           fragmentedChunks = [];
           fragmentedBytes = 0;
-          if (originalOpcode === 0x1) dispatchText(assembled);
+          if (originalOpcode === WS_OPCODE_TEXT) dispatchText(assembled);
         }
         continue;
       }
 
-      if (opcode === 0x1 || opcode === 0x2) {
+      if (opcode === WS_OPCODE_BINARY) {
+        failClosed(1003, 'binary frames are not supported');
+        return;
+      }
+
+      if (opcode === WS_OPCODE_TEXT) {
         if (fragmentedOpcode !== null) {
           failClosed(1002, 'interleaved data frame');
           return;
         }
         if (fin) {
-          if (opcode === 0x1) dispatchText(payload);
+          dispatchText(payload);
         } else {
           fragmentedOpcode = opcode;
           fragmentedChunks = [payload];

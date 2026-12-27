@@ -32,6 +32,7 @@ import { createSessionLog } from '../session/session.js';
 import { createSqliteSessionBridge } from '../session/sqlite-bridge.js';
 import { createMemoryService } from '../memory/service.js';
 import { lspConfigOf } from '../lsp/config.js';
+import type { LspConfig } from '../lsp/types.js';
 import { createLspService } from '../lsp/manager.js';
 import type { LspService } from '../lsp/types.js';
 import {
@@ -326,6 +327,7 @@ export interface DefaultRuntimeServiceOverrides {
   readonly sqlite?: SqliteDatabase;
   readonly durable?: DurableEngine;
   readonly memoryConfig?: MemoryConfig;
+  readonly lspConfig?: LspConfig;
   readonly config?: ConfigSnapshot;
   /** User-layer config table used to register SSH and container ExecHost providers. */
   readonly userConfigLayer?: Record<string, unknown>;
@@ -354,7 +356,8 @@ export function registerDefaultRuntimeServices(
     register(MODEL_SERVICE, overrides.model ?? createDefaultModelService());
     register(FS_SERVICE, overrides.fs ?? createDefaultFsService());
     register(EXEC_SERVICE, overrides.exec ?? createDefaultExecService());
-    register(EXEC_HOST_SERVICE, overrides.execHost ?? createDefaultExecHostService(undefined, overrides.userConfigLayer));
+    const resolvedExecHost = overrides.execHost ?? createDefaultExecHostService(undefined, overrides.userConfigLayer);
+    register(EXEC_HOST_SERVICE, resolvedExecHost);
     register(SANDBOX_SERVICE, overrides.sandbox ?? createDefaultSandboxService());
     register(SESSION_STORE_SERVICE, overrides.sessionStore ?? createDefaultSessionStoreService(overrides.sqlite));
     register(COMPACTION_SERVICE, overrides.compaction ?? createDefaultCompactionService());
@@ -370,10 +373,26 @@ export function registerDefaultRuntimeServices(
         }),
       }),
     );
+    const activeExecHost = container.has(EXEC_HOST_SERVICE) ? container.resolve(EXEC_HOST_SERVICE) : resolvedExecHost;
+    const lspSpawnProcess = async (spec: { readonly command: string; readonly args: readonly string[]; readonly cwd: string; readonly env?: Readonly<Record<string, string>> }) => {
+      const host = await activeExecHost.getDefault();
+      if (!host.capabilities.capabilities.includes('lsp')) {
+        throw new Error(`ExecHost "${host.info.handle}" does not advertise the "lsp" capability`);
+      }
+      return host.spawnLsp({
+        command: spec.command,
+        args: spec.args,
+        cwd: spec.cwd,
+        ...(spec.env === undefined ? {} : { env: spec.env }),
+        policy: { mode: 'full-access', workspaceRoot: spec.cwd },
+      });
+    };
+    const effectiveLspConfig = overrides.lspConfig ?? (overrides.config === undefined ? undefined : lspConfigOf(overrides.config));
     register(
       LSP_SERVICE,
       overrides.lsp ?? createLspService({
-        ...(overrides.config === undefined ? {} : { config: lspConfigOf(overrides.config) }),
+        ...(effectiveLspConfig === undefined ? {} : { config: effectiveLspConfig }),
+        spawnProcess: lspSpawnProcess,
       }),
     );
   } catch (error) {
