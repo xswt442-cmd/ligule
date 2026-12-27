@@ -265,7 +265,11 @@ function buildStoreWrites(
 }
 
 function entryByteSize(key: string, json: string): number {
-  return Buffer.byteLength(key, 'utf8') + Buffer.byteLength(json, 'utf8');
+  return Buffer.byteLength(JSON.stringify(key), 'utf8') + 1 + Buffer.byteLength(json, 'utf8');
+}
+
+function serializedObjectBytes(entryCount: number, entryBytesSum: number): number {
+  return entryCount === 0 ? 2 : 2 + entryBytesSum + (entryCount - 1);
 }
 
 function dumpErrorFromHandle(vm: QuickJSContext, handle: QuickJSHandle): CodemodeExecutionError {
@@ -299,22 +303,42 @@ async function run(): Promise<void> {
   const pendingCalls = new Map<number, QuickJSDeferredPromise>();
 
   const storeMap = new Map<string, string>();
+  const initialStoreKeys = new Set<string>();
   const writtenValues = new Map<string, string>();
   const deletedKeys = new Set<string>();
-  let storeTotalBytes = 0;
+  let storeEntryBytesSum = 0;
 
   for (const [key, value] of Object.entries(data.storeSnapshot)) {
     if (FORBIDDEN_STORE_KEYS.has(key)) continue;
     const json = JSON.stringify(value);
     if (json === undefined) continue;
     storeMap.set(key, json);
-    storeTotalBytes += entryByteSize(key, json);
+    initialStoreKeys.add(key);
+    storeEntryBytesSum += entryByteSize(key, json);
   }
+
+  let mainPromiseHandle: QuickJSHandle | null = null;
+  let bridgeHandle: QuickJSHandle | null = null;
+  const ownedBridgeHandles: QuickJSHandle[] = [];
+  let bridgeHandlesDisposed = false;
+  const disposeBridge = (): void => {
+    if (bridgeHandlesDisposed) return;
+    bridgeHandlesDisposed = true;
+    for (const h of ownedBridgeHandles) h.dispose();
+    ownedBridgeHandles.length = 0;
+    bridgeHandle?.dispose();
+    bridgeHandle = null;
+  };
 
   let finished = false;
   const finish = (message: CodemodeWorkerMessage): void => {
     if (finished) return;
     finished = true;
+    if (mainPromiseHandle !== null) {
+      mainPromiseHandle.dispose();
+      mainPromiseHandle = null;
+    }
+    disposeBridge();
     for (const deferred of pendingCalls.values()) {
       deferred.dispose();
     }
@@ -405,12 +429,11 @@ async function run(): Promise<void> {
     outputBytes += bytes;
   };
 
-  const bridgeHandle = vm.newObject();
-  const ownedBridgeHandles: QuickJSHandle[] = [];
+  bridgeHandle = vm.newObject();
   const attachFn = (name: string, fn: Parameters<QuickJSContext['newFunction']>[1]): void => {
     const handle = vm.newFunction(name, fn);
     ownedBridgeHandles.push(handle);
-    vm.setProp(bridgeHandle, name, handle);
+    vm.setProp(bridgeHandle!, name, handle);
   };
 
   attachFn('getToolNames', () => {
@@ -460,10 +483,12 @@ async function run(): Promise<void> {
     if (valueJsonHandle === undefined || vm.typeof(valueJsonHandle) === 'undefined') {
       if (prevJson !== undefined) {
         storeMap.delete(key);
-        storeTotalBytes -= prevBytes;
+        storeEntryBytesSum -= prevBytes;
       }
       writtenValues.delete(key);
-      deletedKeys.add(key);
+      if (initialStoreKeys.has(key)) {
+        deletedKeys.add(key);
+      }
       return;
     }
 
@@ -473,12 +498,14 @@ async function run(): Promise<void> {
       throwHostError(`store value limit exceeded (${data.limits.maxStoreValueBytes} bytes)`, 'codemode_store_limit');
     }
     const nextBytes = entryByteSize(key, valueJson);
-    const projectedTotal = storeTotalBytes - prevBytes + nextBytes;
+    const nextCount = storeMap.size + (prevJson === undefined ? 1 : 0);
+    const nextEntryBytesSum = storeEntryBytesSum - prevBytes + nextBytes;
+    const projectedTotal = serializedObjectBytes(nextCount, nextEntryBytesSum);
     if (projectedTotal > data.limits.maxStoreTotalBytes) {
       throwHostError(`store total limit exceeded (${data.limits.maxStoreTotalBytes} bytes)`, 'codemode_store_limit');
     }
     storeMap.set(key, valueJson);
-    storeTotalBytes = projectedTotal;
+    storeEntryBytesSum = nextEntryBytesSum;
     writtenValues.set(key, valueJson);
     deletedKeys.delete(key);
   });
@@ -511,14 +538,14 @@ async function run(): Promise<void> {
   if (bootstrapResult.error !== undefined) {
     const err = dumpErrorFromHandle(vm, bootstrapResult.error);
     bootstrapResult.error.dispose();
+    disposeBridge();
     finishDone({ ok: false, error: err });
     return;
   }
   const factoryHandle = bootstrapResult.value;
-  const initResult = vm.callFunction(factoryHandle, vm.undefined, bridgeHandle);
+  const initResult = vm.callFunction(factoryHandle, vm.undefined, bridgeHandle!);
   factoryHandle.dispose();
-  for (const h of ownedBridgeHandles) h.dispose();
-  bridgeHandle.dispose();
+  disposeBridge();
   if (initResult.error !== undefined) {
     const err = dumpErrorFromHandle(vm, initResult.error);
     initResult.error.dispose();
@@ -531,7 +558,6 @@ async function run(): Promise<void> {
   const wrappedCode = `(async () => {${data.code}\n})()`;
   const evalResult = vm.evalCode(wrappedCode, data.filename, { type: 'global' });
 
-  let mainPromiseHandle: QuickJSHandle | null = null;
   let mainState: 'pending' | 'fulfilled' | 'rejected' = 'pending';
   let mainValueJson: string | undefined;
   let mainHasValue = false;

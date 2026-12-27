@@ -317,6 +317,10 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
           }
           recordStat(name, isDenialCode(code) ? 'denied' : 'failed');
           throw error;
+        } finally {
+          if (childContext !== undefined) {
+            childContext.scope.active = false;
+          }
         }
       };
 
@@ -349,14 +353,16 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
         if (result.output !== '') {
           detailParts.push(`Output before error:\n${result.output}`);
         }
+        if (callsSummary.totalCalls > 0) {
+          const perTool = callsSummary.tools
+            .map((t) => `${t.tool}:${t.calls} (ok=${t.ok}, failed=${t.failed}, denied=${t.denied})`)
+            .join(', ');
+          detailParts.push(`Nested calls before error: total=${callsSummary.totalCalls} (${perTool})`);
+        }
         const code = callLimitExceeded ? 'codemode_call_limit_exceeded' : errorInfo.code;
         throw new KernelError(code, {
           detail: truncateUtf8(detailParts.join('\n'), maxBytes).text,
         });
-      }
-
-      if (result.storeWrites !== undefined) {
-        await commitStoreWrites(deps.sessionDirectory, effectiveSessionId, storeSnapshot, result.storeWrites);
       }
 
       const effectiveMaxBytes = result.maxOutputTokens !== undefined
@@ -381,6 +387,10 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
         } else {
           text = `${text}\n[${result.images.length} image(s) omitted: image input is not enabled for this session/model]`;
         }
+      }
+
+      if (result.storeWrites !== undefined) {
+        await commitStoreWrites(deps.sessionDirectory, effectiveSessionId, storeSnapshot, result.storeWrites);
       }
 
       return {

@@ -20,6 +20,7 @@ import {
 
 const WORKER_MODULE_URL = new URL('./worker.js', import.meta.url);
 const INTERRUPT_GRACE_MS = 120;
+const TOOL_SETTLE_GRACE_MS = 5_000;
 const DEFAULT_MAX_CONCURRENCY = 4;
 const DEFAULT_MAX_TIMEOUT_MS = 60_000;
 
@@ -198,6 +199,7 @@ export class CodemodeSandbox {
       let workerTerminated = false;
       let forceTimer: ReturnType<typeof setTimeout> | undefined;
       let finalized = false;
+      const inFlightCalls = new Set<Promise<void>>();
 
       const clearTimers = (): void => {
         clearTimeout(timeoutTimer);
@@ -259,7 +261,8 @@ export class CodemodeSandbox {
 
       worker.on('message', (raw: CodemodeWorkerMessage) => {
         if (raw.type === 'tool_call') {
-          void Promise.resolve()
+          let callPromise: Promise<void>;
+          callPromise = Promise.resolve()
             .then(() => {
               let args: unknown;
               try {
@@ -293,7 +296,11 @@ export class CodemodeSandbox {
                 ok: false,
                 errorMessage: formatErrorMessage(error),
               });
+            })
+            .finally(() => {
+              inFlightCalls.delete(callPromise);
             });
+          inFlightCalls.add(callPromise);
           return;
         }
 
@@ -313,54 +320,130 @@ export class CodemodeSandbox {
       });
 
       worker.once('exit', (exitCode) => {
-        finalized = true;
-        clearTimers();
-        request.signal?.removeEventListener('abort', onAbort);
-        toolAbort.abort();
-        // Release slot only after the worker thread has fully exited.
-        this.#releaseSlot();
+        void (async () => {
+          finalized = true;
+          clearTimers();
+          request.signal?.removeEventListener('abort', onAbort);
+          toolAbort.abort();
 
-        const durationMs = Date.now() - startedAt;
-        if (doneMessage !== null && doneMessage.type === 'done') {
-          let returnValue: unknown;
-          let hasReturnValue = doneMessage.hasReturnValue;
-          if (doneMessage.hasReturnValue && doneMessage.returnValueJson !== undefined) {
-            try {
-              returnValue = JSON.parse(doneMessage.returnValueJson) as unknown;
-            } catch (error) {
-              hasReturnValue = false;
-              resolve({
-                ok: false,
-                exited: false,
-                output: doneMessage.output,
-                images: doneMessage.images,
-                toolCallCount: doneMessage.toolCallCount,
-                durationMs,
-                ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-                error: {
-                  code: 'codemode_runtime_error',
-                  message: `Invalid return value JSON: ${formatErrorMessage(error)}`,
-                },
-              });
-              return;
-            }
+          if (inFlightCalls.size > 0) {
+            let settleTimer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              Promise.allSettled([...inFlightCalls]),
+              new Promise<void>((resolveWait) => {
+                settleTimer = setTimeout(resolveWait, TOOL_SETTLE_GRACE_MS);
+                settleTimer.unref?.();
+              }),
+            ]);
+            if (settleTimer !== undefined) clearTimeout(settleTimer);
           }
-          resolve({
-            ok: doneMessage.ok,
-            exited: doneMessage.exited,
-            output: doneMessage.output,
-            ...(hasReturnValue ? { returnValue } : {}),
-            images: doneMessage.images,
-            toolCallCount: doneMessage.toolCallCount,
-            durationMs,
-            ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-            ...(doneMessage.ok && doneMessage.storeWrites !== undefined ? { storeWrites: doneMessage.storeWrites } : {}),
-            ...(doneMessage.error === undefined ? {} : { error: doneMessage.error }),
-          });
-          return;
-        }
 
-        if (terminateReason === 'cancelled') {
+          const unsettledCount = inFlightCalls.size;
+          // Release slot only after the worker thread exits and dispatched host calls settle (or grace expires).
+          this.#releaseSlot();
+
+          const durationMs = Date.now() - startedAt;
+          if (unsettledCount > 0) {
+            const doneOutput = doneMessage !== null && doneMessage.type === 'done' ? doneMessage.output : '';
+            const doneImages = doneMessage !== null && doneMessage.type === 'done' ? doneMessage.images : [];
+            const doneToolCalls = doneMessage !== null && doneMessage.type === 'done' ? doneMessage.toolCallCount : 0;
+            const code = terminateReason === 'timeout'
+              ? 'codemode_timeout'
+              : terminateReason === 'cancelled'
+                ? 'codemode_cancelled'
+                : 'codemode_runtime_error';
+            const prefix = doneMessage !== null && doneMessage.type === 'done' && !doneMessage.ok && doneMessage.error !== undefined
+              ? `${doneMessage.error.message}; `
+              : '';
+            resolve({
+              ok: false,
+              exited: false,
+              output: doneOutput,
+              images: doneImages,
+              toolCallCount: doneToolCalls,
+              durationMs,
+              ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+              error: {
+                code,
+                message: `${prefix}${unsettledCount} nested host tool call(s) did not finish cleanup within ${TOOL_SETTLE_GRACE_MS} ms`,
+              },
+            });
+            return;
+          }
+
+          if (doneMessage !== null && doneMessage.type === 'done') {
+            let returnValue: unknown;
+            let hasReturnValue = doneMessage.hasReturnValue;
+            if (doneMessage.hasReturnValue && doneMessage.returnValueJson !== undefined) {
+              try {
+                returnValue = JSON.parse(doneMessage.returnValueJson) as unknown;
+              } catch (error) {
+                hasReturnValue = false;
+                resolve({
+                  ok: false,
+                  exited: false,
+                  output: doneMessage.output,
+                  images: doneMessage.images,
+                  toolCallCount: doneMessage.toolCallCount,
+                  durationMs,
+                  ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+                  error: {
+                    code: 'codemode_runtime_error',
+                    message: `Invalid return value JSON: ${formatErrorMessage(error)}`,
+                  },
+                });
+                return;
+              }
+            }
+            resolve({
+              ok: doneMessage.ok,
+              exited: doneMessage.exited,
+              output: doneMessage.output,
+              ...(hasReturnValue ? { returnValue } : {}),
+              images: doneMessage.images,
+              toolCallCount: doneMessage.toolCallCount,
+              durationMs,
+              ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+              ...(doneMessage.ok && doneMessage.storeWrites !== undefined ? { storeWrites: doneMessage.storeWrites } : {}),
+              ...(doneMessage.error === undefined ? {} : { error: doneMessage.error }),
+            });
+            return;
+          }
+
+          if (terminateReason === 'cancelled') {
+            resolve({
+              ok: false,
+              exited: false,
+              output: '',
+              images: [],
+              toolCallCount: 0,
+              durationMs,
+              ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+              error: {
+                code: 'codemode_cancelled',
+                message: 'Script execution cancelled',
+              },
+            });
+            return;
+          }
+
+          if (terminateReason === 'timeout') {
+            resolve({
+              ok: false,
+              exited: false,
+              output: '',
+              images: [],
+              toolCallCount: 0,
+              durationMs,
+              ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+              error: {
+                code: 'codemode_timeout',
+                message: `Script exceeded timeout of ${effectiveTimeoutMs} ms`,
+              },
+            });
+            return;
+          }
+
           resolve({
             ok: false,
             exited: false,
@@ -370,45 +453,13 @@ export class CodemodeSandbox {
             durationMs,
             ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
             error: {
-              code: 'codemode_cancelled',
-              message: 'Script execution cancelled',
+              code: 'codemode_worker_error',
+              message: workerError !== null
+                ? workerError.message
+                : `Code Mode worker exited unexpectedly with code ${exitCode}`,
             },
           });
-          return;
-        }
-
-        if (terminateReason === 'timeout') {
-          resolve({
-            ok: false,
-            exited: false,
-            output: '',
-            images: [],
-            toolCallCount: 0,
-            durationMs,
-            ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-            error: {
-              code: 'codemode_timeout',
-              message: `Script exceeded timeout of ${effectiveTimeoutMs} ms`,
-            },
-          });
-          return;
-        }
-
-        resolve({
-          ok: false,
-          exited: false,
-          output: '',
-          images: [],
-          toolCallCount: 0,
-          durationMs,
-          ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-          error: {
-            code: 'codemode_worker_error',
-            message: workerError !== null
-              ? workerError.message
-              : `Code Mode worker exited unexpectedly with code ${exitCode}`,
-          },
-        });
+        })();
       });
     });
   }
