@@ -309,6 +309,12 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
               { [childCallId]: childToolName },
             );
           },
+          onChildSettled: (childCallId: string) => {
+            durableTurn.recordToolBatchSettled([childCallId]);
+          },
+          onChildOutcome: (childCallId: string, status: 'failed' | 'aborted', code: string) => {
+            durableTurn.recordToolOutcome(childCallId, status, code);
+          },
         }),
         scope: { active: true },
       };

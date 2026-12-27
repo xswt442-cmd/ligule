@@ -24,6 +24,8 @@ export interface ExportRecord {
   readonly raw?: string;
   readonly text?: string;
   readonly tool?: string;
+  readonly callId?: string;
+  readonly parentCallId?: string;
   readonly toolCalls?: readonly { readonly id: string; readonly name: string; readonly args?: Record<string, unknown> }[];
   readonly result?: {
     readonly content?: unknown;
@@ -172,6 +174,8 @@ export function exportRecordOf(event: SessionEvent): ExportRecord | undefined {
     raw?: string;
     text?: string;
     tool?: string;
+    callId?: string;
+    parentCallId?: string;
     toolCalls?: { id: string; name: string; args?: Record<string, unknown> }[];
     result?: { content?: unknown; failed?: boolean; code?: string; spilled?: string; images?: readonly ImageReference[] };
     fileChanges?: FileChangeFact[];
@@ -184,6 +188,8 @@ export function exportRecordOf(event: SessionEvent): ExportRecord | undefined {
   if (typeof event.raw === 'string') record.raw = event.raw;
   if (typeof event.text === 'string') record.text = event.text;
   if (typeof event.tool === 'string') record.tool = event.tool;
+  if (typeof event.callId === 'string') record.callId = event.callId;
+  if (typeof event.parentCallId === 'string') record.parentCallId = event.parentCallId;
   if (typeof event.name === 'string') record.name = event.name;
   if (typeof event.layer === 'string') record.layer = event.layer;
   if (Array.isArray(event.toolCalls)) {
@@ -327,6 +333,16 @@ export function exportMarkdown(
   if (meta.createdAt !== undefined && meta.createdAt !== null) lines.push(`- 开始：${meta.createdAt}`, '');
   // 导出末尾序号表示本次读取的快照边界，不表示会话轮次已结束。
   if (meta.unfinished === true) lines.push('> 导出这一刻这一份会话还在跑：这份文件到记录落到那一条为止，后面写进来的不在这份里。', '');
+  const runCodeCallIds = new Set<string>();
+  for (const record of events) {
+    if (record.kind === 'assistant') {
+      for (const call of record.toolCalls ?? []) {
+        if (call.name === 'run_code') runCodeCallIds.add(call.id);
+      }
+    } else if (record.kind === 'tool' && record.tool === 'run_code' && typeof record.callId === 'string') {
+      runCodeCallIds.add(record.callId);
+    }
+  }
   for (const record of events) {
     if (record.kind === 'user') lines.push(`## 第 ${record.seq} 条 · 你说`, '', record.raw ?? record.text ?? '', '');
     else if (record.kind === 'reasoning') lines.push(`## 第 ${record.seq} 条 · 推理`, '', record.text ?? '', '');
@@ -337,9 +353,25 @@ export function exportMarkdown(
         lines.push(`### 第 ${record.seq} 条的一次调用 · ${call.name}`, '', fence(JSON.stringify(call.args ?? {}, null, 2)), '');
       }
     } else if (record.kind === 'tool') {
+      if (typeof record.parentCallId === 'string' && runCodeCallIds.has(record.parentCallId)) {
+        continue;
+      }
       lines.push(`### 第 ${record.seq} 条 · ${record.tool} 的结果`);
       if (record.result?.failed === true) lines.push(`（这一次没做成）${record.result.code === undefined ? '' : ` ${record.result.code}`}`);
       lines.push('', resultBody(record), '');
+      if (record.tool === 'run_code' && isRecord(record.result?.content) && isRecord(record.result.content.callsSummary)) {
+        const summary = record.result.content.callsSummary;
+        const totalCalls = typeof summary.totalCalls === 'number' ? summary.totalCalls : 0;
+        const durationMs = typeof summary.durationMs === 'number' ? summary.durationMs : 0;
+        lines.push(`- 嵌套调用摘要：共 ${totalCalls} 次，耗时 ${durationMs} ms`);
+        if (Array.isArray(summary.tools)) {
+          for (const item of summary.tools) {
+            if (!isRecord(item) || typeof item.tool !== 'string') continue;
+            lines.push(`  - ${item.tool}：${String(item.calls ?? 0)} 次（成功 ${String(item.ok ?? 0)}，失败 ${String(item.failed ?? 0)}，拒绝 ${String(item.denied ?? 0)}）`);
+          }
+        }
+        lines.push('');
+      }
       for (const change of record.fileChanges ?? []) {
         lines.push(`- 文件变化：${change.operation} ${change.path}（${change.outcome}）`);
         lines.push(`- 前版本：${change.beforeVersion ?? '未知'}；预期后版本：${change.expectedAfterVersion ?? '未知'}；采样后版本：${change.observedAfterVersion ?? '未知'}`);

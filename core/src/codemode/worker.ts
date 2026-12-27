@@ -228,10 +228,6 @@ function classifyError(error: unknown, fallbackCode: CodemodeErrorCode = 'codemo
       code = 'codemode_oom';
     } else if (name === 'SyntaxError') {
       code = 'codemode_syntax_error';
-    } else if (lower.includes('output limit exceeded')) {
-      code = 'codemode_output_limit';
-    } else if (lower.includes('store ') && lower.includes('limit exceeded')) {
-      code = 'codemode_store_limit';
     } else if (lower.includes('interrupted')) {
       code = 'codemode_timeout';
     }
@@ -298,6 +294,7 @@ async function run(): Promise<void> {
   let toolCallCount = 0;
   let nextToolCallId = 1;
   let totalImageBytes = 0;
+  let lastHostError: { readonly code: CodemodeErrorCode; readonly message: string } | undefined;
   const images: CodemodeImageItem[] = [];
   const pendingCalls = new Map<number, QuickJSDeferredPromise>();
 
@@ -322,18 +319,54 @@ async function run(): Promise<void> {
       deferred.dispose();
     }
     pendingCalls.clear();
+    let disposeError: unknown;
     try {
       vm.dispose();
-    } catch {
-      // Context may already be unwinding after interrupt/OOM.
+    } catch (error) {
+      // Only ignore already-unwound state; surface unexpected teardown errors.
+      disposeError = error;
     }
     try {
       runtime.dispose();
-    } catch {
-      // Runtime may already be unwinding after interrupt/OOM.
+    } catch (error) {
+      disposeError = disposeError ?? error;
+    }
+    if (disposeError !== undefined && message.type === 'done' && message.ok) {
+      process.stderr.write(`codemode worker dispose warning: ${disposeError instanceof Error ? disposeError.message : String(disposeError)}\n`);
     }
     post(message);
     parentPort?.close();
+  };
+
+  const finishDone = (
+    outcome:
+      | { readonly ok: true; readonly exited: boolean; readonly hasReturnValue?: boolean; readonly returnValueJson?: string }
+      | { readonly ok: false; readonly error: CodemodeExecutionError },
+  ): void => {
+    if (outcome.ok) {
+      finish({
+        type: 'done',
+        ok: true,
+        exited: outcome.exited,
+        output: outputText,
+        hasReturnValue: outcome.hasReturnValue === true,
+        ...(outcome.hasReturnValue === true && outcome.returnValueJson !== undefined ? { returnValueJson: outcome.returnValueJson } : {}),
+        images,
+        toolCallCount,
+        storeWrites: buildStoreWrites(writtenValues, deletedKeys),
+      });
+      return;
+    }
+    finish({
+      type: 'done',
+      ok: false,
+      exited: false,
+      output: outputText,
+      hasReturnValue: false,
+      images,
+      toolCallCount,
+      error: outcome.error,
+    });
   };
 
   const interruptReason = (): 'exit' | 'cancel' | 'timeout' | null => {
@@ -349,11 +382,24 @@ async function run(): Promise<void> {
 
   const vm = runtime.newContext();
 
+  const throwHostError = (message: string, code: CodemodeErrorCode): never => {
+    lastHostError = { code, message };
+    throw new Error(message);
+  };
+
+  const resolveErrorFromHandle = (handle: QuickJSHandle): CodemodeExecutionError => {
+    const err = dumpErrorFromHandle(vm, handle);
+    if (lastHostError !== undefined && err.message === lastHostError.message) {
+      return { ...err, code: lastHostError.code };
+    }
+    return err;
+  };
+
   const appendOutput = (chunk: string, addNewline: boolean): void => {
     const piece = addNewline ? `${outputText.length > 0 && !outputText.endsWith('\n') ? '\n' : ''}${chunk}\n` : chunk;
     const bytes = Buffer.byteLength(piece, 'utf8');
     if (outputBytes + bytes > data.limits.maxOutputBytes) {
-      throw new Error(`output limit exceeded (${data.limits.maxOutputBytes} bytes)`);
+      throwHostError(`output limit exceeded (${data.limits.maxOutputBytes} bytes)`, 'codemode_output_limit');
     }
     outputText += piece;
     outputBytes += bytes;
@@ -394,12 +440,12 @@ async function run(): Promise<void> {
       throw new TypeError('image() payload must be valid JSON');
     }
     if (images.length >= data.limits.maxImageCount) {
-      throw new Error(`image limit exceeded (max ${data.limits.maxImageCount} images)`);
+      throwHostError(`image limit exceeded (max ${data.limits.maxImageCount} images)`, 'codemode_output_limit');
     }
     const validated = validateImagePayload(parsed);
     const imageBytes = Buffer.byteLength(validated.data, 'utf8');
     if (totalImageBytes + imageBytes > data.limits.maxImageBytes) {
-      throw new Error(`image output limit exceeded (${data.limits.maxImageBytes} bytes)`);
+      throwHostError(`image output limit exceeded (${data.limits.maxImageBytes} bytes)`, 'codemode_output_limit');
     }
     totalImageBytes += imageBytes;
     images.push(validated);
@@ -424,12 +470,12 @@ async function run(): Promise<void> {
     const valueJson = vm.getString(valueJsonHandle);
     const valueBytes = Buffer.byteLength(valueJson, 'utf8');
     if (valueBytes > data.limits.maxStoreValueBytes) {
-      throw new Error(`store value limit exceeded (${data.limits.maxStoreValueBytes} bytes)`);
+      throwHostError(`store value limit exceeded (${data.limits.maxStoreValueBytes} bytes)`, 'codemode_store_limit');
     }
     const nextBytes = entryByteSize(key, valueJson);
     const projectedTotal = storeTotalBytes - prevBytes + nextBytes;
     if (projectedTotal > data.limits.maxStoreTotalBytes) {
-      throw new Error(`store total limit exceeded (${data.limits.maxStoreTotalBytes} bytes)`);
+      throwHostError(`store total limit exceeded (${data.limits.maxStoreTotalBytes} bytes)`, 'codemode_store_limit');
     }
     storeMap.set(key, valueJson);
     storeTotalBytes = projectedTotal;
@@ -465,16 +511,7 @@ async function run(): Promise<void> {
   if (bootstrapResult.error !== undefined) {
     const err = dumpErrorFromHandle(vm, bootstrapResult.error);
     bootstrapResult.error.dispose();
-    finish({
-      type: 'done',
-      ok: false,
-      exited: false,
-      output: outputText,
-      hasReturnValue: false,
-      images,
-      toolCallCount,
-      error: err,
-    });
+    finishDone({ ok: false, error: err });
     return;
   }
   const factoryHandle = bootstrapResult.value;
@@ -485,16 +522,7 @@ async function run(): Promise<void> {
   if (initResult.error !== undefined) {
     const err = dumpErrorFromHandle(vm, initResult.error);
     initResult.error.dispose();
-    finish({
-      type: 'done',
-      ok: false,
-      exited: false,
-      output: outputText,
-      hasReturnValue: false,
-      images,
-      toolCallCount,
-      error: err,
-    });
+    finishDone({ ok: false, error: err });
     return;
   }
   initResult.value.dispose();
@@ -550,7 +578,7 @@ async function run(): Promise<void> {
       val.dispose();
     } else if (state.type === 'rejected') {
       mainState = 'rejected';
-      mainError = dumpErrorFromHandle(vm, state.error);
+      mainError = resolveErrorFromHandle(state.error);
       state.error.dispose();
     }
   };
@@ -560,34 +588,19 @@ async function run(): Promise<void> {
     while (!finished) {
       const jobs = runtime.executePendingJobs();
       if (jobs.error !== undefined) {
-        const err = dumpErrorFromHandle(vm, jobs.error);
+        const err = resolveErrorFromHandle(jobs.error);
         jobs.error.dispose();
         const reason = interruptReason();
         if (exited) {
           mainPromiseHandle?.dispose();
           mainPromiseHandle = null;
-          finish({
-            type: 'done',
-            ok: true,
-            exited: true,
-            output: outputText,
-            hasReturnValue: false,
-            images,
-            toolCallCount,
-            storeWrites: buildStoreWrites(writtenValues, deletedKeys),
-          });
+          finishDone({ ok: true, exited: true });
           return;
         }
         mainPromiseHandle?.dispose();
         mainPromiseHandle = null;
-        finish({
-          type: 'done',
+        finishDone({
           ok: false,
-          exited: false,
-          output: outputText,
-          hasReturnValue: false,
-          images,
-          toolCallCount,
           error: reason === 'cancel'
             ? { code: 'codemode_cancelled', message: 'Script execution cancelled' }
             : reason === 'timeout'
@@ -602,16 +615,7 @@ async function run(): Promise<void> {
     if (exited) {
       mainPromiseHandle?.dispose();
       mainPromiseHandle = null;
-      finish({
-        type: 'done',
-        ok: true,
-        exited: true,
-        output: outputText,
-        hasReturnValue: false,
-        images,
-        toolCallCount,
-        storeWrites: buildStoreWrites(writtenValues, deletedKeys),
-      });
+      finishDone({ ok: true, exited: true });
       return;
     }
 
@@ -619,14 +623,8 @@ async function run(): Promise<void> {
     if (reason === 'cancel' || reason === 'timeout') {
       mainPromiseHandle?.dispose();
       mainPromiseHandle = null;
-      finish({
-        type: 'done',
+      finishDone({
         ok: false,
-        exited: false,
-        output: outputText,
-        hasReturnValue: false,
-        images,
-        toolCallCount,
         error: reason === 'cancel'
           ? { code: 'codemode_cancelled', message: 'Script execution cancelled' }
           : { code: 'codemode_timeout', message: `Script exceeded timeout of ${data.limits.timeoutMs} ms` },
@@ -639,16 +637,11 @@ async function run(): Promise<void> {
     if (mainState === 'fulfilled') {
       mainPromiseHandle?.dispose();
       mainPromiseHandle = null;
-      finish({
-        type: 'done',
+      finishDone({
         ok: true,
         exited: false,
-        output: outputText,
         hasReturnValue: mainHasValue,
         ...(mainHasValue && mainValueJson !== undefined ? { returnValueJson: mainValueJson } : {}),
-        images,
-        toolCallCount,
-        storeWrites: buildStoreWrites(writtenValues, deletedKeys),
       });
       return;
     }
@@ -656,14 +649,8 @@ async function run(): Promise<void> {
     if (mainState === 'rejected') {
       mainPromiseHandle?.dispose();
       mainPromiseHandle = null;
-      finish({
-        type: 'done',
+      finishDone({
         ok: false,
-        exited: false,
-        output: outputText,
-        hasReturnValue: false,
-        images,
-        toolCallCount,
         error: mainError ?? { code: 'codemode_runtime_error', message: 'Script rejected without an error value' },
       });
       return;
@@ -673,14 +660,8 @@ async function run(): Promise<void> {
     if (pendingCalls.size === 0) {
       mainPromiseHandle?.dispose();
       mainPromiseHandle = null;
-      finish({
-        type: 'done',
+      finishDone({
         ok: false,
-        exited: false,
-        output: outputText,
-        hasReturnValue: false,
-        images,
-        toolCallCount,
         error: {
           code: 'codemode_deadlock',
           message: 'Script promise remained pending with no active tool calls or pending microtasks',
@@ -690,30 +671,15 @@ async function run(): Promise<void> {
   };
 
   if (evalResult.error !== undefined) {
-    const err = dumpErrorFromHandle(vm, evalResult.error);
+    const err = resolveErrorFromHandle(evalResult.error);
     evalResult.error.dispose();
     const reason = interruptReason();
     if (exited) {
-      finish({
-        type: 'done',
-        ok: true,
-        exited: true,
-        output: outputText,
-        hasReturnValue: false,
-        images,
-        toolCallCount,
-        storeWrites: buildStoreWrites(writtenValues, deletedKeys),
-      });
+      finishDone({ ok: true, exited: true });
       return;
     }
-    finish({
-      type: 'done',
+    finishDone({
       ok: false,
-      exited: false,
-      output: outputText,
-      hasReturnValue: false,
-      images,
-      toolCallCount,
       error: reason === 'cancel'
         ? { code: 'codemode_cancelled', message: 'Script execution cancelled' }
         : reason === 'timeout'

@@ -7,7 +7,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import type { MediaStore } from '../capability/media.js';
 import { CodemodeSandbox } from '../codemode/sandbox.js';
 import { DEFAULT_CODEMODE_CONFIG, type CodemodeConfig } from '../codemode/config.js';
 import type { CodemodeStoreWrites } from '../codemode/types.js';
@@ -16,9 +17,11 @@ import type { Plugin } from '../kernel/assembly.js';
 import { currentKernelExecutionContext, withKernelExecutionContext } from '../kernel/execution-context.js';
 import type { Kernel, ToolContext, ToolDefinition } from '../kernel/kernel.js';
 import { resultLimit } from '../kernel/result.js';
-import { errorMessage } from './common.js';
+import type { ImageReference } from '../media.js';
+import { truncateUtf8 } from './common.js';
 
 const STORE_FILENAME = 'codemode-store.json';
+const SESSION_ID_SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/u;
 const MAX_STORE_TOTAL_BYTES = 1024 * 1024;
 const FORBIDDEN_STORE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_NESTED_TOOLS = new Set(['run_code', 'subagent']);
@@ -52,6 +55,19 @@ export interface CodeModeToolDeps {
   readonly config?: CodemodeConfig;
   readonly sandbox?: CodemodeSandbox;
   readonly sessionDirectory?: string;
+  readonly sessionId?: string;
+  readonly media?: MediaStore;
+  readonly supportsImages?: () => boolean;
+}
+
+function storePathOf(sessionDirectory: string, sessionId: string | undefined): string {
+  if (sessionId === undefined || sessionId === '') {
+    return join(sessionDirectory, STORE_FILENAME);
+  }
+  if (!SESSION_ID_SAFE.test(sessionId) || sessionId.includes('..') || basename(sessionId) !== sessionId) {
+    throw new KernelError('codemode_store_session_invalid', { detail: 'sessionId contains unsafe path characters' });
+  }
+  return join(sessionDirectory, `${sessionId}.${STORE_FILENAME}`);
 }
 
 function isBlockedNestedTool(name: string): boolean {
@@ -74,9 +90,9 @@ function isDenialCode(code: string): boolean {
     || code.includes('untrusted');
 }
 
-async function readStoreSnapshot(sessionDirectory: string | undefined): Promise<Record<string, unknown>> {
+async function readStoreSnapshot(sessionDirectory: string | undefined, sessionId: string | undefined): Promise<Record<string, unknown>> {
   if (sessionDirectory === undefined) return {};
-  const storePath = join(sessionDirectory, STORE_FILENAME);
+  const storePath = storePathOf(sessionDirectory, sessionId);
   let raw: string;
   try {
     raw = await readFile(storePath, 'utf8');
@@ -106,6 +122,7 @@ async function readStoreSnapshot(sessionDirectory: string | undefined): Promise<
 
 async function commitStoreWrites(
   sessionDirectory: string | undefined,
+  sessionId: string | undefined,
   snapshot: Readonly<Record<string, unknown>>,
   writes: CodemodeStoreWrites,
 ): Promise<void> {
@@ -130,8 +147,8 @@ async function commitStoreWrites(
   }
 
   await mkdir(sessionDirectory, { recursive: true });
-  const targetPath = join(sessionDirectory, STORE_FILENAME);
-  const tempPath = join(sessionDirectory, `.${STORE_FILENAME}.${process.pid}.${randomUUID()}.tmp`);
+  const targetPath = storePathOf(sessionDirectory, sessionId);
+  const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await writeFile(tempPath, json, { encoding: 'utf8', mode: 0o600 });
     await rename(tempPath, targetPath);
@@ -148,21 +165,6 @@ async function commitStoreWrites(
     }
     throw new KernelError('codemode_store_write_failed', { cause: error, detail: targetPath });
   }
-}
-
-function truncateUtf8(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
-    return { text, truncated: false };
-  }
-  const marker = '\n...[truncated]';
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(marker, 'utf8'));
-  const buf = Buffer.from(text, 'utf8').subarray(0, budget);
-  let trimmed = buf.toString('utf8');
-  // Drop a possible partial trailing replacement character from splitting a multi-byte UTF-8 sequence.
-  while (Buffer.byteLength(trimmed, 'utf8') > budget) {
-    trimmed = trimmed.slice(0, -1);
-  }
-  return { text: `${trimmed}${marker}`, truncated: true };
 }
 
 function formatSummaryText(
@@ -222,8 +224,9 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
       }
       const code = args.code;
       const outerCallId = context.callId ?? randomUUID();
+      const effectiveSessionId = deps.sessionId ?? context.sessionId;
       const parentExecution = currentKernelExecutionContext();
-      const storeSnapshot = await readStoreSnapshot(deps.sessionDirectory);
+      const storeSnapshot = await readStoreSnapshot(deps.sessionDirectory, effectiveSessionId);
 
       // Expose only tools visible in the current manifest (Mode + Permission filtered),
       // excluding `run_code` itself and `subagent*` delegation tools.
@@ -234,6 +237,7 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
 
       const stats = new Map<string, { calls: number; ok: number; failed: number; denied: number }>();
       let callIndex = 0;
+      let callLimitExceeded = false;
 
       const recordStat = (toolName: string, outcome: 'ok' | 'failed' | 'denied'): void => {
         let entry = stats.get(toolName);
@@ -260,6 +264,7 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
         }
         callIndex += 1;
         if (callIndex > config.maxCallsPerRun) {
+          callLimitExceeded = true;
           recordStat(name, 'denied');
           throw new KernelError('codemode_call_limit_exceeded', {
             detail: `run_code exceeded maxCallsPerRun (${config.maxCallsPerRun})`,
@@ -277,6 +282,7 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
             scope: { active: true },
           };
 
+        let childDispatched = false;
         const invoke = () => deps.kernel.call(name, toolArgs, {
           callId: derivedCallId,
           parentCallId: outerCallId,
@@ -289,17 +295,26 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
           ...(context.parentExecutionId === undefined ? {} : { parentExecutionId: context.parentExecutionId }),
           ...(parentExecution?.onBeforeChildExecute === undefined
             ? {}
-            : { onBeforeExecute: () => parentExecution.onBeforeChildExecute!(name, derivedCallId) }),
+            : {
+              onBeforeExecute: () => {
+                childDispatched = true;
+                return parentExecution.onBeforeChildExecute!(name, derivedCallId);
+              },
+            }),
         });
 
         try {
           const result = childContext === undefined
             ? await invoke()
             : await withKernelExecutionContext(childContext, invoke);
+          if (childDispatched) parentExecution?.onChildSettled?.(derivedCallId);
           recordStat(name, 'ok');
           return result;
         } catch (error) {
           const code = error instanceof KernelError ? error.code : 'tool_failed';
+          if (childDispatched) {
+            parentExecution?.onChildOutcome?.(derivedCallId, callContext.signal.aborted ? 'aborted' : 'failed', code);
+          }
           recordStat(name, isDenialCode(code) ? 'denied' : 'failed');
           throw error;
         }
@@ -314,7 +329,6 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
         storeSnapshot,
         maxOutputBytes: Math.min(32 * 1024, maxBytes),
         memoryLimitBytes: config.memoryLimitBytes,
-        timeoutMs: config.maxTimeoutMs,
         ...(context.signal === undefined ? {} : { signal: context.signal }),
       });
 
@@ -335,28 +349,44 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
         if (result.output !== '') {
           detailParts.push(`Output before error:\n${result.output}`);
         }
-        const code = errorInfo.message.includes('codemode_call_limit_exceeded')
-          ? 'codemode_call_limit_exceeded'
-          : errorInfo.code;
+        const code = callLimitExceeded ? 'codemode_call_limit_exceeded' : errorInfo.code;
         throw new KernelError(code, {
           detail: truncateUtf8(detailParts.join('\n'), maxBytes).text,
         });
       }
 
       if (result.storeWrites !== undefined) {
-        await commitStoreWrites(deps.sessionDirectory, storeSnapshot, result.storeWrites);
+        await commitStoreWrites(deps.sessionDirectory, effectiveSessionId, storeSnapshot, result.storeWrites);
       }
 
-      const text = formatSummaryText(
+      const effectiveMaxBytes = result.maxOutputTokens !== undefined
+        ? Math.min(maxBytes, Math.max(128, result.maxOutputTokens * 4))
+        : maxBytes;
+      let text = formatSummaryText(
         result.output,
         Object.hasOwn(result, 'returnValue'),
         result.returnValue,
-        maxBytes,
+        effectiveMaxBytes,
       );
+
+      let persistedImages: ImageReference[] | undefined;
+      if (result.images.length > 0) {
+        if (deps.media !== undefined && deps.supportsImages?.() === true) {
+          const refs: ImageReference[] = [];
+          for (const image of result.images) {
+            const buffer = Buffer.from(image.data, 'base64');
+            refs.push(await deps.media.put(buffer, 'file', context.signal));
+          }
+          persistedImages = refs;
+        } else {
+          text = `${text}\n[${result.images.length} image(s) omitted: image input is not enabled for this session/model]`;
+        }
+      }
 
       return {
         text,
         callsSummary,
+        ...(persistedImages === undefined ? {} : { images: persistedImages }),
       };
     },
   };
@@ -374,9 +404,4 @@ export function createCodeModePlugin(deps: CodeModeToolDeps): Plugin<Kernel> {
       return kernel.register(createCodeModeTool({ ...deps, kernel }));
     },
   };
-}
-
-/** Format a nested call failure safely for diagnostics. */
-export function formatCodemodeError(error: unknown): string {
-  return errorMessage(error) ?? String(error);
 }

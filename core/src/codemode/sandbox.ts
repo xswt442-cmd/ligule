@@ -210,7 +210,9 @@ export class CodemodeSandbox {
       const terminateWorker = (): void => {
         if (workerTerminated || finalized) return;
         workerTerminated = true;
-        void worker.terminate();
+        worker.terminate().catch((error: unknown) => {
+          if (!finalized) workerError = error instanceof Error ? error : new Error(String(error));
+        });
       };
 
       const triggerStop = (reason: 'timeout' | 'cancelled'): void => {
@@ -246,8 +248,12 @@ export class CodemodeSandbox {
         if (stopRequested || workerTerminated || finalized) return;
         try {
           worker.postMessage(message);
-        } catch {
-          // Worker already exited before receiving the reply.
+        } catch (error) {
+          const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : '';
+          if (code !== 'ERR_WORKER_NOT_RUNNING' && code !== 'ERR_CLOSED') {
+            workerError = error instanceof Error ? error : new Error(String(error));
+            terminateWorker();
+          }
         }
       };
 
