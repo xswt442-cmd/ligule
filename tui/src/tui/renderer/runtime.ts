@@ -490,7 +490,7 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
       rt.instances.delete(path);
     }
 
-    if (rt.staticLines.length > 0) {
+    if (options.alternateScreen === true && rt.staticLines.length > 0) {
       allStaticLines.push(...rt.staticLines);
     }
     const forceFull = forceNextFull;
@@ -663,6 +663,7 @@ export function render(rootElement: VNode, options: RenderOptions = {}): RenderI
     renderer.enter();
     doRender();
   } catch (error) {
+    exitPromise.catch(() => {});
     cleanup(error);
     throw error;
   }

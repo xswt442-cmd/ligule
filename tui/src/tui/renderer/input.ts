@@ -166,7 +166,7 @@ export function createInputParser(): InputParser {
           buffer = buffer.slice(modifiedArrow[0].length);
           continue;
         }
-        if (buffer.startsWith('\x1b[') && buffer.length < 16 && !/^\x1b\[[0-?]*[ -/]*[@-~]/.test(buffer)) {
+        if (buffer.startsWith('\x1b[') && buffer.length < 16 && /^\x1b\[[0-?]*[ -/]*$/.test(buffer)) {
           break;
         }
         if (buffer === '\x1b') {

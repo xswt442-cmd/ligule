@@ -1096,10 +1096,43 @@ if (invalidLanguage) {
               return;
             }
             if (typeof msg.id === 'string' && typeof msg.method === 'string') {
-              const params = isRecord(msg.params) ? msg.params : undefined;
+              const rawParams = isRecord(msg.params) ? msg.params : undefined;
+              const params = webWorkspaceRoot !== undefined && rawParams?.projectRoot === undefined
+                ? { ...(rawParams ?? {}), projectRoot: webWorkspaceRoot }
+                : rawParams;
               const timeoutMs = LONG_DAEMON_METHODS.has(msg.method) ? 0 : undefined;
               void daemonClient.request(msg.method, params, timeoutMs).then(
-                (result) => conn.sendJson({ id: msg.id, result }),
+                (result) => {
+                  if (msg.method === 'session.attach' && isRecord(result)) {
+                    const registerRestored = (kind: 'approval' | 'question', raw: Record<string, unknown>): void => {
+                      const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : '';
+                      const sid = typeof raw.sessionId === 'string' && raw.sessionId !== ''
+                        ? raw.sessionId
+                        : (typeof result.sessionId === 'string' ? result.sessionId : '');
+                      if (reqId === '' || sid === '') return;
+                      const entry = { kind, sessionId: sid, requestId: reqId };
+                      pendingDaemonInteractions.set(reqId, entry);
+                      pendingDaemonInteractions.set(`daemon-${reqId}`, entry);
+                    };
+                    if (Array.isArray(result.frames)) {
+                      for (const frame of result.frames) {
+                        if (!isRecord(frame) || !isRecord(frame.payload)) continue;
+                        const inner = typeof frame.payload.notify === 'string' ? frame.payload.notify : frame.kind;
+                        if (inner === 'approval.request' || inner === 'question.request') {
+                          registerRestored(inner === 'question.request' ? 'question' : 'approval', frame.payload);
+                        }
+                      }
+                    }
+                    if (Array.isArray(result.pendingInteractions)) {
+                      for (const item of result.pendingInteractions) {
+                        if (isRecord(item)) {
+                          registerRestored(item.kind === 'question' ? 'question' : 'approval', item);
+                        }
+                      }
+                    }
+                  }
+                  conn.sendJson({ id: msg.id, result });
+                },
                 (error) => {
                   const fields = errorFields(error);
                   conn.sendJson({ id: msg.id, error: { code: fields.code ?? 'daemon_request_failed', message: fields.detail ?? fields.message } });

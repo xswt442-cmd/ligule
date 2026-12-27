@@ -219,9 +219,12 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
           altStaticLines.push(...staticLines);
         }
         const combined = altStaticLines.length > 0 ? [...altStaticLines, ...next] : next;
-        patch = diffLines(prevLines, combined, { syncOutput, forceFull, relative: false });
+        const visible = rows !== undefined && combined.length > rows
+          ? combined.slice(combined.length - rows)
+          : combined;
+        patch = diffLines(prevLines, visible, { syncOutput, forceFull, relative: false });
         if (patch !== '') stdout.write(patch);
-        prevLines = combined;
+        prevLines = visible;
         return patch;
       }
       if (staticLines !== undefined && staticLines.length > 0 && relative) {
