@@ -25,6 +25,7 @@ export function createIpcTransport(): ClientTransport {
   let nextId = 1;
 
   const stopIncoming = api.onHostFrame((raw) => {
+    if (pending.size === 0 && notificationHandlers.size === 0) return;
     let frame: Frame;
     try {
       frame = JSON.parse(raw) as Frame;
@@ -58,6 +59,7 @@ export function createIpcTransport(): ClientTransport {
     capabilities: Object.freeze({
       nativeFileDialog: true,
       nativeNotifications: true,
+      webNotifications: false,
       quitConfirmation: true,
     }),
     notifications: {

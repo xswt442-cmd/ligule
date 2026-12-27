@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { registerActiveSessionCursorProvider } from './bridge';
 import { code, type Client } from './protocol';
 import { projectRecord, type Record_, type Row } from './rows';
 import { SessionStreamBuffer, type StreamSettleWatermarks } from './session-stream';
@@ -62,6 +63,14 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
   }, [active, liveBySession]);
   const liveGenerationOf = useCallback((owner: string) => liveBySession.settleWatermarks(owner), [liveBySession]);
   const lastCursorOf = useCallback((owner: string) => liveBySession.cursor(owner), [liveBySession]);
+  useEffect(() => {
+    registerActiveSessionCursorProvider(() => {
+      const id = active.current;
+      if (id === null) return undefined;
+      return { sessionId: id, cursor: liveBySession.cursor(id) };
+    });
+    return () => registerActiveSessionCursorProvider(undefined);
+  }, [active, liveBySession]);
   const settleStream = useCallback((owner: string, kind: string) => {
     const held = liveBySession.settle(owner, kind);
     if (active.current === owner) setLive(held);

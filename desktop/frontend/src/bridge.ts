@@ -1,19 +1,23 @@
 import type { DesktopAppInfo } from '../../electron/api';
-import type { Transport } from './protocol';
 import { createIpcTransport, createWsTransport, type ClientTransport } from './transport';
 
 export { createIpcTransport, createWsTransport, type ClientTransport };
 
-// Preload 只交回固定用途的接口；React 不接触 Electron IPC 或 Node 对象。
-export function electronTransport(): Transport {
-  return createIpcTransport();
+let activeCursorProvider: (() => { readonly sessionId: string; readonly cursor: number } | undefined) | undefined;
+
+export function registerActiveSessionCursorProvider(
+  provider: (() => { readonly sessionId: string; readonly cursor: number } | undefined) | undefined,
+): void {
+  activeCursorProvider = provider;
 }
 
 export function selectClientTransport(): ClientTransport {
   if (typeof window !== 'undefined' && window.liguleDesktop !== undefined) {
     return createIpcTransport();
   }
-  return createWsTransport();
+  return createWsTransport({
+    getReplayCursor: () => activeCursorProvider?.(),
+  });
 }
 
 export async function saveExportPath(defaultName: string): Promise<string | null> {

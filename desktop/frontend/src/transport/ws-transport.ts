@@ -17,6 +17,7 @@ export interface WsTransportOptions {
 }
 
 const WS_OPEN = 1;
+const MAX_WS_QUEUE_LENGTH = 64;
 
 function defaultWsUrl(): string {
   if (typeof window === 'undefined' || !window.location) return 'ws://127.0.0.1:3080/ws';
@@ -31,7 +32,6 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
   const createSocket = options.createSocket ?? ((target: string) => new WebSocket(target) as unknown as WsTransportSocket);
 
   const frameHandlers = new Set<(text: string) => void>();
-  const logHandlers = new Set<(text: string) => void>();
   const faultHandlers = new Set<(reason: string) => void>();
   const notificationHandlers = new Set<(message: Frame) => void>();
   const connectionHandlers = new Set<(state: ConnectionState) => void>();
@@ -97,13 +97,12 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
         const cursor = options.getReplayCursor?.();
         if (cursor !== undefined) {
           ws.send(JSON.stringify({
-            type: 'session.attach',
-            sessionId: cursor.sessionId,
-          }));
-          ws.send(JSON.stringify({
-            type: 'session.replay',
-            sessionId: cursor.sessionId,
-            cursor: cursor.cursor,
+            id: `ws-attach-${nextId++}`,
+            method: 'session.attach',
+            params: {
+              sessionId: cursor.sessionId,
+              afterCursor: cursor.cursor,
+            },
           }));
         }
       }
@@ -128,36 +127,58 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
         if (entry.timer !== undefined) clearTimeout(entry.timer);
         entry.reject(new Error('ws_disconnected'));
       }
+      // Drop queued frames so rejected/pre-disconnect calls are never replayed after reconnect.
+      queue.length = 0;
       const delay = Math.min(maxBackoffMs, baseBackoffMs * (2 ** attempt));
       attempt += 1;
       reconnectTimer = setTimeout(connect, delay);
+      reconnectTimer.unref?.();
     });
   };
 
   connect();
+
+  const hasWebNotifications = typeof Notification !== 'undefined';
 
   return {
     kind: 'ws',
     capabilities: Object.freeze({
       nativeFileDialog: false,
       nativeNotifications: false,
+      webNotifications: hasWebNotifications,
       quitConfirmation: false,
     }),
+    ...(hasWebNotifications ? {
+      notifications: {
+        permission: async () => Notification.permission === 'granted',
+        requestPermission: async () => {
+          const result = await Notification.requestPermission();
+          return result === 'granted' ? 'granted' : result === 'denied' ? 'denied' : 'default';
+        },
+        show: async (payload) => {
+          if (Notification.permission !== 'granted') return;
+          new Notification(payload.kind, { body: payload.sessionName || payload.target?.sessionId || '' });
+        },
+        onOpen: async () => () => {},
+        updateTray: async () => {},
+      },
+    } : {}),
     send(frame: string): void {
       if (closed) return;
       if (socket !== undefined && socket.readyState === WS_OPEN) {
         socket.send(frame);
-      } else {
+      } else if (queue.length < MAX_WS_QUEUE_LENGTH) {
         queue.push(frame);
+      } else {
+        emitFault('ws_queue_overflow');
       }
     },
     onFrame(handle) {
       frameHandlers.add(handle);
       return () => frameHandlers.delete(handle);
     },
-    onLog(handle) {
-      logHandlers.add(handle);
-      return () => logHandlers.delete(handle);
+    onLog() {
+      return () => {};
     },
     onFault(handle) {
       faultHandlers.add(handle);
@@ -165,6 +186,9 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
     },
     request(method, params, timeoutMs = 30_000): Promise<unknown> {
       if (closed) return Promise.reject(new Error('ws_closed'));
+      if ((socket === undefined || socket.readyState !== WS_OPEN) && attempt > 0) {
+        return Promise.reject(new Error('ws_disconnected'));
+      }
       const id = `ws-${nextId++}`;
       const payload = JSON.stringify({ id, method, params });
       return new Promise((resolve, reject) => {
@@ -176,11 +200,19 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
               entry.reject(new Error(`request ${method} timed out`));
             }, timeoutMs)
           : undefined;
+        timer?.unref?.();
         pending.set(id, { resolve, reject, timer });
         if (socket !== undefined && socket.readyState === WS_OPEN) {
           socket.send(payload);
-        } else {
+        } else if (queue.length < MAX_WS_QUEUE_LENGTH) {
           queue.push(payload);
+        } else {
+          const entry = pending.get(id);
+          if (entry !== undefined) {
+            pending.delete(id);
+            if (entry.timer !== undefined) clearTimeout(entry.timer);
+            entry.reject(new Error('ws_queue_overflow'));
+          }
         }
       });
     },
@@ -210,6 +242,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
         if (entry.timer !== undefined) clearTimeout(entry.timer);
         entry.reject(new Error('ws_closed'));
       }
+      queue.length = 0;
       emitConnection('disconnected');
     },
   };

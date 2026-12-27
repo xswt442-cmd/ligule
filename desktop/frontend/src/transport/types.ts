@@ -5,6 +5,7 @@ export type ClientTransportKind = 'ipc' | 'ws';
 export interface ClientTransportCapabilities {
   readonly nativeFileDialog: boolean;
   readonly nativeNotifications: boolean;
+  readonly webNotifications: boolean;
   readonly quitConfirmation: boolean;
 }
 
