@@ -95,6 +95,7 @@ const WRITTEN_KINDS = [
   'compaction', 'todoWrite', 'image', 'screenCapture', 'policyReview', 'runInput', 'execution', 'workspaceFileChange',
   'toolActivity', 'check', 'subrunStarted', 'subrunRecovered', 'operationStarted', 'operationFinished', 'sideSessionStarted', 'sideSessionOrigin',
   'viewRequest', 'viewRequestDelivered', 'viewRequestUnavailable', 'viewRequestOpened', 'viewRequestDismissed',
+  'toolSearchActivated',
 ];
 
 // 会话里保存的审批档位。返回 `unknown` 表示值无法解释，调用方必须拒绝该记录。
@@ -181,6 +182,11 @@ export function parseSessionEvents(objects: SessionEvent[]): SessionRecord {
     }
     if ((kind === 'sessionPermission' || kind === 'sessionPolicy') && formatVersion < 2) {
       throw new KernelRuntimeError('session_event_version_unsupported', { detail: `${kind} requires format version 2` });
+    }
+    if (kind === 'toolSearchActivated') {
+      if (!Array.isArray(event.names) || event.names.some((name) => typeof name !== 'string' || name === '')) {
+        throw new KernelRuntimeError('session_event_invalid', { detail: 'toolSearchActivated.names must be an array of non-empty strings' });
+      }
     }
     if (kind === 'runInput') {
       if (formatVersion < 3) {
