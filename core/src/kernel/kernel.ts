@@ -292,8 +292,8 @@ export function createKernel(options: KernelOptions = {}): Kernel {
     if (deferral === undefined) return false;
     const threshold = deferral.threshold();
     if (threshold <= 0) return false;
-    const nonSearchCount = eligible.filter((tool) => tool.name !== searchToolName).length;
-    return nonSearchCount > threshold;
+    const deferrableCount = eligible.filter((tool) => !isDirectTool(tool)).length;
+    return deferrableCount > threshold;
   }
 
   function isDirectTool(tool: RegisteredTool): boolean {

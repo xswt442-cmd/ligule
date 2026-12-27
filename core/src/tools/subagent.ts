@@ -13,6 +13,11 @@ import { createKernel, type Kernel } from '../kernel/kernel.js';
 import type { ExecController } from '../capability/exec.js';
 import type { FiniteCommandRegistry } from '../capability/finite-command.js';
 import { createManagedProcessRegistry, managedProcessPlugin } from '../capability/managed-process.js';
+import { codemodeConfigOf } from '../codemode/config.js';
+import { lspConfigOf } from '../lsp/config.js';
+import type { LspService } from '../lsp/types.js';
+import { createCodeModePlugin } from './code-mode.js';
+import { createLspPlugin } from './lsp.js';
 import type { FileWriteQueue } from '../kernel/file-write-queue.js';
 import { createLoop, type LoopLimits, type LoopProgressEvent } from '../kernel/loop.js';
 import { createPromptAssembly } from '../kernel/prompt.js';
@@ -109,6 +114,7 @@ export interface SubagentDeps {
   extensionHooks?: () => ExtensionHookRegistry | undefined;
   /** Optional durable task engine binding subrun lifecycles as child tasks of the parent turn. */
   readonly durable?: DurableEngine;
+  readonly lspService?: LspService;
   readonly onModelUsage?: import('../kernel/loop.js').LoopOptions['onModelUsage'];
 }
 
@@ -829,6 +835,16 @@ const { session, acceptance, steering } = beginChildRun({
                   supportsImages: () => provider.imageInput === true,
                   authorize: authorizeScreenCapture,
                 })] : []),
+                ...(parentTools.has('run_code') && codemodeConfigOf(deps.config).enabled
+                  ? [createCodeModePlugin({
+                    kernel: child,
+                    config: codemodeConfigOf(deps.config),
+                    sessionDirectory: session.directory,
+                  })]
+                  : []),
+                ...(parentTools.has('lsp') && deps.lspService !== undefined && deps.lspService.enabled
+                  ? [createLspPlugin({ lspService: deps.lspService, lspConfig: lspConfigOf(deps.config) })]
+                  : []),
                 ...(deps.customToolPlugin === undefined ? [] : [deps.customToolPlugin]),
               ]);
               disposeAssembly = () => assembly.dispose();

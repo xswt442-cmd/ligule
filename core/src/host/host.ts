@@ -2228,6 +2228,7 @@ export function createHost({
     // 提问和审批走不同流程；只有支持交互回答的客户端才注册提问工具。
     const subagents = createSubagentPlugin({
       durable,
+      lspService,
       config,
       fileWriteQueue,
       provider: live,

@@ -123,7 +123,8 @@ test('Host defers 30+ custom tools, activates via tool_search, and keeps tools_h
     const firstTools = (requests[0]?.tools ?? []).map((t) => (t as { name?: string; function?: { name?: string } }).name ?? (t as { function?: { name?: string } }).function?.name ?? '');
     assert.ok(firstTools.includes('tool_search'), `expected tool_search in initial manifest: ${firstTools.join(',')}`);
     assert.ok(!firstTools.includes('custom_telemetry_query'), 'deferred tool must not be exposed on first turn');
-    assert.ok(firstTools.length < 20, `expected compact initial manifest, got ${firstTools.length} tools`);
+    const leakedCustom = firstTools.filter((name) => name.startsWith('custom_'));
+    assert.deepEqual(leakedCustom, [], `expected all 30 custom tools to be deferred on first turn, got: ${leakedCustom.join(',')}`);
 
     const secondTools = (requests[1]?.tools ?? []).map((t) => (t as { name?: string; function?: { name?: string } }).name ?? (t as { function?: { name?: string } }).function?.name ?? '');
     assert.ok(secondTools.includes('custom_telemetry_query'), `expected activated tool in second turn: ${secondTools.join(',')}`);
