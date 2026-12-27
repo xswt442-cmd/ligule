@@ -60,6 +60,7 @@ class CdpClient {
       if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
         if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
         else entry.resolve(msg.result);
         return;
@@ -68,13 +69,29 @@ class CdpClient {
         this.events.push(msg);
       }
     });
+    const failAll = (reason) => {
+      for (const [id, entry] of this.pending.entries()) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(reason);
+      }
+    };
+    this.ws.addEventListener('close', () => failAll(new Error('cdp_disconnected')));
+    this.ws.addEventListener('error', () => failAll(new Error('cdp_socket_error')));
   }
 
-  async send(method, params = {}) {
+  async send(method, params = {}, timeoutMs = 15_000) {
     await this.ready;
     const id = this.nextId++;
     return new Promise((resolveSend, rejectSend) => {
-      this.pending.set(id, { resolve: resolveSend, reject: rejectSend });
+      const timer = setTimeout(() => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        entry.reject(new Error(`CDP request ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve: resolveSend, reject: rejectSend, timer });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }

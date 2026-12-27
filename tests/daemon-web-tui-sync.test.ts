@@ -105,15 +105,18 @@ function openWs(port: number, cookie: string): Promise<{
         Cookie: cookie,
       },
     });
-    req.on('upgrade', (_res, socket) => {
-      socket.on('data', (chunk: Buffer) => {
+    req.on('upgrade', (_res, socket, head: Buffer) => {
+      const ingest = (chunk: Buffer) => {
+        if (chunk.byteLength === 0) return;
         pendingBuf = pendingBuf.byteLength === 0 ? chunk : Buffer.concat([pendingBuf, chunk]);
         const decoded = decodeServerFrames(pendingBuf);
         pendingBuf = decoded.rest;
         for (const text of decoded.messages) {
           events.push(JSON.parse(text) as Record<string, unknown>);
         }
-      });
+      };
+      if (head !== undefined && head.byteLength > 0) ingest(head);
+      socket.on('data', ingest);
       resolve({
         events,
         send: (obj: unknown) => { socket.write(encodeMaskedClientText(JSON.stringify(obj))); },

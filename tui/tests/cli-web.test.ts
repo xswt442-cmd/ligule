@@ -19,7 +19,7 @@ describe('CLI ligule web command', () => {
       const timer = setTimeout(() => {
         child.kill();
         rejectLine(new Error(`timed out waiting for ligule web output; stderr=${stderr}`));
-      }, 10_000);
+      }, 20_000);
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {

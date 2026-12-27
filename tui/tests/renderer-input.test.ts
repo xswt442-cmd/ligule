@@ -33,4 +33,24 @@ describe('TUI input parser', () => {
     assert.deepEqual(events[4], { kind: 'key', key: 'down', text: '', ctrl: false, shift: false, meta: false });
     assert.deepEqual(events[5], { kind: 'key', key: '中', text: '中', ctrl: false, shift: false, meta: false });
   });
+
+  it('handles split PASTE_END, split CSI Shift+Enter, and Shift+Up/Down sequences', () => {
+    const parser = createInputParser();
+    const p1 = parser.push(`${PASTE_START}abc\x1b[20`);
+    assert.equal(p1.length, 0);
+    const p2 = parser.push('1~');
+    assert.equal(p2.length, 1);
+    assert.equal(p2[0]!.kind, 'paste');
+    if (p2[0]!.kind === 'paste') assert.equal(p2[0]!.text, 'abc');
+
+    assert.equal(parser.push('\x1b[13;').length, 0);
+    const sEnter = parser.push('2u');
+    assert.deepEqual(sEnter, [{ kind: 'key', key: 'return', text: '\n', ctrl: false, shift: true, meta: false }]);
+
+    const sArrows = parser.push('\x1b[1;2A\x1b[1;2B');
+    assert.deepEqual(sArrows, [
+      { kind: 'key', key: 'up', text: '', ctrl: false, shift: true, meta: false },
+      { kind: 'key', key: 'down', text: '', ctrl: false, shift: true, meta: false },
+    ]);
+  });
 });
