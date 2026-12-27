@@ -22,7 +22,7 @@ import { testHostProvider } from './helpers/provider.ts';
 
 const shippedModes = fileURLToPath(new URL('../modes/', import.meta.url));
 const MINIMAL = ['create', 'delete', 'edit', 'exec', 'exec_control', 'find', 'open_resource', 'read', 'search', 'write'];
-const HOST_MINIMAL = [...MINIMAL, 'managed_process', 'run_code'];
+const HOST_MINIMAL = [...MINIMAL, 'lsp', 'managed_process', 'run_code'];
 
 type ModeLayout = {
   readonly directories: ModeDirectories;
