@@ -6,6 +6,8 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-27
+
 ### 简体中文
 
 **新增（实验性）**

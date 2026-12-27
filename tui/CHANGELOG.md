@@ -6,6 +6,8 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-27
+
 ### 简体中文
 
 **新增（实验性）**
@@ -25,7 +27,7 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 **Added (experimental)**
 
 - Added unified `ExecHost` execution-world contracts (`EXEC_HOST_SERVICE`) with `local`, `ssh`, and `container` providers, protocol `1.0` handshake verification, non-replaying failure on mid-flight disconnect (`exec_host_outcome_unknown`), strict SSH host key checking (`StrictHostKeyChecking=yes` / `BatchMode=yes`), container mount boundaries, and `ligule exec-host list|check <handle>` CLI commands.
-- Added the local Web gateway (`core/src/web/`) and `ligule web` command binding `127.0.0.1:3080` by default with one-time launch token to `HttpOnly; SameSite=Strict` session cookie exchange, `Host`/`Origin` validation, `resolveWithin()` static traversal guards, an RFC 6455 WebSocket bridge (`128 KiB` inbound cap), and automatic browser-open suppression under SSH environments.
+- Added the local Web gateway (`core/src/web/`) and `ligule web` command binding `127.0.0.1:3080` by default with one-time launch token to `HttpOnly; SameSite=Strict` session cookie exchange, `Host`/`Origin` validation, directory-entry static traversal guards, an RFC 6455 WebSocket bridge (`128 KiB` inbound cap), and automatic browser-open suppression under SSH environments.
 
 **Changed**
 
