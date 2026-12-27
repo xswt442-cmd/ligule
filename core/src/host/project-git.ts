@@ -1,18 +1,21 @@
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { constants } from 'node:fs';
-import { accessSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { KernelError } from '../kernel/error.js';
+import {
+  effectiveGitConfigNames,
+  GIT_EXECUTABLE,
+  hasExecutableGitFilterKey,
+  runBoundedGit,
+  sameFsPath,
+  type GitProcessResult,
+} from '../capability/git-safety.js';
 
 const STATUS_TIMEOUT_MS = 5_000;
 const STATUS_MAX_OUTPUT_BYTES = 1024 * 1024;
-const ERROR_MAX_OUTPUT_BYTES = 16 * 1024;
 const MAX_STATUS_ENTRIES = 500;
 const MAX_DIFF_BYTES = 128 * 1024;
 const MAX_GIT_PATH_LENGTH = 4096;
-const WINDOWS_ENVIRONMENT_KEYS = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP'] as const;
 
 export type ProjectGitStatusEntry = {
   readonly path: string;
@@ -42,119 +45,11 @@ export function projectGitDiffVersion(diff: ProjectGitDiffResult): string | unde
   return createHash('sha256').update(JSON.stringify([diff.path, diff.staged, diff.unstaged])).digest('hex');
 }
 
-type GitProcessResult =
-  | { readonly kind: 'exit'; readonly code: number; readonly stdout: Buffer }
-  | { readonly kind: 'timeout' }
-  | { readonly kind: 'output_too_large' }
-  | { readonly kind: 'unavailable' };
-
-function executablePath(): string | undefined {
-  const pathValue = process.env.PATH ?? process.env.Path ?? '';
-  const name = process.platform === 'win32' ? 'git.exe' : 'git';
-  for (const directory of pathValue.split(delimiter)) {
-    if (directory === '') continue;
-    const candidate = resolve(directory, name);
-    try {
-      const info = statSync(candidate);
-      if (!info.isFile()) continue;
-      if (process.platform !== 'win32') accessSync(candidate, constants.X_OK);
-      return realpathSync(candidate);
-    } catch { /* Keep searching the Host's fixed PATH. */ }
-  }
-  return undefined;
-}
-
-const GIT_EXECUTABLE = executablePath();
-
-function environmentOf(): NodeJS.ProcessEnv {
-  const environment: NodeJS.ProcessEnv = {};
-  const available = new Map(Object.entries(process.env).map(([key, value]) => [key.toUpperCase(), value]));
-  for (const name of WINDOWS_ENVIRONMENT_KEYS) {
-    const value = available.get(name);
-    if (value !== undefined) environment[name] = value;
-  }
-  environment.GIT_CONFIG_NOSYSTEM = '1';
-  environment.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
-  environment.GIT_ATTR_NOSYSTEM = '1';
-  environment.GIT_OPTIONAL_LOCKS = '0';
-  environment.GIT_TERMINAL_PROMPT = '0';
-  environment.GIT_PAGER = 'cat';
-  environment.PAGER = 'cat';
-  environment.GIT_NO_LAZY_FETCH = '1';
-  environment.LC_ALL = 'C';
-  return environment;
-}
-
-const GIT_ENVIRONMENT = environmentOf();
-
 function boundedGit(args: readonly string[], cwd: string, maxOutputBytes = STATUS_MAX_OUTPUT_BYTES): Promise<GitProcessResult> {
-  if (GIT_EXECUTABLE === undefined) return Promise.resolve({ kind: 'unavailable' });
-  return new Promise((resolveResult) => {
-    let child;
-    try {
-      child = spawn(GIT_EXECUTABLE, ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
-        '-c', 'core.quotepath=false', ...args], {
-        cwd,
-        env: GIT_ENVIRONMENT,
-        shell: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch {
-      resolveResult({ kind: 'unavailable' });
-      return;
-    }
-
-    const stdout: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let timedOut = false;
-    let overflow = false;
-    let settled = false;
-    const finish = (result: GitProcessResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveResult(result);
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill();
-    }, STATUS_TIMEOUT_MS);
-    timer.unref();
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > maxOutputBytes) {
-        overflow = true;
-        child.kill();
-        return;
-      }
-      stdout.push(chunk);
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderrBytes += chunk.length;
-      if (stderrBytes > ERROR_MAX_OUTPUT_BYTES) {
-        overflow = true;
-        child.kill();
-      }
-    });
-    child.once('error', () => finish({ kind: 'unavailable' }));
-    child.once('close', (code: number | null) => {
-      if (timedOut) finish({ kind: 'timeout' });
-      else if (overflow) finish({ kind: 'output_too_large' });
-      else if (code === null) finish({ kind: 'unavailable' });
-      else finish({ kind: 'exit', code, stdout: Buffer.concat(stdout, stdoutBytes) });
-    });
-  });
+  return runBoundedGit(args, cwd, { maxOutputBytes, timeoutMs: STATUS_TIMEOUT_MS });
 }
 
-function samePath(left: string, right: string): boolean {
-  const normalizedLeft = resolve(left);
-  const normalizedRight = resolve(right);
-  return process.platform === 'win32'
-    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    : normalizedLeft === normalizedRight;
-}
+const samePath = sameFsPath;
 
 function safeRelativePath(value: string): string | undefined {
   if (value.length === 0 || value.length > MAX_GIT_PATH_LENGTH || /[\u0000-\u001f\u007f]/u.test(value)) return undefined;
@@ -211,18 +106,8 @@ function empty(state: ProjectGitStatusResult['state']): ProjectGitStatusResult {
 // 仓库配置里的内容过滤器会在 Git 读取工作区内容时启动外部程序。`--local` 作用域不会展开
 // `include`/`includeIf`，而 `git status` 一定会展开它们；因此安全检查必须读取同一份有效配置，
 // 而不是只看 .git/config 里直接写着的键。
-const EXECUTABLE_CONFIG_KEY = /^filter\.[^.]+\.(?:clean|smudge|process)$/u;
-
-function hasExecutableConfigKey(bytes: Buffer): boolean {
-  for (const name of bytes.toString('latin1').split('\0')) {
-    if (name !== '' && EXECUTABLE_CONFIG_KEY.test(name.toLowerCase())) return true;
-  }
-  return false;
-}
-
-async function effectiveConfigNames(root: string): Promise<GitProcessResult> {
-  return boundedGit(['config', '--null', '--name-only', '--list'], root, 64 * 1024);
-}
+const hasExecutableConfigKey = hasExecutableGitFilterKey;
+const effectiveConfigNames = effectiveGitConfigNames;
 
 function configListingFailure(result: GitProcessResult): ProjectGitStatusResult | undefined {
   if (result.kind === 'timeout') return empty('timed_out');
@@ -317,10 +202,10 @@ export async function readProjectGitDiff(projectRoot: string, boundary: string, 
   const [stagedResult, unstagedResult] = await Promise.all([
     entry.staged
       ? boundedGit([...diffArgs, '--cached', '--', ...paths], root, MAX_DIFF_BYTES)
-      : Promise.resolve({ kind: 'exit' as const, code: 0, stdout: Buffer.alloc(0) }),
+      : Promise.resolve({ kind: 'exit' as const, code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }),
     entry.unstaged
       ? boundedGit([...diffArgs, '--', ...paths], root, MAX_DIFF_BYTES)
-      : Promise.resolve({ kind: 'exit' as const, code: 0, stdout: Buffer.alloc(0) }),
+      : Promise.resolve({ kind: 'exit' as const, code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }),
   ]);
   const staged = diffText(stagedResult);
   const unstaged = diffText(unstagedResult);

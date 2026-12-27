@@ -201,6 +201,74 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
       ALTER TABLE memory_tombstones ADD COLUMN forgotten_extraction_ids_json TEXT NOT NULL DEFAULT '[]';
     `,
   }),
+  Object.freeze({
+    version: 5,
+    name: 'v019_collaboration_and_goals',
+    sql: `
+      CREATE TABLE IF NOT EXISTS worktrees (
+        id TEXT PRIMARY KEY,
+        workspace_identity TEXT NOT NULL,
+        repo_root TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        base_ref TEXT,
+        owner_session_id TEXT,
+        status TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_worktrees_workspace
+        ON worktrees (workspace_identity, status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS team_tasks (
+        id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        subject TEXT NOT NULL,
+        description TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'completed', 'deleted')),
+        owner_id TEXT,
+        owner_name TEXT,
+        blocked_by_json TEXT NOT NULL DEFAULT '[]',
+        write_scopes_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_team_tasks_team_status
+        ON team_tasks (team_id, status, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS team_messages (
+        id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        sender_session_id TEXT NOT NULL,
+        target_session_id TEXT,
+        content TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_team_messages_team_created
+        ON team_messages (team_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS goals (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        objective TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('active', 'paused', 'blocked', 'complete')),
+        blocked_code TEXT,
+        blocked_message TEXT,
+        rounds_started INTEGER NOT NULL DEFAULT 0,
+        max_goal_rounds INTEGER NOT NULL DEFAULT 10,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_goals_session
+        ON goals (session_id, updated_at DESC);
+    `,
+  }),
 ]);
 
 function validateMigrations(migrations: readonly SqliteMigration[]): void {
