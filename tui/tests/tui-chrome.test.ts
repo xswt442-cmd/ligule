@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PassThrough } from 'node:stream';
-import { createElement } from 'react';
-import type { ReactElement } from 'react';
-import { render } from 'ink';
+import { createElement } from '../dist/tui/renderer/index.js';
+import type { ReactElement } from '../dist/tui/renderer/index.js';
+import { render } from '../dist/tui/renderer/index.js';
 import { configurationText, ProgressLine, Welcome } from '../dist/tui/chrome.js';
 import { displayWidth } from '../dist/tui/commands.js';
 import { completeFrame } from './helpers/frames.ts';

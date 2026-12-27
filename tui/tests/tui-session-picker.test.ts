@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { createElement } from 'react';
-import { render } from 'ink';
+import { createElement } from '../dist/tui/renderer/index.js';
+import { render } from '../dist/tui/renderer/index.js';
 import { SessionPicker } from '../dist/tui/session-picker.js';
 import type { SessionPickerProps } from '../dist/tui/session-picker.js';
 import { displayWidth } from '../dist/tui/commands.js';

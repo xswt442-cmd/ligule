@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { createElement } from 'react';
-import { Box } from 'ink';
+import { createElement } from '../dist/tui/renderer/index.js';
+import { Box } from '../dist/tui/renderer/index.js';
 import { MessageRow } from '../dist/tui/message-view.js';
 import { foldText, foldTextForColumns, toolCallSummary } from '../dist/tui/message-format.js';
 import { displayWidth } from '../dist/tui/commands.js';
@@ -19,7 +19,7 @@ async function paint(rows: readonly TranscriptItem[], columns: number, expanded 
   let output = '';
   stdout.on('data', (chunk) => { output += chunk; });
   const stdin: FakeInput = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => stdin, ref() {}, unref() {} });
-  const { render } = await import('ink');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const instance = render(createElement(Box, { flexDirection: 'column' }, ...rows.map((row, index) => createElement(MessageRow, {
     key: index, row, expanded, columns,
   }))), { stdout: stdout as unknown as NodeJS.WriteStream, stdin: stdin as unknown as NodeJS.ReadStream, exitOnCtrlC: false, patchConsole: false, interactive: true });

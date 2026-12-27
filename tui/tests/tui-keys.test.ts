@@ -88,8 +88,8 @@ test('the key file keeps only bindings it can read and names what it dropped', a
 });
 
 test('/bind changes what a key does and what the screen says about it', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -153,8 +153,8 @@ test('/bind changes what a key does and what the screen says about it', options,
 }));
 
 test('<App> Shift+Enter inserts a newline instead of sending or doing nothing', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');

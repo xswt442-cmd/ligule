@@ -146,8 +146,8 @@ test('long content folds to a few lines and counts what is hidden', options, () 
 });
 
 test('the app paints the session line and the input hint onto the terminal', options, async () => withTuiHost(async ({ client, sessionId, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -378,8 +378,8 @@ test('TUI /exec status, wait, logs, and cancel use the owning Host execution con
     const reference = executionReferenceOf(started);
     assert.ok(reference, JSON.stringify(started));
 
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { setTimeout: delay } = await import('node:timers/promises');
     const { App } = await import('../dist/tui/app.js');
@@ -456,8 +456,8 @@ test('TUI /tool reads a bounded result page from the owning Host without loading
     const event = history.events.find((item) => item.kind === 'tool' && item.tool === 'read');
     assert.ok(typeof event?.callId === 'string' && typeof event.runId === 'string');
 
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { setTimeout: delay } = await import('node:timers/promises');
     const { App } = await import('../dist/tui/app.js');
@@ -503,8 +503,8 @@ test('TUI /tool displays the direct file change facts attached to the same tool 
     const event = history.events.find((item) => item.kind === 'tool' && item.tool === 'write');
     assert.ok(typeof event?.callId === 'string' && typeof event.runId === 'string');
 
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { setTimeout: delay } = await import('node:timers/promises');
     const { App } = await import('../dist/tui/app.js');
@@ -585,8 +585,8 @@ test('TUI steers an asynchronous child by its parent event and opens the child S
       const reference = subrunReferenceOf(started);
       assert.ok(reference);
 
-      const { createElement } = await import('react');
-      const { render } = await import('ink');
+      const { createElement } = await import('../dist/tui/renderer/index.js');
+      const { render } = await import('../dist/tui/renderer/index.js');
       const { PassThrough } = await import('node:stream');
       const { setTimeout: delay } = await import('node:timers/promises');
       const { App } = await import('../dist/tui/app.js');
@@ -655,8 +655,8 @@ test('TUI lists, previews, and starts a Host-resolved preset under the active pa
       const parent = await client.request('run.submit', { sessionId, input: 'preset parent held' }) as { runId: string };
       await parentReached;
 
-      const { createElement } = await import('react');
-      const { render } = await import('ink');
+      const { createElement } = await import('../dist/tui/renderer/index.js');
+      const { render } = await import('../dist/tui/renderer/index.js');
       const { PassThrough } = await import('node:stream');
       const { setTimeout: delay } = await import('node:timers/promises');
       const { App } = await import('../dist/tui/app.js');
@@ -736,8 +736,8 @@ test('TUI lists, previews, and starts a Host-resolved preset under the active pa
 });
 
 test('TUI enables and reads bounded local request diagnostics on demand', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -785,8 +785,8 @@ test('the approval box names the shell backend and its executable', options, asy
   const permission = await measuredPermissionContext('full-access', 'unrestricted');
   if (permission.capabilities.process !== 'full') return t.skip('the platform process ownership backend is unavailable');
   await withTuiHost(async ({ client, sessionId }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
 
@@ -816,8 +816,8 @@ test('the approval box names the shell backend and its executable', options, asy
 
 test('the TUI remembers a session-scoped approval and applies it after the next user request', options, async () => {
   await withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { App } = await import('../dist/tui/app.js');
     await writeFile(join(projectDirectory, 'note.txt'), 'TUI approval memory');
@@ -876,8 +876,8 @@ test('the TUI remembers a session-scoped approval and applies it after the next 
 
 test('the TUI shows the MCP program before trusting it and starts it only after confirmation', options, async () => {
   await withTuiHost(async ({ client, sessionId, projectDirectory }) => {
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { App } = await import('../dist/tui/app.js');
     const markerPath = join(projectDirectory, 'mcp-started.pid');
@@ -943,8 +943,8 @@ test('the TUI shows the MCP program before trusting it and starts it only after 
 
 test('a delayed MCP trust list cannot move session trust to a newly opened Session', options, async () => {
   await withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { App } = await import('../dist/tui/app.js');
     const originalRequest = client.request.bind(client);
@@ -1029,8 +1029,8 @@ test('a delayed MCP trust list cannot move session trust to a newly opened Sessi
 
 test('a completed MCP trust confirmation is reported to its originating Session after navigation', options, async () => {
   await withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { App } = await import('../dist/tui/app.js');
     const originalRequest = client.request.bind(client);
@@ -1216,8 +1216,8 @@ test('help entries preserve host templates and keep the empty state brief', opti
 
 // 验证终端补全后由 Host 展开模板，并将结果发送到本地 HTTP 模型端点。
 test('typing a template command completes it and expands through the host', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, providerRequests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1320,8 +1320,8 @@ test('the approval box sums the change instead of dumping the payload', options,
 
 // 通过真实渲染路径检查助手消息的结构化显示。
 test('an answer with markdown shapes paints a heading, a list and highlighted code from the host', options, async () => withTuiHost(async ({ client, sessionId }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1361,8 +1361,8 @@ test('a queued line is clipped to one row', options, () => {
 
 // 运行期间按 Enter 会将消息加入队列；本轮结束后按顺序发送，空草稿时按退格可收回最后一条。
 test('input typed while a round runs queues up and flushes in order', options, async () => withTuiHost(async ({ client, sessionId, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1550,8 +1550,8 @@ test('a search hit line names the session and the event to open', options, () =>
 // 切换会话后，已提交的记录应完整替换为新会话内容。
 // 先渲染当前会话，再切换到另一个会话，以验证 `Static` 的 key 会触发正确更新。
 test('resuming a session repaints that record as the transcript', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1597,8 +1597,8 @@ test('resuming a session repaints that record as the transcript', options, async
 
 // `/find` 将查询交给 Host，并显示匹配记录所属的会话 ID 和记录编号。
 test('finding a phrase shows which session each hit is in', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1639,8 +1639,8 @@ test('finding a phrase shows which session each hit is in', options, async () =>
 
 // 创建分支时，不带编号从当前末尾分支；指定编号时从该轮完整结束的记录分支。
 test('branching copies the record and switches onto the new session', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1725,8 +1725,8 @@ test('the history file reads valid entries and reports a malformed line', async 
 
 // 上下键浏览跨会话输入历史，Ctrl+R 搜索历史；这些操作只修改草稿，发送仍通过 `run.start`。
 test('the arrow keys recall the last sentence and Ctrl+R searches the history', options, async () => withTuiHost(async ({ client, sessionId, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1778,8 +1778,8 @@ test('the arrow keys recall the last sentence and Ctrl+R searches the history', 
 
 // Ctrl+G 将草稿交给外部编辑器，并在编辑器保存后读回修改内容。
 test('Ctrl+G hands the draft to the editor and reads back what it wrote', options, async () => withTuiHost(async ({ client, sessionId }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1811,8 +1811,8 @@ test('Ctrl+G hands the draft to the editor and reads back what it wrote', option
 }));
 
 test('Ctrl+G says the editor is not configured instead of guessing one', options, async () => withTuiHost(async ({ client, sessionId }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
 
@@ -1858,8 +1858,8 @@ test('a failed editor run leaves no temporary directory behind', async () => {
 
 // 多行粘贴作为一整段写入草稿，其中的换行不会提交消息。
 test('a pasted block lands in the draft without sending it', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
 
@@ -1891,8 +1891,8 @@ test('a pasted block lands in the draft without sending it', options, async () =
 
 // 取消当前轮次后，队列应暂停，直到用户收回消息或明确继续。
 test('cancelling a round leaves the queued sentences paused', options, async () => withTuiHost(async ({ client, sessionId, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -1972,8 +1972,8 @@ test('the input file keeps one line per session and drops emptied ones', async (
 
 // 恢复会话时读取该会话的草稿和队列；恢复的队列保持暂停，不自动发送。
 test('a reopened session takes back its own draft and a paused queue', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
 
@@ -2019,8 +2019,8 @@ test('an @ fragment is recognised at a word boundary and inserts a path', () => 
 
 // 文件候选由 Host 提供；候选列表打开时，Enter 选择候选而不发送消息。
 test('an @ fragment asks the host for project files and Enter picks one', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -2095,8 +2095,8 @@ test('the frame reader waits for the closing marker before reading', () => {
 });
 
 test('Ctrl+Z walks the draft back a unit at a time and Ctrl+Y takes it back', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');
@@ -2157,8 +2157,8 @@ test('Ctrl+Z walks the draft back a unit at a time and Ctrl+Y takes it back', op
 
 // `/policy` 更新后状态行应同步变化；会话级配置在退出会话后恢复。
 test('/policy changes the session setting and updates the bottom configuration line', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2203,8 +2203,8 @@ test('/policy changes the session setting and updates the bottom configuration l
 }));
 
 test('/policy never asks for confirmation before it turns approvals off', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2262,8 +2262,8 @@ test('/policy never asks for confirmation before it turns approvals off', option
 }));
 
 test('/control creates a project-bound grant through the interactive wizard', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2350,8 +2350,8 @@ test('/control creates a project-bound grant through the interactive wizard', op
 }, { permissionControl: true }));
 
 test('cancelling the grant wizard while it lists trusted MCP tools keeps it closed', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const serverTrust = await (client as TuiClient).request('mcp.trust.list', { projectRoot: projectDirectory });
@@ -2454,8 +2454,8 @@ test('cancelling the grant wizard while it lists trusted MCP tools keeps it clos
 }));
 
 test('a submitted grant cannot be canceled or submitted again while the Host response is pending', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   let releaseCreateResponse: (value?: unknown) => void = () => {};
@@ -2538,8 +2538,8 @@ test('a submitted grant cannot be canceled or submitted again while the Host res
 }));
 
 test('a pending grant setup does not open after the user starts a new conversation', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   let releaseTrustResponse: (value?: unknown) => void = () => {};
@@ -2603,8 +2603,8 @@ test('a pending grant setup does not open after the user starts a new conversati
 }));
 
 test('opening a settings picker supersedes a pending grant setup request', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   let releaseTrustResponse: (value?: unknown) => void = () => {};
@@ -2667,8 +2667,8 @@ test('opening a settings picker supersedes a pending grant setup request', optio
 
 // `/think` 只列出模型声明的档位；应用后状态行显示覆盖值，恢复默认后隐藏。
 test('/think applies a thinking level the model declares and resets to the model default', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2724,8 +2724,8 @@ test('/think applies a thinking level the model declares and resets to the model
 
 // 没有声明思考能力的模型不弹出空列表，也不发送配置请求。
 test('/think explains when the selected model declares no thinking levels', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2755,8 +2755,8 @@ test('/think explains when the selected model declares no thinking levels', opti
 }));
 
 test('/usage reads the Host aggregate and keeps the two accounts apart', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory, requests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2787,8 +2787,8 @@ test('/usage reads the Host aggregate and keeps the two accounts apart', options
 }));
 
 test('/usage says the log is unreadable instead of implying no review happened', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2828,8 +2828,8 @@ test('/usage says the log is unreadable instead of implying no review happened',
 }));
 
 test('/usage pages back to a review that is older than the newest events', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2882,8 +2882,8 @@ test('/usage pages back to a review that is older than the newest events', optio
 }));
 
 test('/usage says the lookup stopped instead of claiming there was no review', options, async () => withTuiHost(async ({ client, sessionId, projectDirectory }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { App } = await import('../dist/tui/app.js');
   const stdout = new PassThrough() as unknown as FakeOutput;
@@ -2935,8 +2935,8 @@ test('a narrow terminal keeps a pending approval operable when the settings line
   const permission = await measuredPermissionContext('full-access', 'unrestricted');
   if (permission.capabilities.process !== 'full') return t.skip('the platform process ownership backend is unavailable');
   await withTuiHost(async ({ client, sessionId }) => {
-    const { createElement } = await import('react');
-    const { render } = await import('ink');
+    const { createElement } = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { PassThrough } = await import('node:stream');
     const { App } = await import('../dist/tui/app.js');
 

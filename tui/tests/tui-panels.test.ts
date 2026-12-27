@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { createElement } from 'react';
-import type { ReactElement } from 'react';
-import { render } from 'ink';
+import { createElement } from '../dist/tui/renderer/index.js';
+import type { ReactElement } from '../dist/tui/renderer/index.js';
+import { render } from '../dist/tui/renderer/index.js';
 import { applyOverrides, CURRENT } from '../dist/tui/keymap.js';
 import { HelpPanel, ChoicePanel } from '../dist/tui/panels.js';
 import type { PanelChoice } from '../dist/tui/panels.js';

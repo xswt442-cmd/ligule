@@ -68,8 +68,8 @@ test('the clipboard payload is the encoding the local program reads back', async
 });
 
 test('/export writes real host and subagent records as markdown', options, async () => withTuiHost(async ({ client, sessionId, directory, config, requests, providerRequests }) => {
-  const { createElement } = await import('react');
-  const { render } = await import('ink');
+  const { createElement } = await import('../dist/tui/renderer/index.js');
+  const { render } = await import('../dist/tui/renderer/index.js');
   const { PassThrough } = await import('node:stream');
   const { setTimeout: delay } = await import('node:timers/promises');
   const { App } = await import('../dist/tui/app.js');

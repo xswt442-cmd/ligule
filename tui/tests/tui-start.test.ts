@@ -168,8 +168,8 @@ test('Ctrl+C saves a fresh unsent draft before the debounce interval', { timeout
 
 test('the credentials command shows the reference and source without exposing the secret', { timeout: 180_000 }, async () => {
   await withTuiHost(async ({ client, projectDirectory, sessionId }) => {
-    const React = await import('react');
-    const { render } = await import('ink');
+    const React = await import('../dist/tui/renderer/index.js');
+    const { render } = await import('../dist/tui/renderer/index.js');
     const { App } = await import('../dist/tui/app.js');
     const terminal = await createTerminal();
     const instance = render(React.createElement(App, {

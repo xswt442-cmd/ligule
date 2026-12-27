@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { createElement } from 'react';
-import { render, Text } from 'ink';
+import { createElement } from '../dist/tui/renderer/index.js';
+import { render, Text } from '../dist/tui/renderer/index.js';
 import { PanelFrame } from '../dist/tui/panels.js';
 import { TUI_COLORS } from '../dist/tui/ui-style.js';
 import { completeFrame } from './helpers/frames.ts';
