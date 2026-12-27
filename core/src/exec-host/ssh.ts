@@ -150,11 +150,28 @@ export function buildSshArgs(config: SshExecHostConfig, remoteCommand?: string):
   return args;
 }
 
-const SSH_NODE_WRITE_SCRIPT = "const fs=require('node:fs');const p=process.argv[1];const d=fs.readFileSync(0);fs.writeFileSync(p,d);";
-const SSH_NODE_CREATE_SCRIPT = "const fs=require('node:fs');const p=process.argv[1];const d=fs.readFileSync(0);fs.writeFileSync(p,d,{flag:'wx'});";
-const SSH_NODE_LIST_SCRIPT = "const fs=require('node:fs');const p=process.argv[1];console.log(JSON.stringify(fs.readdirSync(p,{withFileTypes:true}).map(e=>({name:e.name,isFile:e.isFile(),isDirectory:e.isDirectory(),isSymbolicLink:e.isSymbolicLink()}))));";
-const SSH_NODE_STAT_SCRIPT = "const fs=require('node:fs');const s=fs.statSync(process.argv[1]);console.log(JSON.stringify({size:s.size,isFile:s.isFile(),isDirectory:s.isDirectory(),isSymbolicLink:s.isSymbolicLink(),mtimeMs:s.mtimeMs}));";
-const SSH_NODE_REALPATH_SCRIPT = "const fs=require('node:fs');console.log(fs.realpathSync(process.argv[1]));";
+const SSH_RESOLVE_WITHIN_HELPER = "function rw(r,t){const p=require('node:path'),f=require('node:fs');const rr=f.realpathSync(p.resolve(r));let a=p.resolve(rr,t);const m=[];while(true){try{const ra=f.realpathSync(a);const res=m.length?p.resolve(ra,...m):ra;const rel=p.relative(rr,res);if(rel==='..'||rel.startsWith('..'+p.sep)||p.isAbsolute(rel)){console.error('ESCAPES_BOUNDARY');process.exit(9);}return res;}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')throw e;const pr=p.dirname(a);if(pr===a)throw e;m.unshift(p.basename(a));a=pr;}}}";
+const SSH_NODE_READ_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const p=rw(process.argv[1],process.argv[2]);process.stdout.write(fs.readFileSync(p));`;
+const SSH_NODE_WRITE_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const p=rw(process.argv[1],process.argv[2]);fs.writeFileSync(p,fs.readFileSync(0));`;
+const SSH_NODE_CREATE_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const p=rw(process.argv[1],process.argv[2]);fs.writeFileSync(p,fs.readFileSync(0),{flag:'wx'});`;
+const SSH_NODE_DELETE_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const p=rw(process.argv[1],process.argv[2]);fs.unlinkSync(p);`;
+const SSH_NODE_LIST_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const p=rw(process.argv[1],process.argv[2]);console.log(JSON.stringify(fs.readdirSync(p,{withFileTypes:true}).map(e=>({name:e.name,isFile:e.isFile(),isDirectory:e.isDirectory(),isSymbolicLink:e.isSymbolicLink()}))));`;
+const SSH_NODE_STAT_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const s=fs.statSync(rw(process.argv[1],process.argv[2]));console.log(JSON.stringify({size:s.size,isFile:s.isFile(),isDirectory:s.isDirectory(),isSymbolicLink:s.isSymbolicLink(),mtimeMs:s.mtimeMs}));`;
+const SSH_NODE_REALPATH_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');console.log(fs.realpathSync(rw(process.argv[1],process.argv[2])));`;
+const SSH_NODE_COPY_SCRIPT = `${SSH_RESOLVE_WITHIN_HELPER}const fs=require('node:fs');const[r,s,d,m,o]=process.argv.slice(1);const rs=rw(r,s);const rd=rw(r,d);const st=fs.statSync(rs);if(!st.isFile()){console.error('NOT_FILE');process.exit(2);}if(st.size>Number(m)){console.error('TOO_LARGE:'+st.size);process.exit(3);}fs.copyFileSync(rs,rd,o==='1'?0:fs.constants.COPYFILE_EXCL);console.log(st.size);`;
+
+function buildRemoteEnvPrefix(env: Readonly<Record<string, string>> | undefined): string {
+  if (env === undefined) return '';
+  const entries = Object.entries(env);
+  if (entries.length === 0) return '';
+  const assignments = entries.map(([key, value]) => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      throw new KernelError('exec_host_config_invalid', { detail: `invalid env variable name: ${key}` });
+    }
+    return `${key}=${shellQuote(value)}`;
+  });
+  return `env -- ${assignments.join(' ')} `;
+}
 
 function assertRemotePathWithin(path: string, policy: SandboxExecutionPolicy): string {
   const normalizedRoot = policy.workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -272,10 +289,16 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
         finish(() => {
           if (!cancelled && code === 255) {
             const detail = diagnosticLines.at(-1) ?? stderr.trim();
-            rejectPromise(new KernelError('exec_host_ssh_auth_or_hostkey_failed', {
-              detail: `SSH connection to ${config.host} failed (verify known_hosts, SSH agent/key, and Node 24 + ligule CLI on remote): ${truncateDiagnosticLine(detail)}`,
-            }));
-            return;
+            if (/permission denied|host key verification failed|publickey|authentication failed|host key/i.test(detail)) {
+              rejectPromise(new KernelError('exec_host_ssh_auth_or_hostkey_failed', {
+                detail: `SSH connection to ${config.host} failed (verify known_hosts, SSH agent/key, and Node 24 + ligule CLI on remote): ${truncateDiagnosticLine(detail)}`,
+              }));
+              return;
+            }
+            if (/connection closed|broken pipe|connection reset|timed out|lost connection/i.test(detail)) {
+              resolvePromise({ exitCode: null, stdout, stderr, outcome: 'unknown' });
+              return;
+            }
           }
           resolvePromise({
             exitCode: code,
@@ -296,10 +319,56 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
     }
   };
 
+  const runRemoteBuffer = (
+    remoteCommand: string,
+    opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal; readonly stdin?: Buffer | string },
+  ): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string }> => {
+    const args = [...(options.prefixArgs ?? []), ...buildSshArgs(config, remoteCommand)];
+    return new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(sshExe, args, {
+        stdio: [opts?.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+      });
+      if (opts?.stdin !== undefined && child.stdin !== null) {
+        child.stdin.on('error', () => { /* remote may close early */ });
+        child.stdin.end(opts.stdin);
+      }
+      activeChildren.add(child);
+      const chunks: Buffer[] = [];
+      let stderr = '';
+      child.stdout?.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+      child.on('error', (error) => {
+        activeChildren.delete(child);
+        rejectPromise(new KernelError('exec_host_ssh_failed', { detail: error.message, cause: error }));
+      });
+      child.on('close', (code) => {
+        activeChildren.delete(child);
+        resolvePromise({ exitCode: code, stdout: Buffer.concat(chunks), stderr });
+      });
+    });
+  };
+
   const fsApi: ExecHostFsApi = Object.freeze({
     async read(path: string, policy: SandboxExecutionPolicy): Promise<string> {
       const safePath = assertRemotePathWithin(path, policy);
-      const result = await runRemote(`cat -- ${shellQuote(safePath)}`);
+      const result = await runRemote(
+        `node -e ${shellQuote(SSH_NODE_READ_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
+      if (result.exitCode !== 0) {
+        throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
+      }
+      return result.stdout;
+    },
+    async readBytes(path: string, policy: SandboxExecutionPolicy): Promise<Buffer> {
+      const safePath = assertRemotePathWithin(path, policy);
+      const result = await runRemoteBuffer(
+        `node -e ${shellQuote(SSH_NODE_READ_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
@@ -309,9 +378,28 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
       assertWritable(policy, path);
       const safePath = assertRemotePathWithin(path, policy);
       const result = await runRemote(
-        `node -e ${shellQuote(SSH_NODE_WRITE_SCRIPT)} -- ${shellQuote(safePath)}`,
+        `node -e ${shellQuote(SSH_NODE_WRITE_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
         { stdin: Buffer.from(content, 'utf8') },
       );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
+      if (result.exitCode !== 0) {
+        throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
+      }
+    },
+    async writeBytes(
+      path: string,
+      content: Buffer,
+      policy: SandboxExecutionPolicy,
+      opts?: { readonly overwrite?: boolean },
+    ): Promise<void> {
+      assertWritable(policy, path);
+      const safePath = assertRemotePathWithin(path, policy);
+      const script = opts?.overwrite === true ? SSH_NODE_WRITE_SCRIPT : SSH_NODE_CREATE_SCRIPT;
+      const result = await runRemote(
+        `node -e ${shellQuote(script)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+        { stdin: content },
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
@@ -320,9 +408,10 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
       assertWritable(policy, path);
       const safePath = assertRemotePathWithin(path, policy);
       const result = await runRemote(
-        `node -e ${shellQuote(SSH_NODE_CREATE_SCRIPT)} -- ${shellQuote(safePath)}`,
+        `node -e ${shellQuote(SSH_NODE_CREATE_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
         { stdin: Buffer.from(content, 'utf8') },
       );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
@@ -338,14 +427,20 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
     async delete(path: string, policy: SandboxExecutionPolicy): Promise<void> {
       assertWritable(policy, path);
       const safePath = assertRemotePathWithin(path, policy);
-      const result = await runRemote(`rm -- ${shellQuote(safePath)}`);
+      const result = await runRemote(
+        `node -e ${shellQuote(SSH_NODE_DELETE_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
     },
     async list(path: string, policy: SandboxExecutionPolicy): Promise<readonly ExecHostDirEntry[]> {
       const safePath = assertRemotePathWithin(path, policy);
-      const result = await runRemote(`node -e ${shellQuote(SSH_NODE_LIST_SCRIPT)} -- ${shellQuote(safePath)}`);
+      const result = await runRemote(
+        `node -e ${shellQuote(SSH_NODE_LIST_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
@@ -353,7 +448,10 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
     },
     async stat(path: string, policy: SandboxExecutionPolicy): Promise<ExecHostStatResult> {
       const safePath = assertRemotePathWithin(path, policy);
-      const result = await runRemote(`node -e ${shellQuote(SSH_NODE_STAT_SCRIPT)} -- ${shellQuote(safePath)}`);
+      const result = await runRemote(
+        `node -e ${shellQuote(SSH_NODE_STAT_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
@@ -361,7 +459,10 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
     },
     async realpath(path: string, policy: SandboxExecutionPolicy): Promise<string> {
       const safePath = assertRemotePathWithin(path, policy);
-      const result = await runRemote(`node -e ${shellQuote(SSH_NODE_REALPATH_SCRIPT)} -- ${shellQuote(safePath)}`);
+      const result = await runRemote(
+        `node -e ${shellQuote(SSH_NODE_REALPATH_SCRIPT)} -- ${shellQuote(policy.workspaceRoot)} ${shellQuote(safePath)}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: `remote path escapes workspaceRoot: ${path}` });
       if (result.exitCode !== 0) {
         throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
       }
@@ -416,18 +517,24 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
         });
       }
       options.onStage?.('connect');
+      const envPrefix = buildRemoteEnvPrefix(request.env);
       const fullCmd = request.args === undefined
-        ? request.command
-        : [request.command, ...request.args].map(shellQuote).join(' ');
-      const wrapped = request.cwd ? `cd -- ${shellQuote(request.cwd)} && ${fullCmd}` : fullCmd;
+        ? `${envPrefix}${request.command}`
+        : `${envPrefix}${[request.command, ...request.args].map(shellQuote).join(' ')}`;
+      const effectiveCwd = request.cwd ?? request.policy.workspaceRoot ?? config.remoteCwd;
+      const wrapped = effectiveCwd ? `cd -- ${shellQuote(effectiveCwd)} && ${fullCmd}` : fullCmd;
       return runRemote(wrapped, { timeoutMs: request.timeoutMs, signal: request.signal });
     },
     async ripgrep(request: ExecHostRipgrepRequest): Promise<ExecHostRipgrepResult> {
       options.onStage?.('ripgrep');
       const limit = request.limit ?? 200;
-      const target = request.target ?? '.';
+      const safeTarget = assertRemotePathWithin(request.target ?? '.', request.policy);
+      const excludeArgs = (request.excludes ?? [])
+        .flatMap((name) => ['--glob', `!**/${name}`, '--glob', `!**/${name}/**`])
+        .map(shellQuote);
+      const wsRoot = request.policy.workspaceRoot || config.remoteCwd || '.';
       const result = await runRemote(
-        `rg --no-config --no-ignore --hidden --no-heading --with-filename --line-number --fixed-strings -- ${shellQuote(request.pattern)} ${shellQuote(target)}`,
+        `cd -- ${shellQuote(wsRoot)} && rg --no-config --no-ignore --hidden --no-heading --with-filename --line-number --fixed-strings ${excludeArgs.join(' ')} -- ${shellQuote(request.pattern)} ${shellQuote(safeTarget)}`,
         { signal: request.signal },
       );
       if (result.exitCode !== 0 && result.exitCode !== 1) {
@@ -446,7 +553,10 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
         });
       }
       options.onStage?.('start');
-      const remoteCmd = [request.command, ...(request.args ?? [])].map(shellQuote).join(' ');
+      const envPrefix = buildRemoteEnvPrefix(request.env);
+      const baseCmd = `${envPrefix}${[request.command, ...(request.args ?? [])].map(shellQuote).join(' ')}`;
+      const effectiveCwd = request.cwd ?? request.policy.workspaceRoot ?? config.remoteCwd;
+      const remoteCmd = effectiveCwd ? `cd -- ${shellQuote(effectiveCwd)} && ${baseCmd}` : baseCmd;
       const child = spawn(sshExe, [...(options.prefixArgs ?? []), ...buildSshArgs(config, remoteCmd)], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -459,22 +569,23 @@ export function createSshExecHost(config: SshExecHostConfig, options: SshExecHos
         stdout: child.stdout,
         stderr: child.stderr,
         kill: (signal?: NodeJS.Signals) => { child.kill(signal); },
+        onExit: (listener) => { child.once('exit', listener); },
+        onError: (listener) => { child.once('error', listener); },
       };
     },
     async copy(request: ExecHostCopyRequest): Promise<ExecHostCopyResult> {
       assertWritable(request.policy, request.destinationPath);
+      const safeSource = assertRemotePathWithin(request.sourcePath, request.policy);
+      const safeDest = assertRemotePathWithin(request.destinationPath, request.policy);
       const maxBytes = request.maxBytes ?? EXEC_HOST_DEFAULT_COPY_MAX_BYTES;
-      const content = await fsApi.read(request.sourcePath, request.policy);
-      const size = Buffer.byteLength(content, 'utf8');
-      if (size > maxBytes) {
-        throw new KernelError('exec_host_copy_too_large', { detail: `file size ${size} exceeds maxBytes ${maxBytes}` });
-      }
-      if (request.overwrite === true) {
-        await fsApi.write(request.destinationPath, content, request.policy);
-      } else {
-        await fsApi.create(request.destinationPath, content, request.policy);
-      }
-      return { bytesTransferred: size };
+      const result = await runRemote(
+        `node -e ${shellQuote(SSH_NODE_COPY_SCRIPT)} -- ${shellQuote(request.policy.workspaceRoot)} ${shellQuote(safeSource)} ${shellQuote(safeDest)} ${String(maxBytes)} ${request.overwrite === true ? '1' : '0'}`,
+      );
+      if (result.exitCode === 9) throw new KernelError('path_escapes_boundary', { detail: 'remote copy path escapes workspaceRoot' });
+      if (result.exitCode === 2) throw new KernelError('exec_host_copy_not_file', { detail: `${request.sourcePath} is not a regular file` });
+      if (result.exitCode === 3) throw new KernelError('exec_host_copy_too_large', { detail: `file size exceeds maxBytes ${maxBytes}` });
+      if (result.exitCode !== 0) throw new KernelError('exec_host_ssh_fs_failed', { detail: truncateDiagnosticLine(result.stderr) });
+      return { bytesTransferred: Number(result.stdout.trim()) || 0 };
     },
     dispose(): void {
       for (const child of activeChildren) {

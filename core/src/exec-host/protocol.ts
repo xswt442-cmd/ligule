@@ -122,6 +122,7 @@ export class ExecHostRpcClient {
   private nextId = 1;
   private unsubscribeMessage: () => void = () => {};
   private unsubscribeClose: () => void = () => {};
+  private reconnecting: Promise<void> | undefined;
 
   constructor(options: ExecHostRpcClientOptions) {
     this.transport = options.transport;
@@ -133,6 +134,7 @@ export class ExecHostRpcClient {
   private attach(transport: ExecHostRpcTransport): void {
     this.unsubscribeMessage();
     this.unsubscribeClose();
+    this.decoder = new ExecHostFrameDecoder();
     this.transport = transport;
     this.unsubscribeMessage = transport.onMessage((frame) => {
       try {
@@ -146,21 +148,28 @@ export class ExecHostRpcClient {
     });
   }
 
-  private readonly decoder = new ExecHostFrameDecoder();
+  private decoder = new ExecHostFrameDecoder();
 
   private handleFrame(chunk: Buffer): void {
     const messages = this.decoder.push(chunk);
     for (const parsed of messages) {
       if (typeof parsed !== 'object' || parsed === null || !('id' in parsed)) continue;
-      const response = parsed as ExecHostRpcResponse;
-      const entry = this.pending.get(response.id);
+      const rawId = (parsed as { id: unknown }).id;
+      if (typeof rawId !== 'number') continue;
+      const entry = this.pending.get(rawId);
       if (entry === undefined) continue;
-      this.pending.delete(response.id);
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
-      if (response.error !== undefined) {
-        entry.reject(new KernelError('exec_host_rpc_error', { detail: response.error.message }));
+      const response = parsed as Partial<ExecHostRpcResponse>;
+      if (Object.hasOwn(response, 'error') && response.error !== undefined) {
+        this.pending.delete(rawId);
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        const errMsg = typeof response.error === 'object' && response.error !== null && typeof (response.error as { message?: unknown }).message === 'string'
+          ? (response.error as { message: string }).message
+          : 'invalid ExecHost RPC error payload';
+        entry.reject(new KernelError('exec_host_rpc_error', { detail: errMsg }));
         continue;
       }
+      this.pending.delete(rawId);
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
       entry.resolve(response.result);
     }
   }
@@ -182,8 +191,10 @@ export class ExecHostRpcClient {
       if (this.reconnect === undefined) {
         throw new KernelError('exec_host_disconnected', { detail: `transport closed before dispatching ${method}` });
       }
-      const next = await this.reconnect();
-      this.attach(next);
+      this.reconnecting ??= this.reconnect()
+        .then((next) => { this.attach(next); })
+        .finally(() => { this.reconnecting = undefined; });
+      await this.reconnecting;
     }
 
     const id = this.nextId++;

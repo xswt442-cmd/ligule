@@ -5,10 +5,10 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { createServer as createHttpsServer } from 'node:https';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { KernelError } from '../errors.js';
-import { resolveWithin } from '../capability/paths.js';
 import {
   upgradeToWebSocket,
   type WebSocketBridgeHandlers,
@@ -38,10 +38,21 @@ const MIME_TYPES: Readonly<Record<string, string>> = Object.freeze({
   '.ico': 'image/x-icon',
 });
 
+export interface WebServerTlsOptions {
+  readonly cert: string | Buffer;
+  readonly key: string | Buffer;
+}
+
 export interface WebServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly allowNonLoopback?: boolean;
+  /** Optional TLS credentials enabling HTTPS/WSS and `Secure` session cookies. */
+  readonly tls?: WebServerTlsOptions;
+  /** Explicit public hostname used for `url`/`authUrl` and Host/Origin allowlists when binding a wildcard address like `0.0.0.0`. */
+  readonly publicHost?: string;
+  /** Additional explicit allowed Host headers (e.g. `["192.168.1.10:3080"]`). */
+  readonly allowedHosts?: readonly string[];
   readonly staticDir?: string;
   readonly launchToken?: string;
   readonly onMessage?: WebSocketBridgeHandlers['onMessage'];
@@ -112,12 +123,20 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       detail: `refusing to bind ligule web to non-loopback address '${host}' without explicit confirmation`,
     });
   }
+  const useTls = options.tls !== undefined;
+  const scheme = useTls ? 'https' : 'http';
+  if (!isLoopbackHost(host) && !useTls) {
+    process.stderr.write(
+      `[ligule web] warning: non-loopback bind '${host}' is using cleartext HTTP without TLS; use an encrypted tunnel or reverse proxy to protect auth tokens and session cookies.\n`,
+    );
+  }
 
   const launchToken = options.launchToken ?? randomBytes(32).toString('base64url');
   let launchTokenUsed = false;
   const validSessions = new Map<string, number>();
   const activeSockets = new Set<WebSocketConnection>();
   const staticRoot = options.staticDir === undefined ? undefined : resolve(options.staticDir);
+  const realStaticRoot = staticRoot === undefined ? undefined : await realpath(staticRoot);
 
   let boundPort = requestedPort;
   let allowedHosts = new Set<string>();
@@ -164,7 +183,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
     res.end(JSON.stringify({ error: { code } }));
   };
 
-  const server = createServer(async (req, res) => {
+  const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       applySecurityHeaders(res);
       if (!isAllowedHost(req)) {
@@ -194,7 +213,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
 
       let parsedUrl: URL;
       try {
-        parsedUrl = new URL(rawUrl, `http://${formatHostHeader(host, boundPort)}`);
+        parsedUrl = new URL(rawUrl, `${scheme}://${formatHostHeader(host, boundPort)}`);
       } catch {
         sendError(res, 400, 'web_url_invalid');
         return;
@@ -216,9 +235,10 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         const sessionId = randomBytes(32).toString('base64url');
         validSessions.set(sessionId, Date.now() + WEB_SESSION_TTL_MS);
         pruneSessions(Date.now());
+        const secureAttr = useTls ? '; Secure' : '';
         res.writeHead(303, {
           Location: '/',
-          'Set-Cookie': `${WEB_SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Strict`,
+          'Set-Cookie': `${WEB_SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Strict${secureAttr}`,
           'Cache-Control': 'no-store',
         });
         res.end();
@@ -257,7 +277,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         return;
       }
 
-      if (staticRoot === undefined) {
+      if (realStaticRoot === undefined) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<!doctype html><html><head><meta charset="utf-8"><title>Ligule Web</title></head><body><h1>Ligule Web Gateway</h1></body></html>');
         return;
@@ -269,21 +289,22 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         sendError(res, 403, 'web_path_forbidden');
         return;
       }
-      const candidatePath = resolve(staticRoot, relPath);
-      if (candidatePath !== staticRoot && !candidatePath.startsWith(`${staticRoot}${sep}`)) {
+      const isWithinStaticRoot = (absPath: string): boolean =>
+        absPath === realStaticRoot || absPath.startsWith(`${realStaticRoot}${sep}`);
+
+      const candidatePath = resolve(realStaticRoot, relPath);
+      if (!isWithinStaticRoot(candidatePath)) {
         sendError(res, 403, 'web_path_forbidden');
         return;
       }
       let targetPath: string;
-      try {
-        targetPath = await resolveWithin(staticRoot, candidatePath, { cwd: staticRoot });
-      } catch {
-        sendError(res, 403, 'web_path_forbidden');
-        return;
-      }
-
       let fileInfo;
       try {
+        targetPath = await realpath(candidatePath);
+        if (!isWithinStaticRoot(targetPath)) {
+          sendError(res, 403, 'web_path_forbidden');
+          return;
+        }
         fileInfo = await stat(targetPath);
       } catch {
         // SPA fallback to index.html for extension-less routes only.
@@ -292,7 +313,12 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
           return;
         }
         try {
-          targetPath = await resolveWithin(staticRoot, 'index.html', { cwd: staticRoot });
+          const fallbackPath = await realpath(resolve(realStaticRoot, 'index.html'));
+          if (!isWithinStaticRoot(fallbackPath)) {
+            sendError(res, 403, 'web_path_forbidden');
+            return;
+          }
+          targetPath = fallbackPath;
           fileInfo = await stat(targetPath);
         } catch {
           sendError(res, 404, 'web_static_not_found');
@@ -315,7 +341,11 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         res.end();
       }
     }
-  });
+  };
+
+  const server = useTls
+    ? createHttpsServer({ cert: options.tls!.cert, key: options.tls!.key }, (req, res) => { void requestHandler(req, res); })
+    : createServer((req, res) => { void requestHandler(req, res); });
 
   server.on('upgrade', (req, socket) => {
     if (!isAllowedHost(req)) {
@@ -376,19 +406,35 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
     throw new KernelError('web_server_address_invalid', { detail: 'failed to determine bound HTTP port' });
   }
   boundPort = address.port;
-  const hostPort = formatHostHeader(host, boundPort);
-  allowedHosts = new Set([hostPort.toLowerCase()]);
-  allowedOrigins = new Set([`http://${hostPort}`.toLowerCase()]);
-  if (isLoopbackHost(host)) {
-    const localhostPort = `localhost:${boundPort}`.toLowerCase();
-    const ipv4Port = `127.0.0.1:${boundPort}`.toLowerCase();
-    allowedHosts.add(localhostPort);
-    allowedHosts.add(ipv4Port);
-    allowedOrigins.add(`http://${localhostPort}`);
-    allowedOrigins.add(`http://${ipv4Port}`);
+  const normalizedHosts = new Set<string>();
+  const normalizedOrigins = new Set<string>();
+  const addAllowedOrigin = (rawHostOrHostPort: string): void => {
+    const withPort = rawHostOrHostPort.includes(':') && !rawHostOrHostPort.startsWith('[')
+      ? rawHostOrHostPort
+      : formatHostHeader(rawHostOrHostPort.replace(/^\[|\]$/g, ''), boundPort);
+    const normalizedUrl = new URL(`${scheme}://${withPort}`);
+    normalizedHosts.add(normalizedUrl.host.toLowerCase());
+    normalizedOrigins.add(normalizedUrl.origin.toLowerCase());
+  };
+  const publicHost = options.publicHost ?? host;
+  addAllowedOrigin(formatHostHeader(host, boundPort));
+  if (publicHost !== host) {
+    addAllowedOrigin(formatHostHeader(publicHost, boundPort));
   }
+  if (options.allowedHosts !== undefined) {
+    for (const entry of options.allowedHosts) {
+      addAllowedOrigin(entry);
+    }
+  }
+  if (isLoopbackHost(host)) {
+    addAllowedOrigin(formatHostHeader('localhost', boundPort));
+    addAllowedOrigin(formatHostHeader('127.0.0.1', boundPort));
+  }
+  allowedHosts = normalizedHosts;
+  allowedOrigins = normalizedOrigins;
 
-  const url = `http://${hostPort}`;
+  const displayOrigin = new URL(`${scheme}://${formatHostHeader(publicHost, boundPort)}`).origin;
+  const url = displayOrigin;
   const authUrl = `${url}/auth?token=${encodeURIComponent(launchToken)}`;
 
   return Object.freeze({

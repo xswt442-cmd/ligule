@@ -14,6 +14,7 @@ import { KernelError } from '../errors.js';
 import { isWithin, resolveWithin } from '../capability/paths.js';
 import { resolveRipgrep, searchWithRipgrep } from '../capability/ripgrep.js';
 import { runManagedExec } from '../capability/exec.js';
+import { resolveShell } from '../capability/shell.js';
 import { createPermissionContext } from '../permission.js';
 import { detectPermissionCapabilities } from '../capability/permission-capabilities.js';
 import {
@@ -126,10 +127,24 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
       const target = await resolveReadable(path, policy);
       return readFile(target, 'utf8');
     },
+    async readBytes(path: string, policy: SandboxExecutionPolicy): Promise<Buffer> {
+      const target = await resolveReadable(path, policy);
+      return readFile(target);
+    },
     async write(path: string, content: string, policy: SandboxExecutionPolicy): Promise<void> {
       const target = await resolveWritable(path, policy);
       await mkdir(dirname(target), { recursive: true });
       await writeFile(target, content, 'utf8');
+    },
+    async writeBytes(
+      path: string,
+      content: Buffer,
+      policy: SandboxExecutionPolicy,
+      options?: { readonly overwrite?: boolean },
+    ): Promise<void> {
+      const target = await resolveWritable(path, policy);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, content, { flag: options?.overwrite === true ? 'w' : 'wx' });
     },
     async create(path: string, content: string, policy: SandboxExecutionPolicy): Promise<void> {
       const target = await resolveWritable(path, policy);
@@ -223,10 +238,11 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
 
       if (request.policy.mode !== 'full-access') {
         const snapshot = await detectPermissionCapabilities();
+        const shell = resolveShell({});
         const permission = createPermissionContext(
           request.policy.mode,
           'disabled',
-          snapshot,
+          snapshot.capabilities,
           { profiles: snapshot.profiles, workspaceTrusted: true },
         );
         const controller = new AbortController();
@@ -254,6 +270,7 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
                   : {}),
               },
               permission,
+              shell,
               signal: controller.signal,
             },
             async (lease) => {
@@ -299,19 +316,27 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
         let cancelled = false;
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
 
         const finish = (fn: () => void) => {
           if (settled) return;
           settled = true;
           activeChildren.delete(child);
           if (timer !== undefined) clearTimeout(timer);
+          if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
           request.signal?.removeEventListener('abort', onAbort);
           fn();
         };
 
         const killChild = () => {
           cancelled = true;
-          killTree(child);
+          killTree(child, 'SIGTERM');
+          if (forceKillTimer === undefined) {
+            forceKillTimer = setTimeout(() => {
+              if (!settled) killTree(child, 'SIGKILL');
+            }, 500);
+            forceKillTimer.unref?.();
+          }
         };
 
         const onAbort = () => killChild();
@@ -353,6 +378,11 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
     },
     spawnLsp(request: ExecHostLspSpawnRequest): ExecHostLspProcess {
       assertExecSandbox(request.policy, sandbox);
+      if (request.policy.mode !== 'full-access') {
+        throw new KernelError('sandbox_unavailable', {
+          detail: `local LSP spawn requires full-access policy (got '${request.policy.mode}')`,
+        });
+      }
       const rawRoot = resolve(request.policy.workspaceRoot);
       const realRoot = existsSync(rawRoot) ? realpathSync(rawRoot) : rawRoot;
       const candidateCwd = request.cwd === undefined ? rawRoot : resolve(rawRoot, request.cwd);
@@ -412,10 +442,27 @@ export async function createLocalExecHost(options: LocalExecHostOptions = {}): P
       }
       return { bytesTransferred: sourceInfo.size };
     },
-    dispose(): void {
-      for (const child of activeChildren) {
-        killTree(child);
-      }
+    async dispose(): Promise<void> {
+      const children = [...activeChildren];
+      await Promise.all(children.map((child) => new Promise<void>((resolveChild) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          activeChildren.delete(child);
+          resolveChild();
+          return;
+        }
+        const forceTimer = setTimeout(() => {
+          killTree(child, 'SIGKILL');
+        }, 500);
+        forceTimer.unref?.();
+        const done = () => {
+          clearTimeout(forceTimer);
+          activeChildren.delete(child);
+          resolveChild();
+        };
+        child.once('close', done);
+        child.once('error', done);
+        killTree(child, 'SIGTERM');
+      })));
       activeChildren.clear();
     },
   });

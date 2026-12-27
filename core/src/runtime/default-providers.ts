@@ -376,6 +376,9 @@ export function registerDefaultRuntimeServices(
     const activeExecHost = container.has(EXEC_HOST_SERVICE) ? container.resolve(EXEC_HOST_SERVICE) : resolvedExecHost;
     const lspSpawnProcess = async (spec: { readonly command: string; readonly args: readonly string[]; readonly cwd: string; readonly env?: Readonly<Record<string, string>> }) => {
       const host = await activeExecHost.getDefault();
+      // Keep the native stdio-client path for local hosts so Windows Job Objects
+      // and POSIX process-group cleanup remain intact.
+      if (host.info.kind === 'local') return undefined;
       if (!host.capabilities.capabilities.includes('lsp')) {
         throw new Error(`ExecHost "${host.info.handle}" does not advertise the "lsp" capability`);
       }

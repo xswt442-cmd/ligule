@@ -79,7 +79,9 @@ export interface ExecHostFsEdit {
 
 export interface ExecHostFsApi {
   read(path: string, policy: SandboxExecutionPolicy): Promise<string>;
+  readBytes?(path: string, policy: SandboxExecutionPolicy): Promise<Buffer>;
   write(path: string, content: string, policy: SandboxExecutionPolicy): Promise<void>;
+  writeBytes?(path: string, content: Buffer, policy: SandboxExecutionPolicy, options?: { readonly overwrite?: boolean }): Promise<void>;
   create(path: string, content: string, policy: SandboxExecutionPolicy): Promise<void>;
   edit(path: string, edit: ExecHostFsEdit, policy: SandboxExecutionPolicy): Promise<void>;
   delete(path: string, policy: SandboxExecutionPolicy): Promise<void>;

@@ -160,6 +160,7 @@ export function buildDockerRunArgs(
     readonly workdir?: string;
     readonly env?: Readonly<Record<string, string>>;
     readonly networkMode?: PermissionNetwork;
+    readonly interactiveStdin?: boolean;
   },
 ): string[] {
   const image = assertSafeDockerImage(config.image, config.handle);
@@ -171,7 +172,11 @@ export function buildDockerRunArgs(
   const networkMode: PermissionNetwork = options?.networkMode ?? config.network ?? 'disabled';
   const readOnlySuffix = policy.mode === 'read-only' ? ':ro' : '';
 
-  const args: string[] = ['run', '--rm', '--name', containerName, '-w', options?.workdir ?? '/workspace'];
+  const args: string[] = ['run', '--rm'];
+  if (options?.interactiveStdin === true) {
+    args.push('-i');
+  }
+  args.push('--name', containerName, '-w', options?.workdir ?? '/workspace');
   // Fail-closed: both `disabled` and unimplemented `policy` isolate container networking.
   if (networkMode !== 'unrestricted') {
     args.push('--network', 'none');
@@ -192,15 +197,24 @@ export function buildDockerRunArgs(
   return args;
 }
 
-function runDockerCommand(dockerExe: string, args: readonly string[], signal?: AbortSignal): Promise<ExecHostExecResult> {
+function runDockerCommand(
+  dockerExe: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+  stdin?: Buffer | string,
+): Promise<ExecHostExecResult> {
   if (signal?.aborted) {
     return Promise.resolve({ exitCode: null, stdout: '', stderr: '', outcome: 'cancelled' });
   }
   return new Promise<ExecHostExecResult>((resolvePromise, rejectPromise) => {
     const child = spawn(dockerExe, [...args], {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    if (stdin !== undefined && child.stdin !== null) {
+      child.stdin.on('error', () => { /* container may exit early; exit code surfaces the error */ });
+      child.stdin.end(stdin);
+    }
     let stdout = '';
     let stderr = '';
     let cancelled = false;
@@ -272,12 +286,18 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
     policy: SandboxExecutionPolicy,
     command: readonly string[],
     signal?: AbortSignal,
-    opts?: { readonly workdir?: string; readonly env?: Readonly<Record<string, string>>; readonly timeoutMs?: number },
+    opts?: {
+      readonly workdir?: string;
+      readonly env?: Readonly<Record<string, string>>;
+      readonly timeoutMs?: number;
+      readonly stdin?: Buffer | string;
+    },
   ): Promise<ExecHostExecResult> => {
     const containerName = `ligule-${randomUUID().slice(0, 12)}`;
     const args = buildDockerRunArgs(config, containerName, policy, command, undefined, {
       workdir: opts?.workdir,
       env: opts?.env,
+      interactiveStdin: opts?.stdin !== undefined,
     });
     activeContainers.add(containerName);
     const controller = new AbortController();
@@ -292,7 +312,7 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
         }, opts.timeoutMs)
       : undefined;
     try {
-      const res = await runDockerCommand(dockerExe, args, controller.signal);
+      const res = await runDockerCommand(dockerExe, args, controller.signal, opts?.stdin);
       if (timedOut || controller.signal.aborted) {
         return { exitCode: null, stdout: res.stdout, stderr: res.stderr, outcome: 'cancelled' };
       }
@@ -322,16 +342,58 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
       if (res.exitCode !== 0) throw new KernelError('exec_host_container_fs_failed', { detail: res.stderr.trim() });
       return res.stdout;
     },
+    async readBytes(path: string, policy: SandboxExecutionPolicy): Promise<Buffer> {
+      const containerName = `ligule-${randomUUID().slice(0, 12)}`;
+      const args = buildDockerRunArgs(config, containerName, policy, ['cat', '--', path]);
+      const chunks: Buffer[] = [];
+      let stderr = '';
+      const exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
+        const child = spawn(dockerExe, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        child.stdout.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+        child.on('error', rejectPromise);
+        child.on('close', resolvePromise);
+      });
+      if (exitCode !== 0) throw new KernelError('exec_host_container_fs_failed', { detail: stderr.trim() });
+      return Buffer.concat(chunks);
+    },
     async write(path: string, content: string, policy: SandboxExecutionPolicy): Promise<void> {
       assertWritable(policy, path);
-      const b64 = Buffer.from(content, 'utf8').toString('base64');
-      const res = await execInContainer(policy, ['node', '-e', `require('node:fs').writeFileSync(${JSON.stringify(path)}, Buffer.from('${b64}','base64'))`]);
+      const res = await execInContainer(
+        policy,
+        ['node', '-e', "const fs=require('node:fs');fs.writeFileSync(process.argv[1],fs.readFileSync(0));", '--', path],
+        undefined,
+        { stdin: Buffer.from(content, 'utf8') },
+      );
+      if (res.exitCode !== 0) throw new KernelError('exec_host_container_fs_failed', { detail: res.stderr.trim() });
+    },
+    async writeBytes(
+      path: string,
+      content: Buffer,
+      policy: SandboxExecutionPolicy,
+      options?: { readonly overwrite?: boolean },
+    ): Promise<void> {
+      assertWritable(policy, path);
+      const script = options?.overwrite === true
+        ? "const fs=require('node:fs');fs.writeFileSync(process.argv[1],fs.readFileSync(0));"
+        : "const fs=require('node:fs');fs.writeFileSync(process.argv[1],fs.readFileSync(0),{flag:'wx'});";
+      const res = await execInContainer(
+        policy,
+        ['node', '-e', script, '--', path],
+        undefined,
+        { stdin: content },
+      );
       if (res.exitCode !== 0) throw new KernelError('exec_host_container_fs_failed', { detail: res.stderr.trim() });
     },
     async create(path: string, content: string, policy: SandboxExecutionPolicy): Promise<void> {
       assertWritable(policy, path);
-      const b64 = Buffer.from(content, 'utf8').toString('base64');
-      const res = await execInContainer(policy, ['node', '-e', `require('node:fs').writeFileSync(${JSON.stringify(path)}, Buffer.from('${b64}','base64'), {flag:'wx'})`]);
+      const res = await execInContainer(
+        policy,
+        ['node', '-e', "const fs=require('node:fs');fs.writeFileSync(process.argv[1],fs.readFileSync(0),{flag:'wx'});", '--', path],
+        undefined,
+        { stdin: Buffer.from(content, 'utf8') },
+      );
       if (res.exitCode !== 0) throw new KernelError('exec_host_container_fs_failed', { detail: res.stderr.trim() });
     },
     async edit(path: string, edit: ExecHostFsEdit, policy: SandboxExecutionPolicy): Promise<void> {
@@ -395,7 +457,11 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
       const target = request.target ?? '.';
       const res = await execInContainer(
         request.policy,
-        ['rg', '--no-config', '--no-ignore', '--hidden', '--no-heading', '--with-filename', '--line-number', '--fixed-strings', '--', request.pattern, target],
+        [
+          'rg', '--no-config', '--no-ignore', '--hidden', '--no-heading', '--with-filename', '--line-number', '--fixed-strings',
+          ...(request.excludes ?? []).flatMap((name) => ['--glob', `!**/${name}`, '--glob', `!**/${name}/**`]),
+          '--', request.pattern, target,
+        ],
         request.signal,
       );
       if (res.exitCode !== 0 && res.exitCode !== 1) {
@@ -409,6 +475,7 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
       const args = buildDockerRunArgs(config, containerName, request.policy, [request.command, ...(request.args ?? [])], undefined, {
         workdir: request.cwd,
         env: request.env,
+        interactiveStdin: true,
       });
       activeContainers.add(containerName);
       const child = spawn(dockerExe, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -435,17 +502,21 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
     async copy(request: ExecHostCopyRequest): Promise<ExecHostCopyResult> {
       assertWritable(request.policy, request.destinationPath);
       const maxBytes = request.maxBytes ?? EXEC_HOST_DEFAULT_COPY_MAX_BYTES;
-      const content = await fsApi.read(request.sourcePath, request.policy);
-      const size = Buffer.byteLength(content, 'utf8');
-      if (size > maxBytes) {
-        throw new KernelError('exec_host_copy_too_large', { detail: `file size ${size} exceeds maxBytes ${maxBytes}` });
+      const copyScript = "const fs=require('node:fs');const[s,d,m,o]=process.argv.slice(1);const st=fs.statSync(s);if(!st.isFile()){console.error('NOT_FILE');process.exit(2);}if(st.size>Number(m)){console.error('TOO_LARGE:'+st.size);process.exit(3);}fs.copyFileSync(s,d,o==='1'?0:fs.constants.COPYFILE_EXCL);console.log(st.size);";
+      const res = await execInContainer(
+        request.policy,
+        ['node', '-e', copyScript, '--', request.sourcePath, request.destinationPath, String(maxBytes), request.overwrite === true ? '1' : '0'],
+      );
+      if (res.exitCode === 2) {
+        throw new KernelError('exec_host_copy_not_file', { detail: `${request.sourcePath} is not a regular file` });
       }
-      if (request.overwrite === true) {
-        await fsApi.write(request.destinationPath, content, request.policy);
-      } else {
-        await fsApi.create(request.destinationPath, content, request.policy);
+      if (res.exitCode === 3) {
+        throw new KernelError('exec_host_copy_too_large', { detail: `file size exceeds maxBytes ${maxBytes}` });
       }
-      return { bytesTransferred: size };
+      if (res.exitCode !== 0) {
+        throw new KernelError('exec_host_container_fs_failed', { detail: res.stderr.trim() });
+      }
+      return { bytesTransferred: Number(res.stdout.trim()) || 0 };
     },
     async dispose(): Promise<void> {
       const errors: unknown[] = [];

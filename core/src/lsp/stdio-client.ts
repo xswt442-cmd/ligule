@@ -121,7 +121,7 @@ export type LspProcessSpawner = (spec: {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string>>;
-}) => LspSpawnedProcess | Promise<LspSpawnedProcess>;
+}) => LspSpawnedProcess | undefined | Promise<LspSpawnedProcess | undefined>;
 
 export interface LspStdioClientOptions {
   readonly command: string;
@@ -165,54 +165,61 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
     ...(options.env ?? {}),
   };
 
-  let proc: LspSpawnedProcess;
+  let proc: LspSpawnedProcess | undefined;
   let winJob: OwnedProcessJob | undefined;
   const isPosix = process.platform !== 'win32';
-  const usingCustomSpawner = options.spawnProcess !== undefined;
+  let usingCustomSpawner = false;
 
   try {
     if (options.spawnProcess !== undefined) {
-      proc = await options.spawnProcess({
+      const custom = await options.spawnProcess({
         command: options.command,
         args: options.args,
         cwd: options.cwd,
         ...(options.env === undefined ? {} : { env: options.env }),
       });
-    } else if (isPosix) {
-      const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [POSIX_LAUNCHER_PATH, options.command, ...options.args], {
-        cwd: options.cwd,
-        env: spawnEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      proc = {
-        pid: child.pid,
-        stdin: child.stdin,
-        stdout: child.stdout,
-        stderr: child.stderr,
-        kill: (sig) => { child.kill(sig); },
-        onExit: (cb) => { child.once('exit', cb); },
-        onError: (cb) => { child.once('error', cb); },
-      };
-    } else {
-      winJob = await createOwnedProcessJob({ assignCurrentProcess: false });
-      const child: ChildProcessWithoutNullStreams = spawn(options.command, [...options.args], {
-        cwd: options.cwd,
-        env: spawnEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      if (child.pid !== undefined) {
-        winJob.assignPid(child.pid);
+      if (custom !== undefined) {
+        proc = custom;
+        usingCustomSpawner = true;
       }
-      proc = {
-        pid: child.pid,
-        stdin: child.stdin,
-        stdout: child.stdout,
-        stderr: child.stderr,
-        kill: (sig) => { child.kill(sig); },
-        onExit: (cb) => { child.once('exit', cb); },
-        onError: (cb) => { child.once('error', cb); },
-      };
+    }
+    if (proc === undefined) {
+      if (isPosix) {
+        const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [POSIX_LAUNCHER_PATH, options.command, ...options.args], {
+          cwd: options.cwd,
+          env: spawnEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        proc = {
+          pid: child.pid,
+          stdin: child.stdin,
+          stdout: child.stdout,
+          stderr: child.stderr,
+          kill: (sig) => { child.kill(sig); },
+          onExit: (cb) => { child.once('exit', cb); },
+          onError: (cb) => { child.once('error', cb); },
+        };
+      } else {
+        winJob = await createOwnedProcessJob({ assignCurrentProcess: false });
+        const child: ChildProcessWithoutNullStreams = spawn(options.command, [...options.args], {
+          cwd: options.cwd,
+          env: spawnEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        if (child.pid !== undefined) {
+          winJob.assignPid(child.pid);
+        }
+        proc = {
+          pid: child.pid,
+          stdin: child.stdin,
+          stdout: child.stdout,
+          stderr: child.stderr,
+          kill: (sig) => { child.kill(sig); },
+          onExit: (cb) => { child.once('exit', cb); },
+          onError: (cb) => { child.once('error', cb); },
+        };
+      }
     }
   } catch (error) {
     winJob?.close();
@@ -226,6 +233,7 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
   let closed = false;
   let exited = false;
   let posixGroupKilled = false;
+  let processTreeCleaned = false;
   let nextId = 1;
   let closePromise: Promise<void> | undefined;
   const pending = new Map<number, PendingRequest>();
@@ -235,7 +243,10 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
 
   const killProcessTree = (): void => {
     if (usingCustomSpawner) {
-      if (!exited) proc.kill('SIGKILL');
+      if (!processTreeCleaned) {
+        processTreeCleaned = true;
+        proc.kill('SIGKILL');
+      }
       return;
     }
     if (winJob !== undefined) {

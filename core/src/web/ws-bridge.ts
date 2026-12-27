@@ -15,6 +15,7 @@ const WS_OPCODE_BINARY = 0x2;
 const WS_OPCODE_CLOSE = 0x8;
 const WS_OPCODE_PING = 0x9;
 const WS_OPCODE_PONG = 0xA;
+const MAX_CONTINUATION_FRAMES = 256;
 
 export type WebClientKind = 'web';
 
@@ -90,6 +91,7 @@ export function upgradeToWebSocket(
   let fragmentedOpcode: number | null = null;
   let fragmentedChunks: Buffer[] = [];
   let fragmentedBytes = 0;
+  let fragmentedCount = 0;
 
   const closeSocket = (code = 1000, reason = ''): void => {
     if (isClosed) return;
@@ -229,18 +231,26 @@ export function upgradeToWebSocket(
           failClosed(1002, 'unexpected continuation frame');
           return;
         }
+        fragmentedCount += 1;
+        if (fragmentedCount > MAX_CONTINUATION_FRAMES) {
+          failClosed(1009, 'too many continuation frames');
+          return;
+        }
         fragmentedBytes += payload.byteLength;
         if (fragmentedBytes > WEB_WS_MAX_FRAME_BYTES) {
           failClosed(1009, 'fragmented message exceeds 128 KiB');
           return;
         }
-        fragmentedChunks.push(payload);
+        if (payload.byteLength > 0) {
+          fragmentedChunks.push(payload);
+        }
         if (fin) {
           const assembled = Buffer.concat(fragmentedChunks);
           const originalOpcode = fragmentedOpcode;
           fragmentedOpcode = null;
           fragmentedChunks = [];
           fragmentedBytes = 0;
+          fragmentedCount = 0;
           if (originalOpcode === WS_OPCODE_TEXT) dispatchText(assembled);
         }
         continue;
@@ -260,8 +270,9 @@ export function upgradeToWebSocket(
           dispatchText(payload);
         } else {
           fragmentedOpcode = opcode;
-          fragmentedChunks = [payload];
+          fragmentedChunks = payload.byteLength > 0 ? [payload] : [];
           fragmentedBytes = payload.byteLength;
+          fragmentedCount = 0;
         }
         continue;
       }

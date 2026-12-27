@@ -4,14 +4,15 @@
  * @experimental Introduced in v0.1.8; contract may evolve before v0.2.0.
  */
 import { KernelError } from '../errors.js';
-import type {
-  ExecHost,
-  ExecHostAuthResponse,
-  ExecHostCopyResult,
-  ExecHostHandle,
-  ExecHostInfo,
-  ExecHostRegistry,
-  SandboxExecutionPolicy,
+import {
+  EXEC_HOST_DEFAULT_COPY_MAX_BYTES,
+  type ExecHost,
+  type ExecHostAuthResponse,
+  type ExecHostCopyResult,
+  type ExecHostHandle,
+  type ExecHostInfo,
+  type ExecHostRegistry,
+  type SandboxExecutionPolicy,
 } from './types.js';
 
 export function createExecHostRegistry(initialHosts: readonly ExecHost[] = []): ExecHostRegistry {
@@ -76,11 +77,28 @@ export function createExecHostRegistry(initialHosts: readonly ExecHost[] = []): 
           ...(options.overwrite === undefined ? {} : { overwrite: options.overwrite }),
         });
       }
+      const maxBytes = options.maxBytes ?? EXEC_HOST_DEFAULT_COPY_MAX_BYTES;
+      const sourceInfo = await sourceHost.fs.stat(sourcePath, options.policy);
+      if (sourceInfo.size > maxBytes) {
+        throw new KernelError('exec_host_copy_too_large', {
+          detail: `file size ${sourceInfo.size} exceeds copy limit ${maxBytes}`,
+        });
+      }
+      if (sourceHost.fs.readBytes !== undefined && targetHost.fs.writeBytes !== undefined) {
+        const data = await sourceHost.fs.readBytes(sourcePath, options.policy);
+        if (data.byteLength > maxBytes) {
+          throw new KernelError('exec_host_copy_too_large', {
+            detail: `file size ${data.byteLength} exceeds copy limit ${maxBytes}`,
+          });
+        }
+        await targetHost.fs.writeBytes(destinationPath, data, options.policy, { overwrite: options.overwrite === true });
+        return { bytesTransferred: data.byteLength };
+      }
       const content = await sourceHost.fs.read(sourcePath, options.policy);
       const bytes = Buffer.byteLength(content, 'utf8');
-      if (options.maxBytes !== undefined && bytes > options.maxBytes) {
+      if (bytes > maxBytes) {
         throw new KernelError('exec_host_copy_too_large', {
-          detail: `file size ${bytes} exceeds copy limit ${options.maxBytes}`,
+          detail: `file size ${bytes} exceeds copy limit ${maxBytes}`,
         });
       }
       if (options.overwrite === true) {
