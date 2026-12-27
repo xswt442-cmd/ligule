@@ -23,6 +23,8 @@ import { memoryConfigOf } from '../memory/config.js';
 import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
+import { createDeferredToolState, createToolSearchPlugin } from '../tools/tool-search.js';
+import { toolsDeferThresholdOf } from '../config.js';
 import { codemodeConfigOf } from '../codemode/config.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
 import { managedProcessPlugin, createManagedProcessRegistry } from '../capability/managed-process.js';
@@ -80,6 +82,9 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
           config: codemodeConfigOf(config),
           sessionDirectory: directory,
         })]
+      : []),
+    ...(toolsDeferThresholdOf(config) > 0
+      ? [createToolSearchPlugin({ kernel, state: createDeferredToolState() })]
       : []),
     ...(interactive ? [createAskUserPlugin({ ask: async () => { throw new KernelError('settings_catalog_not_executable'); } })] : []),
     createSubagentPlugin({

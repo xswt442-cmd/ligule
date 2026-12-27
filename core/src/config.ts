@@ -183,6 +183,42 @@ export function createConfig(layers: unknown): ConfigSnapshot {
   if (isPlainObject(snapshot.codemode) && snapshot.codemode.enabled === true && !trustedCodemodeEnabled) {
     snapshot.codemode.enabled = false;
   }
+  if (isPlainObject(snapshot.tools) && snapshot.tools.deferThreshold !== undefined) {
+    const threshold = snapshot.tools.deferThreshold;
+    if (typeof threshold !== 'number' || !Number.isSafeInteger(threshold) || threshold < 0 || threshold > 500) {
+      throw new KernelError('tools_config_invalid', {
+        detail: 'tools.deferThreshold must be an integer between 0 and 500',
+      });
+    }
+  }
   deepFreeze(snapshot);
   return snapshot;
+}
+
+/**
+ * Default number of eligible tools above which deferred tool search activates.
+ *
+ * @experimental Introduced in v0.1.7; contract may evolve before v0.2.0.
+ */
+export const DEFAULT_TOOLS_DEFER_THRESHOLD = 16;
+
+/**
+ * Read `[tools].deferThreshold` from a merged `ConfigSnapshot` (`0` disables deferral).
+ *
+ * @experimental Introduced in v0.1.7; contract may evolve before v0.2.0.
+ */
+export function toolsDeferThresholdOf(config: Readonly<Record<string, unknown>>): number {
+  const tools = config.tools;
+  if (tools === undefined) return DEFAULT_TOOLS_DEFER_THRESHOLD;
+  if (!isPlainObject(tools)) {
+    throw new KernelError('tools_config_invalid', { detail: 'tools configuration must be a table' });
+  }
+  const value = tools.deferThreshold;
+  if (value === undefined) return DEFAULT_TOOLS_DEFER_THRESHOLD;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 500) {
+    throw new KernelError('tools_config_invalid', {
+      detail: 'tools.deferThreshold must be an integer between 0 and 500',
+    });
+  }
+  return value;
 }

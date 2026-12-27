@@ -19,6 +19,7 @@ import { createAskUserPlugin } from '../tools/ask-user.js';
 import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
+import { createToolSearchPlugin, type DeferredToolState } from '../tools/tool-search.js';
 import { codemodeConfigOf, type CodemodeConfig } from '../codemode/config.js';
 import type { MemoryConfig } from '../memory/config.js';
 import { workspaceIdentity } from '../kernel/workspace.js';
@@ -58,12 +59,14 @@ interface SessionPluginContext {
   readonly cacheHealth?: () => CacheHealthSummary;
   readonly memoryConfig?: MemoryConfig;
   readonly codemodeConfig?: CodemodeConfig;
+  readonly deferredTools?: DeferredToolState;
+  readonly deferThreshold?: number;
   currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, currentPermission,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, deferredTools, deferThreshold, currentPermission,
 }: SessionPluginContext) {
   const effectiveCodemodeConfig = codemodeConfig ?? codemodeConfigOf({});
   return loadAssembly(kernel, [
@@ -87,6 +90,9 @@ export function assembleSessionPlugins({
           config: effectiveCodemodeConfig,
           sessionDirectory: directory,
         })]
+      : []),
+    ...(deferredTools !== undefined && (deferThreshold ?? 0) > 0
+      ? [createToolSearchPlugin({ kernel, state: deferredTools, session })]
       : []),
     ...(memoryConfig?.enabled === true && sqlite !== undefined
       ? [createMemoryPlugin({

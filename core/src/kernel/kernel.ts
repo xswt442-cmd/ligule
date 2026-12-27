@@ -116,6 +116,13 @@ export interface KernelSession {
   header?(): Promise<{ readonly formatVersion?: number } | undefined>;
 }
 
+export interface KernelDeferralPolicy {
+  readonly threshold: () => number;
+  readonly isActivated: (name: string) => boolean;
+  readonly directTools: ReadonlySet<string>;
+  readonly searchToolName?: string;
+}
+
 export interface KernelOptions {
   readonly config?: ConfigSnapshot;
   readonly policy?: DecisionChain;
@@ -128,6 +135,7 @@ export interface KernelOptions {
   readonly extensionHooks?: () => ExtensionHookRegistry | undefined;
   readonly taskBudget?: () => TaskBudget | undefined;
   readonly execController?: () => ExecController | undefined;
+  readonly deferral?: KernelDeferralPolicy;
   /** Shared by Sessions that belong to the same Host; omitted Kernels get a private queue. */
   readonly fileWriteQueue?: FileWriteQueue;
   /** Shared by kernels rebuilt for one Host Session and trusted UI file saves. */
@@ -141,6 +149,7 @@ export interface Kernel {
   execution(name: string): 'parallel' | 'serial';
   register(tool: ToolDefinition): () => void;
   manifest(): ToolManifestEntry[];
+  searchable(): ToolManifestEntry[];
   catalog(): ToolCatalogEntry[];
   validateCall(name: string, args: unknown): { readonly code?: 'tool_not_found' | 'tool_args_invalid'; readonly detail?: string };
   restrict(names: readonly string[]): () => void;
@@ -230,6 +239,26 @@ export function createKernel(options: KernelOptions = {}): Kernel {
   const tools = new Map<string, RegisteredTool>();
   const policyOverrideForSession = options.policyOverrideForSession;
   const execControllerProvider = options.execController;
+  const deferral = options.deferral;
+  const searchToolName = deferral?.searchToolName ?? 'tool_search';
+
+  function eligibleTools(activePermission: PermissionContext): RegisteredTool[] {
+    return [...tools.values()]
+      .filter((tool) => !isDenied(tool.name) && permissionDenial(activePermission, tool.access) === undefined)
+      .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  }
+
+  function isDeferralActive(eligible: readonly RegisteredTool[]): boolean {
+    if (deferral === undefined) return false;
+    const threshold = deferral.threshold();
+    if (threshold <= 0) return false;
+    const nonSearchCount = eligible.filter((tool) => tool.name !== searchToolName).length;
+    return nonSearchCount > threshold;
+  }
+
+  function isDirectTool(tool: RegisteredTool): boolean {
+    return tool.disclosure || (deferral?.directTools.has(tool.name) ?? false) || tool.name === searchToolName;
+  }
   // 按工具名维护 Host 添加的拒绝规则；多次 `restrict()` 可以为同一工具添加多条规则。
   const restrictions: Set<string>[] = [];
 
@@ -387,16 +416,35 @@ export function createKernel(options: KernelOptions = {}): Kernel {
     },
 
     // 生成模型清单前移除被拒绝的工具，并复制参数模式，避免调用方修改 Kernel 保存的数据。
+    // 启用延迟加载且超出阈值时，核心/固定披露工具按字典序在前，已激活工具按字典序追加在后，以稳定 tools_hash。
     manifest() {
       const activePermission = currentPermission();
-      return [...tools.values()]
-        .filter((tool) => !isDenied(tool.name) && permissionDenial(activePermission, tool.access) === undefined)
-        .sort((left, right) => (left.name < right.name ? -1 : 1))
-        .map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          parameters: structuredClone(tool.parameters),
-        }));
+      const eligible = eligibleTools(activePermission);
+      if (!isDeferralActive(eligible)) {
+        return eligible
+          .filter((tool) => deferral === undefined || tool.name !== searchToolName)
+          .map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            parameters: structuredClone(tool.parameters),
+          }));
+      }
+      const direct = eligible.filter((tool) => isDirectTool(tool));
+      const activated = eligible.filter((tool) => !isDirectTool(tool) && deferral!.isActivated(tool.name));
+      return [...direct, ...activated].map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: structuredClone(tool.parameters),
+      }));
+    },
+
+    // Return all Mode- and Permission-eligible tools regardless of deferral state for `tool_search`.
+    searchable() {
+      return eligibleTools(currentPermission()).map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: structuredClone(tool.parameters),
+      }));
     },
 
     // Settings can inspect registered capabilities without exposing schemas or changing the model-visible manifest.
@@ -465,6 +513,16 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       if (isDenied(name)) {
         await record(entry, refusalOf('tool_denied', 'the tool is restricted for this run'));
         throw new KernelError('tool_denied');
+      }
+      const activePermissionForDeferral = currentPermission();
+      const eligibleForDeferral = deferral === undefined ? undefined : eligibleTools(activePermissionForDeferral);
+      if (eligibleForDeferral !== undefined
+        && isDeferralActive(eligibleForDeferral)
+        && !isDirectTool(tool)
+        && !deferral!.isActivated(name)) {
+        return await fail(entry, new KernelError('tool_not_loaded', {
+          detail: `tool "${name}" is deferred; call tool_search to load it first`,
+        }));
       }
       // 先校验参数再运行权限判定。格式错误的调用无法成功，不能要求用户审批，也不应增加拒绝计数。
       const violations = validateArgs(tool.parameters, args);

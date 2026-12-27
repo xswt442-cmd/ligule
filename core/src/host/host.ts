@@ -17,6 +17,8 @@ import {
   mountMemoryIndexFragment,
 } from '../memory/index.js';
 import { codemodeConfigOf } from '../codemode/config.js';
+import { CORE_DIRECT_TOOLS, createDeferredToolState } from '../tools/tool-search.js';
+import { toolsDeferThresholdOf } from '../config.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
 import {
@@ -1714,6 +1716,8 @@ export function createHost({
     });
     await finiteCommands.accountDirectory(directory);
     const existingEvents = await session.read();
+    const deferredTools = createDeferredToolState();
+    deferredTools.hydrateFromEvents(existingEvents);
     const existingOperation = existingEvents.find((event) => event.kind === 'operationStarted');
     await finiteCommands.restoreSession({
       sessionId: id,
@@ -2148,6 +2152,11 @@ export function createHost({
       extensionHooks: () => extensionHookRegistry,
       taskBudget: () => state.taskBudget,
       execController: () => createFiniteCommandController(id, state.session, env.projectRoot),
+      deferral: {
+        threshold: () => toolsDeferThresholdOf(env.config),
+        isActivated: (name) => deferredTools.isActivated(name),
+        directTools: CORE_DIRECT_TOOLS,
+      },
     });
     cleanup.push(() => managedProcesses.close());
     if (!recover && initial?.policy !== undefined) await appendPolicyState(session, chain, initial.policy);
@@ -2366,6 +2375,8 @@ export function createHost({
       ...(sqlite === undefined ? {} : { sqlite }),
       memoryConfig: memoryConfigOf(env.config),
       codemodeConfig: codemodeConfigOf(env.config),
+      deferredTools,
+      deferThreshold: toolsDeferThresholdOf(env.config),
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,
