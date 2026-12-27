@@ -16,6 +16,7 @@ import {
   memoryConfigOf,
   mountMemoryIndexFragment,
 } from '../memory/index.js';
+import { codemodeConfigOf } from '../codemode/config.js';
 import { createTaskBudget, type TaskBudget, type TaskWork } from '../kernel/task-budget.js';
 import { currentKernelExecutionContext, withKernelExecutionContext, withoutKernelExecutionContext } from '../kernel/execution-context.js';
 import {
@@ -2364,6 +2365,7 @@ export function createHost({
       compaction: () => state.compaction ?? null,
       ...(sqlite === undefined ? {} : { sqlite }),
       memoryConfig: memoryConfigOf(env.config),
+      codemodeConfig: codemodeConfigOf(env.config),
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,

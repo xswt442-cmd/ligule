@@ -300,6 +300,16 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
         ...(parentCallId === undefined ? {} : { parentCallId }),
         ...(parentRunId === undefined ? {} : { parentRunId }),
         ...(parentExecutionId === undefined ? {} : { parentExecutionId }),
+        ...(durableTurn === undefined ? {} : {
+          onBeforeChildExecute: (childToolName: string, childCallId: string) => {
+            const childReadOnly = kernel.readOnly().includes(childToolName);
+            durableTurn.recordToolBatchStart(
+              [childCallId],
+              childReadOnly ? 'pure' : 'external_side_effect',
+              { [childCallId]: childToolName },
+            );
+          },
+        }),
         scope: { active: true },
       };
       const runKernelCall = async () => {

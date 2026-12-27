@@ -18,6 +18,8 @@ import { isRecord } from '../shared/guards.js';
 import { createAskUserPlugin } from '../tools/ask-user.js';
 import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
+import { createCodeModePlugin } from '../tools/code-mode.js';
+import { codemodeConfigOf, type CodemodeConfig } from '../codemode/config.js';
 import type { MemoryConfig } from '../memory/config.js';
 import { workspaceIdentity } from '../kernel/workspace.js';
 import { createPresentPlugin } from '../tools/present.js';
@@ -55,13 +57,15 @@ interface SessionPluginContext {
   readonly sqlite?: SqliteDatabase;
   readonly cacheHealth?: () => CacheHealthSummary;
   readonly memoryConfig?: MemoryConfig;
+  readonly codemodeConfig?: CodemodeConfig;
   currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, currentPermission,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, currentPermission,
 }: SessionPluginContext) {
+  const effectiveCodemodeConfig = codemodeConfig ?? codemodeConfigOf({});
   return loadAssembly(kernel, [
     ...base, mcp, createTodoWritePlugin({ session }),
     createReadImagePlugin({ media, supportsImages }), createReadDocumentPlugin({ media, supportsImages }),
@@ -77,6 +81,13 @@ export function assembleSessionPlugins({
       ...(sqlite === undefined ? {} : { sqlite }),
       ...(cacheHealth === undefined ? {} : { cacheHealth }),
     }),
+    ...(effectiveCodemodeConfig.enabled
+      ? [createCodeModePlugin({
+          kernel,
+          config: effectiveCodemodeConfig,
+          sessionDirectory: directory,
+        })]
+      : []),
     ...(memoryConfig?.enabled === true && sqlite !== undefined
       ? [createMemoryPlugin({
           config: memoryConfig,

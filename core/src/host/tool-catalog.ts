@@ -22,6 +22,8 @@ import { workspaceIdentity } from '../kernel/workspace.js';
 import { memoryConfigOf } from '../memory/config.js';
 import { createCompactPlugin } from '../tools/compact.js';
 import { createMemoryPlugin } from '../tools/memory.js';
+import { createCodeModePlugin } from '../tools/code-mode.js';
+import { codemodeConfigOf } from '../codemode/config.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
 import { managedProcessPlugin, createManagedProcessRegistry } from '../capability/managed-process.js';
 import type { HostProvider } from './provider.js';
@@ -70,6 +72,13 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
           config: memoryConfigOf(config),
           workspaceIdentity: workspaceIdentity(directory),
           currentPermission: () => DEFAULT_PERMISSION_CONTEXT,
+        })]
+      : []),
+    ...(codemodeConfigOf(config).enabled
+      ? [createCodeModePlugin({
+          kernel,
+          config: codemodeConfigOf(config),
+          sessionDirectory: directory,
         })]
       : []),
     ...(interactive ? [createAskUserPlugin({ ask: async () => { throw new KernelError('settings_catalog_not_executable'); } })] : []),

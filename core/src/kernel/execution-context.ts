@@ -17,6 +17,7 @@ export interface KernelExecutionContext {
   readonly parentExecutionId?: string;
   readonly extensionHookPhase?: 'prepareRequest' | 'beforeTool' | 'afterTool' | 'completeRun';
   readonly extensionRequest?: (tool: string, args?: unknown) => Promise<unknown>;
+  readonly onBeforeChildExecute?: (toolName: string, callId: string) => void | Promise<void>;
   readonly scope: KernelExecutionScope;
 }
 
