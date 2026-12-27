@@ -191,7 +191,14 @@ export function createConfig(layers: unknown): ConfigSnapshot {
       });
     }
   }
-  // 不可信的项目配置层禁止隐式声明可执行 LSP 命令或参数。
+  // 不可信的项目配置层禁止隐式声明可执行 LSP 命令或参数，也不能把可信层禁用的 `[lsp].enabled` 重新开启。
+  let trustedLspEnabled = true;
+  for (const name of ['defaults', 'user', 'cli'] as const) {
+    const layer = layers[name];
+    if (isPlainObject(layer) && isPlainObject(layer.lsp) && typeof layer.lsp.enabled === 'boolean') {
+      trustedLspEnabled = layer.lsp.enabled;
+    }
+  }
   for (const name of ['project', 'local'] as const) {
     const layer = layers[name];
     if (!isPlainObject(layer) || !isPlainObject(layer.lsp)) continue;
@@ -201,12 +208,15 @@ export function createConfig(layers: unknown): ConfigSnapshot {
       });
     }
   }
+  if (isPlainObject(snapshot.lsp) && snapshot.lsp.enabled === true && !trustedLspEnabled) {
+    snapshot.lsp.enabled = false;
+  }
   deepFreeze(snapshot);
   return snapshot;
 }
 
 /**
- * Default number of eligible tools above which deferred tool search activates.
+ * Default number of deferrable tools (e.g. MCP and custom tools) above which deferred tool search activates.
  *
  * @experimental Introduced in v0.1.7; contract may evolve before v0.2.0.
  */

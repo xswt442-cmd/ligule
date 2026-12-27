@@ -177,6 +177,7 @@ type OperationTerminalState = 'exited' | 'failed' | 'cancelled' | 'unknown';
 interface HostSessionRetirement {
   managedProcessesClosed: boolean;
   finiteCommandsClosed: boolean;
+  lspClosed: boolean;
   mcpClosed: boolean;
   extensionsDisposed: boolean;
   assemblyDisposed: boolean;
@@ -1370,6 +1371,7 @@ export function createHost({
       progress = {
         managedProcessesClosed: false,
         finiteCommandsClosed: false,
+        lspClosed: false,
         mcpClosed: false,
         extensionsDisposed: false,
         assemblyDisposed: false,
@@ -1393,6 +1395,13 @@ export function createHost({
         ['mcpClosed', async () => { await state.mcp.close(); await state.browser.closeSession(state.id); }],
         ['extensionsDisposed', () => state.extensions.dispose()],
         ['assemblyDisposed', async () => { try { await state.subagents.close(); } finally { await state.assembly.dispose(); } }],
+        ['lspClosed', async () => {
+          const identity = workspaceIdentity(state.environment.projectRoot);
+          const hasOtherOpenSession = [...sessions.values()].some((other) => other !== state && workspaceIdentity(other.environment.projectRoot) === identity);
+          if (!hasOtherOpenSession) {
+            await lspService.closeWorkspace(state.environment.projectRoot);
+          }
+        }],
         ['providersClosed', () => {
           subagentHistoryBySession.delete(state.id);
           for (const closeRole of [...(roleClosersBySession.get(state) ?? [])]) closeRole();
@@ -2161,7 +2170,7 @@ export function createHost({
         if (!lspService.enabled || !currentLspConfig.enabled) return undefined;
         return (input) => collectPostEditDiagnostics(lspService, {
           ...input,
-          timeoutMs: currentLspConfig.postEditDiagnosticsTimeoutMs,
+          timeoutMs: currentLspConfig.postEditTimeoutMs,
           maxItems: currentLspConfig.maxDiagnosticsPerFile,
         });
       },
@@ -3111,7 +3120,20 @@ export function createHost({
         operation.running?.abort(new KernelError('operation_source_permission_changed'));
       }
       await processOwnership.stopAfterPermissionChange(state, derivedOperations.map((operation) => operation.id));
-      if (permissionDenial(next, 'external') !== undefined) await revokeSessionMcp(state, BROWSER_SERVER);
+      if (permissionDenial(next, 'external') !== undefined) {
+        await revokeSessionMcp(state, BROWSER_SERVER);
+      }
+      if (permissionDenial(next, 'read') !== undefined || permissionDenial(next, 'external') !== undefined) {
+        const identity = workspaceIdentity(state.environment.projectRoot);
+        const hasOtherPermitted = [...sessions.values()].some((other) =>
+          other !== state
+          && workspaceIdentity(other.environment.projectRoot) === identity
+          && permissionDenial(other.permission, 'read') === undefined
+          && permissionDenial(other.permission, 'external') === undefined);
+        if (!hasOtherPermitted) {
+          await lspService.closeWorkspace(state.environment.projectRoot);
+        }
+      }
       return { sessionId: state.id, permission: sessionPermissionView(state, mayChangePermission(bridge)), applies: 'now' };
     } finally {
       if (sessions.get(state.id) === state) state.permissionChanging = false;
@@ -3318,7 +3340,10 @@ export function createHost({
             state.permission = sandboxService.createPermissionContext(state.permission.profile, state.permission.network, state.permission.capabilities,
               permissionOptionsOf(state.permission, state.permission.partialWorkspaceWriteConfirmed, message.params.trusted));
           }
-          if (!message.params.trusted) await processOwnership.stopAfterTrustChange(identity, affectedSessions);
+          if (!message.params.trusted) {
+            await processOwnership.stopAfterTrustChange(identity, affectedSessions);
+            await lspService.closeWorkspace(environment.projectRoot);
+          }
           return { projectRoot: environment.projectRoot, trusted: message.params.trusted };
         }
         case 'session.create':
@@ -4305,7 +4330,17 @@ export function createHost({
         }
         try { await finiteCommands.close(); }
         catch (error) { failures.push(error); }
-        try { await lspService.close(); }
+        try {
+          if (externalRuntime !== undefined) {
+            const roots = new Set<string>([defaultEnvironment.projectRoot]);
+            for (const env of environments.values()) roots.add(env.projectRoot);
+            for (const root of roots) {
+              await lspService.closeWorkspace(root);
+            }
+          } else {
+            await lspService.close();
+          }
+        }
         catch (error) { failures.push(error); }
         finiteCheckContexts.clear();
         sessions.clear();

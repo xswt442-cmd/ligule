@@ -13,6 +13,49 @@ export function marker(detail: string): string {
   return `\n[${detail}]`;
 }
 
+export function truncateUtf8(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { text, truncated: false };
+  }
+  const suffix = '\n...[truncated]';
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  let sliced = Buffer.from(text, 'utf8').subarray(0, budget).toString('utf8');
+  while (Buffer.byteLength(sliced, 'utf8') > budget) {
+    sliced = sliced.slice(0, -1);
+  }
+  return { text: `${sliced}${suffix}`, truncated: true };
+}
+
+export function formatPostEditDiagnosticsText(diagnostics: {
+  readonly status: 'clean' | 'ok' | 'unavailable';
+  readonly reason?: string;
+  readonly total: number;
+  readonly shown: number;
+  readonly truncated: boolean;
+  readonly items: readonly {
+    readonly severity: string;
+    readonly line: number;
+    readonly column: number;
+    readonly message: string;
+    readonly code?: string | number;
+  }[];
+}): string {
+  if (diagnostics.status === 'unavailable') {
+    return `\nDiagnostics unavailable (${diagnostics.reason ?? 'unknown'}).`;
+  }
+  if (diagnostics.items.length === 0) {
+    return '\nDiagnostics: clean (0 issues).';
+  }
+  const header = diagnostics.truncated
+    ? `\nDiagnostics (${diagnostics.shown} of ${diagnostics.total} shown, truncated):`
+    : `\nDiagnostics (${diagnostics.total}):`;
+  const lines = diagnostics.items.map((item) => {
+    const codePart = item.code === undefined ? '' : ` [${item.code}]`;
+    return `- ${item.severity}${codePart} line ${item.line}, col ${item.column}: ${item.message}`;
+  });
+  return `${header}\n${lines.join('\n')}`;
+}
+
 // 深度优先遍历边界内的文件，并返回相对路径和正斜杠分隔符。
 // 目录路径排序时补上尾斜杠，使文件和子目录按路径字典序交错排列。
 // 稳定顺序也确保结果截断时每次保留相同文件。

@@ -9,7 +9,7 @@ import { assertNoLegacyTrashConfig, boundaryOf, workingDirectoryOf } from '../ca
 import { relativePathWithin, resolveWithin } from '../capability/paths.js';
 import { resolveRecycler } from '../capability/recycle.js';
 import { versionOf } from '../kernel/observe.js';
-import { errorCode, errorMessage } from './common.js';
+import { errorCode, errorMessage, formatPostEditDiagnosticsText } from './common.js';
 import { recordFileChange } from './record-file-change.js';
 
 interface CreateArguments { path: string; content: string }
@@ -42,23 +42,6 @@ type WriteToolContext = Pick<ToolContext, 'config' | 'observations' | 'signal' |
   readonly fileChanges?: ToolContext['fileChanges'];
 };
 
-function formatPostEditDiagnostics(diagnostics: NonNullable<Awaited<ReturnType<NonNullable<ToolContext['postEditDiagnostics']>>>>): string {
-  if (diagnostics.status === 'unavailable') {
-    return `\nDiagnostics unavailable (${diagnostics.reason ?? 'unknown'}).`;
-  }
-  if (diagnostics.items.length === 0) {
-    return '\nDiagnostics: clean (0 issues).';
-  }
-  const header = diagnostics.truncated
-    ? `\nDiagnostics (${diagnostics.shown} of ${diagnostics.total} shown, truncated):`
-    : `\nDiagnostics (${diagnostics.total}):`;
-  const lines = diagnostics.items.map((item) => {
-    const codePart = item.code === undefined ? '' : ` [${item.code}]`;
-    return `- ${item.severity}${codePart} line ${item.line}, col ${item.column}: ${item.message}`;
-  });
-  return `${header}\n${lines.join('\n')}`;
-}
-
 async function attachPostEditDiagnostics(
   base: { text: string },
   config: ToolContext['config'],
@@ -76,7 +59,7 @@ async function attachPostEditDiagnostics(
   });
   if (diagnostics === undefined) return base;
   return {
-    text: `${base.text}${formatPostEditDiagnostics(diagnostics)}`,
+    text: `${base.text}${formatPostEditDiagnosticsText(diagnostics)}`,
     diagnostics,
   };
 }

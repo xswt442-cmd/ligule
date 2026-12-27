@@ -93,9 +93,12 @@ export function assembleSessionPlugins({
           kernel,
           config: effectiveCodemodeConfig,
           sessionDirectory: directory,
+          sessionId: id,
+          media,
+          supportsImages,
         })]
       : []),
-    ...(lspService !== undefined && lspService.enabled
+    ...(lspService !== undefined && lspService.enabled && (lspConfig?.enabled ?? true)
       ? [createLspPlugin({ lspService, ...(lspConfig === undefined ? {} : { lspConfig }) })]
       : []),
     ...(deferredTools !== undefined && (deferThreshold ?? 0) > 0

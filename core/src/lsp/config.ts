@@ -51,7 +51,7 @@ export const DEFAULT_LSP_CONFIG: LspConfig = Object.freeze({
   initTimeoutMs: 15_000,
   idleTimeoutMs: 300_000,
   maxDiagnosticsPerFile: 20,
-  postEditDiagnosticsTimeoutMs: 2_000,
+  postEditTimeoutMs: 2_000,
   servers: DEFAULT_LSP_SERVERS,
 });
 
@@ -61,7 +61,7 @@ const LSP_FIELDS = new Set([
   'initTimeoutMs',
   'idleTimeoutMs',
   'maxDiagnosticsPerFile',
-  'postEditDiagnosticsTimeoutMs',
+  'postEditTimeoutMs',
   'servers',
 ]);
 
@@ -164,9 +164,9 @@ export function parseLspConfig(value: unknown): LspConfig {
   const maxDiagnosticsPerFile = value.maxDiagnosticsPerFile === undefined
     ? DEFAULT_LSP_CONFIG.maxDiagnosticsPerFile
     : intInRange(value.maxDiagnosticsPerFile, 'maxDiagnosticsPerFile', 1, 200);
-  const postEditDiagnosticsTimeoutMs = value.postEditDiagnosticsTimeoutMs === undefined
-    ? DEFAULT_LSP_CONFIG.postEditDiagnosticsTimeoutMs
-    : intInRange(value.postEditDiagnosticsTimeoutMs, 'postEditDiagnosticsTimeoutMs', 100, 30_000);
+  const postEditTimeoutMs = value.postEditTimeoutMs === undefined
+    ? DEFAULT_LSP_CONFIG.postEditTimeoutMs
+    : intInRange(value.postEditTimeoutMs, 'postEditTimeoutMs', 100, 30_000);
 
   let servers: readonly LspServerConfig[] = DEFAULT_LSP_SERVERS;
   if (value.servers !== undefined) {
@@ -188,7 +188,7 @@ export function parseLspConfig(value: unknown): LspConfig {
     initTimeoutMs,
     idleTimeoutMs,
     maxDiagnosticsPerFile,
-    postEditDiagnosticsTimeoutMs,
+    postEditTimeoutMs,
     servers,
   });
 }

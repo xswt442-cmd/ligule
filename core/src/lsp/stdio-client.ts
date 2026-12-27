@@ -385,8 +385,11 @@ export async function createLspStdioClient(options: LspStdioClientOptions): Prom
         try {
           await request('shutdown', null, { timeoutMs: SHUTDOWN_GRACE_MS });
           notify('exit');
-        } catch {
-          // Server may already be wedged or dead; proceed to forceful process-tree termination.
+        } catch (error) {
+          const code = error instanceof KernelError ? error.code : undefined;
+          if (code !== 'lsp_request_timeout' && code !== 'lsp_client_closed' && code !== 'lsp_server_exited') {
+            process.stderr.write(`lsp shutdown warning: ${error instanceof Error ? error.message : String(error)}\n`);
+          }
         }
       }
       closed = true;

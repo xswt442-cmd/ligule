@@ -86,7 +86,7 @@ export interface LspConfig {
   readonly initTimeoutMs: number;
   readonly idleTimeoutMs: number;
   readonly maxDiagnosticsPerFile: number;
-  readonly postEditDiagnosticsTimeoutMs: number;
+  readonly postEditTimeoutMs: number;
   readonly servers: readonly LspServerConfig[];
 }
 

@@ -11,6 +11,7 @@ import type { Kernel, PostEditDiagnosticsResult, ToolContext, ToolDefinition } f
 import { resultLimit } from '../kernel/result.js';
 import { boundaryOf, workingDirectoryOf } from '../capability/limits.js';
 import { DEFAULT_LSP_CONFIG } from '../lsp/config.js';
+import { truncateUtf8 as truncateUtf8WithMeta } from './common.js';
 import type {
   LspConfig,
   LspDiagnostic,
@@ -38,16 +39,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function truncateUtf8(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  const suffix = '\n...[truncated]';
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
-  let sliced = Buffer.from(text, 'utf8').subarray(0, budget).toString('utf8');
-  while (Buffer.byteLength(sliced, 'utf8') > budget) {
-    sliced = sliced.slice(0, -1);
-  }
-  return `${sliced}${suffix}`;
-}
+const truncateUtf8 = (text: string, maxBytes: number): string => truncateUtf8WithMeta(text, maxBytes).text;
 
 function requirePositiveInt(value: unknown, field: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
@@ -93,28 +85,6 @@ function formatDiagnosticItem(item: LspDiagnostic): {
 }
 
 /**
- * Format post-edit diagnostics into a compact human/model-readable text block.
- *
- * @experimental
- */
-export function formatPostEditDiagnosticsText(diagnostics: PostEditDiagnosticsResult): string {
-  if (diagnostics.status === 'unavailable') {
-    return `\nDiagnostics unavailable (${diagnostics.reason ?? 'unknown'}).`;
-  }
-  if (diagnostics.items.length === 0) {
-    return '\nDiagnostics: clean (0 issues).';
-  }
-  const header = diagnostics.truncated
-    ? `\nDiagnostics (${diagnostics.shown} of ${diagnostics.total} shown, truncated):`
-    : `\nDiagnostics (${diagnostics.total}):`;
-  const lines = diagnostics.items.map((item) => {
-    const codePart = item.code === undefined ? '' : ` [${item.code}]`;
-    return `- ${item.severity}${codePart} line ${item.line}, col ${item.column}: ${item.message}`;
-  });
-  return `${header}\n${lines.join('\n')}`;
-}
-
-/**
  * Collect bounded incremental diagnostics ONLY if an LSP server for this file
  * is already running in the workspace (never cold-starts on `edit`/`write`).
  * Never throws or rolls back a successful file edit.
@@ -139,7 +109,7 @@ export async function collectPostEditDiagnostics(
   }
 
   const maxItems = input.maxItems ?? DEFAULT_LSP_CONFIG.maxDiagnosticsPerFile;
-  const timeoutMs = input.timeoutMs ?? DEFAULT_LSP_CONFIG.postEditDiagnosticsTimeoutMs;
+  const timeoutMs = input.timeoutMs ?? DEFAULT_LSP_CONFIG.postEditTimeoutMs;
 
   try {
     const synced = await lspService.syncFile({
@@ -270,7 +240,7 @@ export function createLspTool(deps: LspToolDeps): ToolDefinition {
           workspaceRoot,
           boundary,
           waitForUpdateAfterVersion: synced.version,
-          timeoutMs: lspConfig.postEditDiagnosticsTimeoutMs,
+          timeoutMs: lspConfig.postEditTimeoutMs,
           maxItems: Math.max(lspConfig.maxDiagnosticsPerFile, 200),
           signal: context.signal,
         });

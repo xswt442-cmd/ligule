@@ -3,6 +3,7 @@
  *
  * @experimental Introduced in v0.1.7; contract may evolve before v0.2.0.
  */
+import { realpathSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,6 +31,7 @@ import type {
 export interface LspServiceOptions {
   readonly config?: LspConfig;
   readonly isTrusted?: (workspaceRoot: string) => Promise<boolean>;
+  readonly onError?: (error: Error) => void;
 }
 
 interface DiagnosticsWaiter {
@@ -144,8 +146,8 @@ async function normalizeLocationList(
     } catch {
       continue;
     }
-    // Drop locations outside boundary/workspaceRoot to prevent symlink escape.
-    if (!isWithin(realBoundary, targetPath) && !isWithin(realWorkspaceRoot, targetPath)) {
+    // Drop locations outside boundary to prevent symlink/narrow-boundary escape.
+    if (!isWithin(realBoundary, targetPath)) {
       continue;
     }
     locations.push({
@@ -181,7 +183,9 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
     entry.idleTimer = setTimeout(() => {
       if (servers.get(entry.key) === entry) {
         servers.delete(entry.key);
-        void entry.client.close();
+        entry.client.close().catch((error: unknown) => {
+          options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        });
       }
     }, config.idleTimeoutMs);
     entry.idleTimer.unref?.();
@@ -470,16 +474,19 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
     hasActiveSession(workspaceRoot: string, filePath: string): boolean {
       const matched = matchLspServer(filePath, config.servers);
       if (matched === undefined) return false;
-      const normalized = process.platform === 'win32' ? resolve(workspaceRoot).toLowerCase() : resolve(workspaceRoot);
-      const entry = servers.get(`${normalized}\0${matched.languageId}`);
-      if (entry !== undefined && entry.client.alive) return true;
-      for (const candidate of servers.values()) {
-        const candidateRoot = process.platform === 'win32' ? candidate.realWorkspaceRoot.toLowerCase() : candidate.realWorkspaceRoot;
-        if (candidate.languageId === matched.languageId && candidate.client.alive && candidateRoot === normalized) {
-          return true;
+      let resolvedRoot: string;
+      try {
+        resolvedRoot = realpathSync(resolve(workspaceRoot));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          resolvedRoot = resolve(workspaceRoot);
+        } else {
+          throw error;
         }
       }
-      return false;
+      const normalized = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+      const entry = servers.get(`${normalized}\0${matched.languageId}`);
+      return entry !== undefined && entry.client.alive;
     },
 
     async getDiagnostics(filePath: string, diagOptions: LspDiagnosticsOptions = {}): Promise<LspDiagnosticsResult> {
@@ -521,22 +528,24 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
       if (targetVersion !== undefined) {
         const existing = server.diagnostics.get(uri);
         if (existing === undefined || existing.version < targetVersion) {
-          const timeoutMs = diagOptions.timeoutMs ?? config.postEditDiagnosticsTimeoutMs;
+          const timeoutMs = diagOptions.timeoutMs ?? config.postEditTimeoutMs;
           const gotUpdate = await new Promise<boolean>((resolveWait) => {
             let settled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
             const waiter: DiagnosticsWaiter = {
               targetVersion,
               resolve: () => {
                 if (settled) return;
                 settled = true;
-                clearTimeout(timer);
+                if (timer !== undefined) clearTimeout(timer);
                 diagOptions.signal?.removeEventListener('abort', onAbort);
                 resolveWait(true);
               },
             };
-            const timer = setTimeout(() => {
+            const removeWaiter = (): void => {
               if (settled) return;
               settled = true;
+              if (timer !== undefined) clearTimeout(timer);
               diagOptions.signal?.removeEventListener('abort', onAbort);
               const list = server.waiters.get(uri);
               if (list !== undefined) {
@@ -545,20 +554,10 @@ export function createLspService(options: LspServiceOptions = {}): LspService {
                 else server.waiters.set(uri, next);
               }
               resolveWait(false);
-            }, timeoutMs);
-            timer.unref?.();
-            const onAbort = (): void => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              const list = server.waiters.get(uri);
-              if (list !== undefined) {
-                const next = list.filter((w) => w !== waiter);
-                if (next.length === 0) server.waiters.delete(uri);
-                else server.waiters.set(uri, next);
-              }
-              resolveWait(false);
             };
+            const onAbort = (): void => removeWaiter();
+            timer = setTimeout(removeWaiter, timeoutMs);
+            timer.unref?.();
             diagOptions.signal?.addEventListener('abort', onAbort, { once: true });
             const list = server.waiters.get(uri) ?? [];
             list.push(waiter);

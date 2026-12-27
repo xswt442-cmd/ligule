@@ -840,9 +840,12 @@ const { session, acceptance, steering } = beginChildRun({
                     kernel: child,
                     config: codemodeConfigOf(deps.config),
                     sessionDirectory: session.directory,
+                    sessionId: id,
+                    media,
+                    supportsImages: () => provider.imageInput === true,
                   })]
                   : []),
-                ...(parentTools.has('lsp') && deps.lspService !== undefined && deps.lspService.enabled
+                ...(parentTools.has('lsp') && deps.lspService !== undefined && deps.lspService.enabled && lspConfigOf(deps.config).enabled
                   ? [createLspPlugin({ lspService: deps.lspService, lspConfig: lspConfigOf(deps.config) })]
                   : []),
                 ...(deps.customToolPlugin === undefined ? [] : [deps.customToolPlugin]),
