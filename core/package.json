@@ -68,6 +68,7 @@
     "dist",
     "modes",
     "agents",
+    "prompts",
     "README.md",
     "LICENSE"
   ],

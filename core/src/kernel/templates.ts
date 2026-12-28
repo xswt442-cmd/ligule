@@ -4,7 +4,8 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { CONFIG_DIRECTORY, dataRoot } from './config-file.js';
 import { splitFrontmatter } from './frontmatter.js';
@@ -29,7 +30,7 @@ export interface TemplateEntry {
   description: string;
   hint: string | undefined;
   file: string;
-  layer: 'project' | 'user';
+  layer: 'project' | 'user' | 'shipped';
 }
 
 export interface TemplateDiagnostic {
@@ -50,12 +51,15 @@ export interface ExpandedTemplate {
   digest: string;
 }
 
-// 加载顺序与模式文件一致：项目模板优先于用户模板。
+// 加载顺序与模式文件一致：项目模板优先于用户模板，随包模板兜底。
+const SHIPPED_PROMPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', PROMPTS_DIRECTORY);
+
 export function templateDirectories(projectRoot: string, userHome = homedir()): { layer: TemplateEntry['layer']; directory: string }[] {
   if (typeof projectRoot !== 'string' || projectRoot === '') throw new KernelError('template_project_root_required');
   return [
     { layer: 'project', directory: join(projectRoot, CONFIG_DIRECTORY, PROMPTS_DIRECTORY) },
     { layer: 'user', directory: join(dataRoot(userHome), PROMPTS_DIRECTORY) },
+    { layer: 'shipped', directory: SHIPPED_PROMPTS_DIR },
   ];
 }
 
