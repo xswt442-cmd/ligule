@@ -7,7 +7,7 @@ export const DEFAULT_GIT_MAX_OUTPUT_BYTES = 1024 * 1024;
 export const DEFAULT_GIT_MAX_ERROR_BYTES = 16 * 1024;
 
 const WINDOWS_ENVIRONMENT_KEYS = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP'] as const;
-const EXECUTABLE_CONFIG_KEY = /^filter\.[^.]+\.(?:clean|smudge|process)$/u;
+const EXECUTABLE_CONFIG_KEY = /^filter\.[\s\S]+\.(?:clean|smudge|process)$/u;
 
 export type GitProcessResult =
   | { readonly kind: 'exit'; readonly code: number; readonly stdout: Buffer; readonly stderr: Buffer }

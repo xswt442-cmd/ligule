@@ -44,6 +44,13 @@ function denyReadOnlyPreflight(_args: unknown, context: ToolContext): void {
 
 export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel> {
   const { forgeService } = options;
+  const resolveApiTarget = (args: { url?: string; repositoryUrl?: string }): string | undefined => {
+    const raw = typeof args.url === 'string' ? args.url : args.repositoryUrl;
+    if (typeof raw !== 'string') return undefined;
+    assertSafeForgeUrl(raw);
+    const { repository } = parseForgeUrl(raw);
+    return forgeService.resolveProvider(repository.host).apiBaseUrl;
+  };
 
   return {
     name: 'ligule-forge',
@@ -53,7 +60,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
           name: 'forge_read_pr',
           access: 'network',
           readOnly: true,
-          targetArgument: 'url',
+          networkTargetOf: resolveApiTarget,
           execution: 'parallel',
           description: 'Read a GitHub PR or GitLab MR by its HTTPS URL.',
           parameters: {
@@ -72,7 +79,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
           name: 'forge_read_pr_diff',
           access: 'network',
           readOnly: true,
-          targetArgument: 'url',
+          networkTargetOf: resolveApiTarget,
           execution: 'parallel',
           description: 'Read the unified diff and current headSha of a GitHub PR or GitLab MR.',
           parameters: {
@@ -91,7 +98,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
           name: 'forge_list_review_threads',
           access: 'network',
           readOnly: true,
-          targetArgument: 'url',
+          networkTargetOf: resolveApiTarget,
           execution: 'parallel',
           description: 'List review threads and current headSha for a GitHub PR or GitLab MR.',
           parameters: {
@@ -110,7 +117,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
         kernel.register({
           name: 'forge_create_pr',
           access: 'network',
-          targetArgument: 'repositoryUrl',
+          networkTargetOf: resolveApiTarget,
           manualApprovalRequired: true,
           manualApprovalReason: WRITE_APPROVAL_REASON,
           preflight: denyReadOnlyPreflight,
@@ -148,7 +155,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
         kernel.register({
           name: 'forge_comment_pr',
           access: 'network',
-          targetArgument: 'url',
+          networkTargetOf: resolveApiTarget,
           manualApprovalRequired: true,
           manualApprovalReason: WRITE_APPROVAL_REASON,
           preflight: denyReadOnlyPreflight,
@@ -172,7 +179,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
         kernel.register({
           name: 'forge_reply_review',
           access: 'network',
-          targetArgument: 'url',
+          networkTargetOf: resolveApiTarget,
           manualApprovalRequired: true,
           manualApprovalReason: WRITE_APPROVAL_REASON,
           preflight: denyReadOnlyPreflight,
@@ -200,7 +207,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
         kernel.register({
           name: 'forge_resolve_review',
           access: 'network',
-          targetArgument: 'url',
+          networkTargetOf: resolveApiTarget,
           manualApprovalRequired: true,
           manualApprovalReason: WRITE_APPROVAL_REASON,
           preflight: denyReadOnlyPreflight,

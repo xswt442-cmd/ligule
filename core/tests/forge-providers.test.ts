@@ -92,6 +92,7 @@ test('GitHub provider performs PR read/write/threads over HTTP with header-only 
   let write502Mode = false;
   const server = await startHttpServer((req, res) => {
     assert.equal(req.headers.authorization, `Bearer ${token}`);
+    assert.equal(req.headers['user-agent'], 'Ligule');
     assert.ok(!req.url.includes(token));
 
     res.setHeader('content-type', 'application/json');
@@ -131,6 +132,20 @@ test('GitHub provider performs PR read/write/threads over HTTP with header-only 
                     },
                   }],
                 },
+              },
+            },
+          },
+        }));
+        return;
+      }
+      if (payload.query.includes('... on PullRequestReviewThread')) {
+        const isOtherPr = payload.variables?.id === 'PRRT_other_pr';
+        res.end(JSON.stringify({
+          data: {
+            node: {
+              pullRequest: {
+                number: isOtherPr ? 999 : 12,
+                repository: { name: 'repo', owner: { login: 'octo' } },
               },
             },
           },
@@ -231,6 +246,16 @@ test('GitHub provider performs PR read/write/threads over HTTP with header-only 
     assert.equal(resolved.id, 'PRRT_thread_901');
     assert.equal(resolved.resolved, true);
 
+    // Cross-PR threadId must be rejected before issuing mutation
+    await assert.rejects(
+      () => provider.replyToReviewThread({ ref, threadId: 'PRRT_other_pr', expectedHeadSha: 'sha-initial-111', body: 'wrong pr' }),
+      (error: { code?: string }) => error.code === 'forge_thread_pr_mismatch',
+    );
+    await assert.rejects(
+      () => provider.resolveReviewThread({ ref, threadId: 'PRRT_other_pr', expectedHeadSha: 'sha-initial-111', resolved: true }),
+      (error: { code?: string }) => error.code === 'forge_thread_pr_mismatch',
+    );
+
     // Mismatched headSha fails with forge_head_sha_stale
     currentSha = 'sha-moved-222';
     await assert.rejects(
@@ -271,7 +296,7 @@ test('GitLab provider performs MR read/write/discussions over HTTP with PRIVATE-
       }));
       return;
     }
-    if (req.method === 'GET' && req.url === '/projects/group%2Frepo/merge_requests/7/discussions') {
+    if (req.method === 'GET' && req.url.startsWith('/projects/group%2Frepo/merge_requests/7/discussions')) {
       res.end(JSON.stringify([{
         id: 'disc-1',
         notes: [{ id: 11, body: 'note body', created_at: '2026-12-28T00:00:00Z', author: { username: 'bob' }, resolved: false }],

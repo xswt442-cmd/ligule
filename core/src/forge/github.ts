@@ -13,6 +13,7 @@ import {
   assertSafeForgeUrl,
   forgeHttpRequest,
   resolveForgeToken,
+  stripTrailingSlashes,
   type ChangeRequest,
   type ChangeRequestRef,
   type CommentOnChangeRequestInput,
@@ -27,6 +28,7 @@ import {
 export interface GitHubForgeProviderOptions {
   readonly host?: string;
   readonly baseUrl?: string;
+  readonly graphqlUrl?: string;
   readonly tokenEnv?: string;
   readonly resolveToken?: () => string | undefined | Promise<string | undefined>;
   readonly timeoutMs?: number;
@@ -35,6 +37,7 @@ export interface GitHubForgeProviderOptions {
 const DEFAULT_GITHUB_HOST = 'github.com';
 const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_GRAPHQL_PAGES = 20;
 
 interface GitHubPrPayload {
   readonly number: number;
@@ -53,28 +56,64 @@ interface GitHubCommentPayload {
   readonly html_url?: string;
 }
 
+interface GitHubGraphqlPageInfo {
+  readonly hasNextPage?: boolean;
+  readonly endCursor?: string | null;
+}
+
+interface GitHubGraphqlCommentNode {
+  readonly id: string;
+  readonly body: string;
+  readonly path?: string | null;
+  readonly line?: number | null;
+  readonly createdAt: string;
+  readonly author?: { readonly login?: string | null } | null;
+}
+
 interface GitHubGraphqlThreadsPayload {
   readonly data?: {
     readonly repository?: {
       readonly pullRequest?: {
         readonly headRefOid?: string;
         readonly reviewThreads?: {
+          readonly pageInfo?: GitHubGraphqlPageInfo;
           readonly nodes?: readonly {
             readonly id: string;
             readonly isResolved: boolean;
             readonly comments?: {
-              readonly nodes?: readonly {
-                readonly id: string;
-                readonly body: string;
-                readonly path?: string | null;
-                readonly line?: number | null;
-                readonly createdAt: string;
-                readonly author?: { readonly login?: string | null } | null;
-              }[];
+              readonly pageInfo?: GitHubGraphqlPageInfo;
+              readonly nodes?: readonly GitHubGraphqlCommentNode[];
             };
           }[];
         };
       } | null;
+    } | null;
+  };
+  readonly errors?: readonly { readonly message?: string }[];
+}
+
+interface GitHubGraphqlThreadCommentsPayload {
+  readonly data?: {
+    readonly node?: {
+      readonly comments?: {
+        readonly pageInfo?: GitHubGraphqlPageInfo;
+        readonly nodes?: readonly GitHubGraphqlCommentNode[];
+      };
+    } | null;
+  };
+  readonly errors?: readonly { readonly message?: string }[];
+}
+
+interface GitHubGraphqlThreadOwnerPayload {
+  readonly data?: {
+    readonly node?: {
+      readonly pullRequest?: {
+        readonly number?: number;
+        readonly repository?: {
+          readonly name?: string;
+          readonly owner?: { readonly login?: string | null };
+        };
+      };
     } | null;
   };
   readonly errors?: readonly { readonly message?: string }[];
@@ -96,14 +135,19 @@ function mapPr(ref: ChangeRequestRef, payload: GitHubPrPayload): ChangeRequest {
 
 export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = {}): ForgeProvider {
   const host = (options.host ?? DEFAULT_GITHUB_HOST).trim().toLowerCase();
-  const baseUrl = (options.baseUrl ?? DEFAULT_GITHUB_API_BASE).replace(/\/+$/u, '');
+  const baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_GITHUB_API_BASE);
+  const graphqlUrl = options.graphqlUrl !== undefined
+    ? stripTrailingSlashes(options.graphqlUrl)
+    : (baseUrl.endsWith('/api/v3') ? `${baseUrl.slice(0, -3)}/graphql` : `${baseUrl}/graphql`);
   assertSafeForgeUrl(baseUrl);
+  assertSafeForgeUrl(graphqlUrl);
   const tokenEnv = options.tokenEnv ?? 'GITHUB_TOKEN';
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   const headersOf = (token: string, accept = 'application/vnd.github+json') => ({
     accept,
     authorization: `Bearer ${token}`,
+    'user-agent': 'Ligule',
   });
 
   const requireToken = () => resolveForgeToken(tokenEnv, options.resolveToken, 'GitHub');
@@ -139,9 +183,38 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
     return mapPr(ref, payload);
   }
 
+  async function assertThreadBelongsToPr(
+    token: string,
+    ref: ChangeRequestRef,
+    threadId: string,
+    callOptions?: ForgeCallOptions,
+  ): Promise<void> {
+    const query = 'query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { pullRequest { number repository { name owner { login } } } } } }';
+    const payload = await requestWithToken<GitHubGraphqlThreadOwnerPayload>(token, {
+      url: graphqlUrl,
+      method: 'POST',
+      body: { query, variables: { id: threadId } },
+      callOptions,
+    });
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+      throw new KernelError('forge_http_error', { detail: payload.errors[0]?.message ?? 'GitHub GraphQL error' });
+    }
+    const pr = payload.data?.node?.pullRequest;
+    const owner = pr?.repository?.owner?.login ?? undefined;
+    const repoName = pr?.repository?.name;
+    if (pr?.number !== ref.number
+      || owner === undefined || owner.toLowerCase() !== ref.repository.owner.toLowerCase()
+      || repoName === undefined || repoName.toLowerCase() !== ref.repository.name.toLowerCase()) {
+      throw new KernelError('forge_thread_pr_mismatch', {
+        detail: `review thread ${threadId} does not belong to ${ref.repository.owner}/${ref.repository.name}#${ref.number}`,
+      });
+    }
+  }
+
   return Object.freeze({
     forge: 'github' as const,
     host,
+    apiBaseUrl: baseUrl,
 
     async getChangeRequest(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
       const token = await requireToken();
@@ -159,20 +232,24 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
         expectText: true,
         callOptions,
       });
+      const after = await fetchPrWithToken(token, ref, callOptions);
+      assertExpectedHeadSha(after.headSha, pr.headSha);
       return Object.freeze({ headSha: pr.headSha, diff });
     },
 
     async listReviewThreads(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<readonly ReviewThread[]> {
       const token = await requireToken();
-      const query = `query($owner: String!, $name: String!, $number: Int!) {
+      const threadsQuery = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
         repository(owner: $owner, name: $name) {
           pullRequest(number: $number) {
             headRefOid
-            reviewThreads(first: 100) {
+            reviewThreads(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
               nodes {
                 id
                 isResolved
                 comments(first: 50) {
+                  pageInfo { hasNextPage endCursor }
                   nodes { id body path line createdAt author { login } }
                 }
               }
@@ -180,31 +257,72 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
           }
         }
       }`;
-      const payload = await requestWithToken<GitHubGraphqlThreadsPayload>(token, {
-        url: `${baseUrl}/graphql`,
-        method: 'POST',
-        body: { query, variables: { owner: ref.repository.owner, name: ref.repository.name, number: ref.number } },
-        callOptions,
-      });
-      if (Array.isArray(payload.errors) && payload.errors.length > 0) {
-        throw new KernelError('forge_http_error', { detail: payload.errors[0]?.message ?? 'GitHub GraphQL error' });
+      const commentsQuery = `query($id: ID!, $after: String) {
+        node(id: $id) {
+          ... on PullRequestReviewThread {
+            comments(first: 50, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes { id body path line createdAt author { login } }
+            }
+          }
+        }
+      }`;
+      let headSha = '';
+      let after: string | null = null;
+      const results: ReviewThread[] = [];
+      for (let page = 0; page < MAX_GRAPHQL_PAGES; page += 1) {
+        const payload: GitHubGraphqlThreadsPayload = await requestWithToken<GitHubGraphqlThreadsPayload>(token, {
+          url: graphqlUrl,
+          method: 'POST',
+          body: { query: threadsQuery, variables: { owner: ref.repository.owner, name: ref.repository.name, number: ref.number, after } },
+          callOptions,
+        });
+        if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+          throw new KernelError('forge_http_error', { detail: payload.errors[0]?.message ?? 'GitHub GraphQL error' });
+        }
+        const pr = payload.data?.repository?.pullRequest;
+        if (headSha === '') headSha = pr?.headRefOid ?? '';
+        const nodes = pr?.reviewThreads?.nodes ?? [];
+        for (const thread of nodes) {
+          const allComments: GitHubGraphqlCommentNode[] = [...(thread.comments?.nodes ?? [])];
+          let commentPageInfo = thread.comments?.pageInfo;
+          let commentPages = 0;
+          while (commentPageInfo?.hasNextPage === true) {
+            commentPages += 1;
+            if (commentPages >= MAX_GRAPHQL_PAGES) {
+              throw new KernelError('forge_pagination_truncated', { detail: `comments for thread ${thread.id} exceeded ${MAX_GRAPHQL_PAGES} pages` });
+            }
+            const moreComments: GitHubGraphqlThreadCommentsPayload = await requestWithToken<GitHubGraphqlThreadCommentsPayload>(token, {
+              url: graphqlUrl,
+              method: 'POST',
+              body: { query: commentsQuery, variables: { id: thread.id, after: commentPageInfo.endCursor ?? null } },
+              callOptions,
+            });
+            if (Array.isArray(moreComments.errors) && moreComments.errors.length > 0) {
+              throw new KernelError('forge_http_error', { detail: moreComments.errors[0]?.message ?? 'GitHub GraphQL error' });
+            }
+            allComments.push(...(moreComments.data?.node?.comments?.nodes ?? []));
+            commentPageInfo = moreComments.data?.node?.comments?.pageInfo;
+          }
+          results.push(Object.freeze({
+            id: thread.id,
+            headSha,
+            resolved: thread.isResolved === true,
+            comments: Object.freeze(allComments.map((comment) => Object.freeze({
+              id: comment.id,
+              author: comment.author?.login ?? 'unknown',
+              body: comment.body,
+              ...(typeof comment.path === 'string' ? { path: comment.path } : {}),
+              ...(typeof comment.line === 'number' ? { line: comment.line } : {}),
+              createdAt: comment.createdAt,
+            }))),
+          }));
+        }
+        const pageInfo = pr?.reviewThreads?.pageInfo;
+        if (pageInfo?.hasNextPage !== true) return results;
+        after = pageInfo.endCursor ?? null;
       }
-      const pr = payload.data?.repository?.pullRequest;
-      const headSha = pr?.headRefOid ?? '';
-      const nodes = pr?.reviewThreads?.nodes ?? [];
-      return nodes.map((thread) => Object.freeze({
-        id: thread.id,
-        headSha,
-        resolved: thread.isResolved === true,
-        comments: Object.freeze((thread.comments?.nodes ?? []).map((comment) => Object.freeze({
-          id: comment.id,
-          author: comment.author?.login ?? 'unknown',
-          body: comment.body,
-          ...(typeof comment.path === 'string' ? { path: comment.path } : {}),
-          ...(typeof comment.line === 'number' ? { line: comment.line } : {}),
-          createdAt: comment.createdAt,
-        }))),
-      }));
+      throw new KernelError('forge_pagination_truncated', { detail: `review threads for PR #${ref.number} exceeded ${MAX_GRAPHQL_PAGES} pages` });
     },
 
     async createChangeRequest(input: CreateChangeRequestInput, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
@@ -243,12 +361,13 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
       const token = await requireToken();
       const pr = await fetchPrWithToken(token, input.ref, callOptions);
       assertExpectedHeadSha(pr.headSha, input.expectedHeadSha);
+      await assertThreadBelongsToPr(token, input.ref, input.threadId, callOptions);
       const query = 'mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }';
       const payload = await requestWithToken<{
         readonly data?: { readonly addPullRequestReviewThreadReply?: { readonly comment?: { readonly id: string } } };
         readonly errors?: readonly { readonly message?: string }[];
       }>(token, {
-        url: `${baseUrl}/graphql`,
+        url: graphqlUrl,
         method: 'POST',
         body: { query, variables: { threadId: input.threadId, body: input.body } },
         callOptions,
@@ -264,6 +383,7 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
       const token = await requireToken();
       const pr = await fetchPrWithToken(token, input.ref, callOptions);
       assertExpectedHeadSha(pr.headSha, input.expectedHeadSha);
+      await assertThreadBelongsToPr(token, input.ref, input.threadId, callOptions);
       const query = input.resolved
         ? 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }'
         : 'mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }';
@@ -274,7 +394,7 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
         };
         readonly errors?: readonly { readonly message?: string }[];
       }>(token, {
-        url: `${baseUrl}/graphql`,
+        url: graphqlUrl,
         method: 'POST',
         body: { query, variables: { id: input.threadId } },
         callOptions,

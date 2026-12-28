@@ -32,7 +32,7 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
     requestCount += 1;
     res.statusCode = 201;
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ id: 1, html_url: 'https://github.com/octo/repo/pull/1#issuecomment-1', body: 'ok', created_at: '2026-12-28T00:00:00Z' }));
+    res.end(JSON.stringify({ id: 1, html_url: 'http://127.0.0.1:${addr.port}/octo/repo/pull/1#issuecomment-1', body: 'ok', created_at: '2026-12-28T00:00:00Z' }));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address();
@@ -41,7 +41,7 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
   try {
     const forgeService = createForgeService([
       createGitHubForgeProvider({
-        host: 'github.com',
+        host: '127.0.0.1',
         baseUrl: `http://127.0.0.1:${addr.port}`,
         resolveToken: () => 'tok-test',
       }),
@@ -66,7 +66,7 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
       assert.ok(!toolNames.some((name) => name.includes('merge')), 'merge tool must never be exposed');
 
       await assert.rejects(() => kernel.call('forge_comment_pr', {
-        url: 'https://github.com/octo/repo/pull/1',
+        url: `http://127.0.0.1:${addr.port}/octo/repo/pull/1`,
         body: 'should not send',
       }, { sessionId: 's1', callId: 'c1', runId: 'r1' }));
 
@@ -85,7 +85,7 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
     try {
       await assert.rejects(
         () => offlineKernel.call('forge_read_pr', {
-          url: 'https://github.com/octo/repo/pull/1',
+          url: `http://127.0.0.1:${addr.port}/octo/repo/pull/1`,
         }, { sessionId: 's2', callId: 'c2', runId: 'r2' }),
         (error: { code?: string }) => error.code === 'permission_network_denied',
       );
@@ -109,7 +109,7 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
     const disposeAuto = createForgeTool({ forgeService }).setup(autoKernel);
     try {
       await assert.rejects(() => autoKernel.call('forge_comment_pr', {
-        url: 'https://github.com/octo/repo/pull/1',
+        url: `http://127.0.0.1:${addr.port}/octo/repo/pull/1`,
         body: 'must ask even in auto',
       }, { sessionId: 's3', callId: 'c3', runId: 'r3' }));
       assert.equal(autoPrompts, 1);
@@ -134,7 +134,7 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
     try {
       await assert.rejects(
         () => readOnlyKernel.call('forge_comment_pr', {
-          url: 'https://github.com/octo/repo/pull/1',
+          url: `http://127.0.0.1:${addr.port}/octo/repo/pull/1`,
           body: 'blocked in read-only',
         }, { sessionId: 's4', callId: 'c4', runId: 'r4' }),
         (error: { code?: string }) => error.code === 'permission_read_only',

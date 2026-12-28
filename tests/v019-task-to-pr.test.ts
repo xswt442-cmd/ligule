@@ -281,7 +281,7 @@ test('v0.1.9 end-to-end collaboration loop: worktree + task DAG + messages + goa
     // 5. Open PR via approval-gated forge tool (no merge tool exposed)
     const forgeService = createForgeService([
       createGitHubForgeProvider({
-        host: 'github.com',
+        host: '127.0.0.1',
         baseUrl: forgeServer.baseUrl,
         resolveToken: () => 'e2e-forge-token',
       }),
@@ -301,7 +301,7 @@ test('v0.1.9 end-to-end collaboration loop: worktree + task DAG + messages + goa
     try {
       assert.ok(!kernel.list().some((name) => name.includes('merge')));
       const pr = await kernel.call('forge_create_pr', {
-        repositoryUrl: 'https://github.com/octo/ligule',
+        repositoryUrl: `${forgeServer.baseUrl}/octo/ligule`,
         title: 'feat: v0.1.9 e2e feature',
         body: 'Verified with adversarial review',
         headRef: 'feat/sub-a',

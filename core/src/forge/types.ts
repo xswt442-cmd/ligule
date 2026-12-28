@@ -84,6 +84,7 @@ export interface ForgeCallOptions {
 export interface ForgeProvider {
   readonly forge: ForgeKind;
   readonly host: string;
+  readonly apiBaseUrl: string;
   getChangeRequest(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<ChangeRequest>;
   getChangeRequestDiff(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<{ readonly headSha: string; readonly diff: string }>;
   listReviewThreads(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<readonly ReviewThread[]>;
@@ -104,6 +105,14 @@ export interface ForgeService {
   commentOnChangeRequest(input: CommentOnChangeRequestInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly url?: string }>;
   replyToReviewThread(input: ReplyToReviewThreadInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly headSha: string }>;
   resolveReviewThread(input: ResolveReviewThreadInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
+}
+
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
 }
 
 export function assertExpectedHeadSha(actualHeadSha: string, expectedHeadSha: string): void {
@@ -185,13 +194,33 @@ export interface ForgeHttpRequestOptions {
 }
 
 const DEFAULT_FORGE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const PRE_SEND_ERROR_CODES = new Set([
+  'network_target_invalid',
+  'network_target_denied',
+  'network_insecure_auth_denied',
+  'network_limits_invalid',
+  'network_body_invalid',
+  'network_body_too_large',
+  'network_redirect_denied',
+  'forge_target_denied',
+  'forge_url_invalid',
+  'forge_https_required',
+  'forge_token_in_url_forbidden',
+  'forge_url_userinfo_forbidden',
+  'forge_credential_missing',
+]);
 
 export async function forgeHttpRequest<T>(options: ForgeHttpRequestOptions): Promise<T> {
   const safeUrl = assertSafeForgeUrl(options.url);
   const isWrite = options.method !== 'GET';
   try {
     const resolvedTarget = await resolveTarget(safeUrl.href);
-    if (options.target !== undefined && options.target.failure === undefined && options.target.host === resolvedTarget.host) {
+    if (options.target !== undefined) {
+      if (options.target.failure !== undefined || options.target.host !== resolvedTarget.host) {
+        throw new KernelError('forge_target_denied', {
+          detail: `${options.forgeLabel} API host ${resolvedTarget.host} does not match approved target ${options.target.host}`,
+        });
+      }
       if (resolvedTarget.class !== options.target.class) {
         throw new KernelError('forge_target_denied', {
           detail: `${options.forgeLabel} API host ${resolvedTarget.host} resolved to ${resolvedTarget.class}, differing from approved ${options.target.class}`,
@@ -234,6 +263,12 @@ export async function forgeHttpRequest<T>(options: ForgeHttpRequestOptions): Pro
         throw new KernelError('forge_redirect_blocked', {
           cause,
           detail: `${options.forgeLabel} ${options.method} refused HTTP redirect to protect credentials and write idempotency`,
+        });
+      }
+      if (isWrite && !PRE_SEND_ERROR_CODES.has(cause.code) && cause.code !== 'forge_http_error' && cause.code !== 'forge_write_uncertain' && cause.code !== 'forge_redirect_blocked') {
+        throw new KernelError('forge_write_uncertain', {
+          cause,
+          detail: `${options.forgeLabel} write failed after dispatch (${cause.code}); verify remote state before retrying`,
         });
       }
       throw cause;

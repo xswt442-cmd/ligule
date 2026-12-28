@@ -6,11 +6,13 @@
  *
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
+import { KernelError } from '../kernel/error.js';
 import {
   assertExpectedHeadSha,
   assertSafeForgeUrl,
   forgeHttpRequest,
   resolveForgeToken,
+  stripTrailingSlashes,
   type ChangeRequest,
   type ChangeRequestRef,
   type CommentOnChangeRequestInput,
@@ -55,11 +57,23 @@ interface GitLabNotePayload {
 interface GitLabDiscussionPayload {
   readonly id: string;
   readonly resolved?: boolean;
-  readonly notes: readonly (GitLabNotePayload & { readonly resolved?: boolean })[];
+  readonly notes: readonly (GitLabNotePayload & { readonly resolved?: boolean; readonly resolvable?: boolean })[];
 }
 
 interface GitLabChangePayload {
-  readonly changes?: readonly { readonly new_path?: string; readonly diff?: string }[];
+  readonly overflow?: boolean;
+  readonly sha?: string;
+  readonly diff_refs?: { readonly head_sha?: string };
+  readonly changes?: readonly { readonly old_path?: string; readonly new_path?: string; readonly diff?: string }[];
+}
+
+const MAX_GITLAB_DISCUSSION_PAGES = 20;
+const GITLAB_PAGE_SIZE = 100;
+
+function isGitLabDiscussionResolved(discussion: GitLabDiscussionPayload): boolean {
+  const resolvable = discussion.notes.filter((note) => note.resolvable !== false && typeof note.resolved === 'boolean');
+  if (resolvable.length > 0) return resolvable.every((note) => note.resolved === true);
+  return discussion.resolved === true;
 }
 
 function projectPath(ref: ChangeRequestRef['repository']): string {
@@ -82,7 +96,7 @@ function mapMr(ref: ChangeRequestRef, payload: GitLabMrPayload): ChangeRequest {
 
 export function createGitLabForgeProvider(options: GitLabForgeProviderOptions = {}): ForgeProvider {
   const host = (options.host ?? DEFAULT_GITLAB_HOST).trim().toLowerCase();
-  const baseUrl = (options.baseUrl ?? DEFAULT_GITLAB_API_BASE).replace(/\/+$/u, '');
+  const baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_GITLAB_API_BASE);
   assertSafeForgeUrl(baseUrl);
   const tokenEnv = options.tokenEnv ?? 'GITLAB_TOKEN';
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -125,6 +139,7 @@ export function createGitLabForgeProvider(options: GitLabForgeProviderOptions = 
   return Object.freeze({
     forge: 'gitlab' as const,
     host,
+    apiBaseUrl: baseUrl,
 
     async getChangeRequest(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
       const token = await requireToken();
@@ -136,28 +151,46 @@ export function createGitLabForgeProvider(options: GitLabForgeProviderOptions = 
       const mr = await fetchMrWithToken(token, ref, callOptions);
       const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}/changes`;
       const payload = await requestWithToken<GitLabChangePayload>(token, { url, method: 'GET', callOptions });
+      if (payload.overflow === true) {
+        throw new KernelError('forge_diff_truncated', { detail: 'GitLab /changes response overflowed server diff limit' });
+      }
+      const snapshotSha = payload.diff_refs?.head_sha ?? payload.sha;
+      if (snapshotSha === undefined) {
+        const after = await fetchMrWithToken(token, ref, callOptions);
+        assertExpectedHeadSha(after.headSha, mr.headSha);
+      }
       const diff = (payload.changes ?? [])
-        .map((change) => `--- a/${change.new_path ?? 'unknown'}\n+++ b/${change.new_path ?? 'unknown'}\n${change.diff ?? ''}`)
+        .map((change) => `--- a/${change.old_path ?? change.new_path ?? 'unknown'}\n+++ b/${change.new_path ?? change.old_path ?? 'unknown'}\n${change.diff ?? ''}`)
         .join('\n');
-      return Object.freeze({ headSha: mr.headSha, diff });
+      return Object.freeze({ headSha: snapshotSha ?? mr.headSha, diff });
     },
 
     async listReviewThreads(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<readonly ReviewThread[]> {
       const token = await requireToken();
       const mr = await fetchMrWithToken(token, ref, callOptions);
-      const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}/discussions`;
-      const discussions = await requestWithToken<readonly GitLabDiscussionPayload[]>(token, { url, method: 'GET', callOptions });
-      return discussions.map((item) => Object.freeze({
-        id: item.id,
-        headSha: mr.headSha,
-        resolved: item.resolved === true || item.notes.every((note) => note.resolved === true),
-        comments: Object.freeze(item.notes.map((note) => Object.freeze({
-          id: String(note.id),
-          author: note.author?.username ?? 'unknown',
-          body: note.body,
-          createdAt: note.created_at,
-        }))),
-      }));
+      const results: ReviewThread[] = [];
+      for (let page = 1; page <= MAX_GITLAB_DISCUSSION_PAGES; page += 1) {
+        if (callOptions?.signal?.aborted === true) {
+          throw new KernelError('network_cancelled', { detail: 'GitLab discussion listing cancelled' });
+        }
+        const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}/discussions?per_page=${GITLAB_PAGE_SIZE}&page=${page}`;
+        const discussions = await requestWithToken<readonly GitLabDiscussionPayload[]>(token, { url, method: 'GET', callOptions });
+        for (const item of discussions) {
+          results.push(Object.freeze({
+            id: item.id,
+            headSha: mr.headSha,
+            resolved: isGitLabDiscussionResolved(item),
+            comments: Object.freeze(item.notes.map((note) => Object.freeze({
+              id: String(note.id),
+              author: note.author?.username ?? 'unknown',
+              body: note.body,
+              createdAt: note.created_at,
+            }))),
+          }));
+        }
+        if (discussions.length < GITLAB_PAGE_SIZE) return results;
+      }
+      throw new KernelError('forge_pagination_truncated', { detail: `GitLab discussions for MR !${ref.number} exceeded ${MAX_GITLAB_DISCUSSION_PAGES} pages` });
     },
 
     async createChangeRequest(input: CreateChangeRequestInput, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
@@ -214,7 +247,7 @@ export function createGitLabForgeProvider(options: GitLabForgeProviderOptions = 
         body: { resolved: input.resolved },
         callOptions,
       });
-      return Object.freeze({ id: payload.id, resolved: payload.resolved === true, headSha: mr.headSha });
+      return Object.freeze({ id: payload.id, resolved: isGitLabDiscussionResolved(payload), headSha: mr.headSha });
     },
   });
 }

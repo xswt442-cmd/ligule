@@ -104,6 +104,10 @@ type BivariantPolicyIdentity<TArgs> = {
   callback(args: TArgs): string | undefined;
 }['callback'];
 
+type BivariantNetworkTarget<TArgs> = {
+  callback(args: TArgs): string | undefined;
+}['callback'];
+
 export interface ToolDefinition<TArgs = unknown> {
   readonly name: string;
   readonly description: string;
@@ -116,6 +120,7 @@ export interface ToolDefinition<TArgs = unknown> {
   readonly manualApprovalReason?: string;
   readonly targetArgument?: string;
   readonly networkTarget?: string;
+  readonly networkTargetOf?: BivariantNetworkTarget<TArgs>;
   readonly commandArgument?: string;
   // 参数中不含命令字符串的工具（例如用户声明的命令工具）由该函数合成最终命令行，
   // 供 Shell 选择、脚本绑定与策略按命令判定使用；引号跟随 Kernel 选定的后端。
@@ -447,6 +452,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
         manualApprovalReason: typeof tool.manualApprovalReason === 'string' && tool.manualApprovalReason !== '' ? tool.manualApprovalReason : undefined,
         targetArgument: typeof tool.targetArgument === 'string' ? tool.targetArgument : undefined,
         networkTarget: tool.networkTarget,
+        networkTargetOf: typeof tool.networkTargetOf === 'function' ? tool.networkTargetOf : undefined,
         commandArgument: typeof tool.commandArgument === 'string' ? tool.commandArgument : undefined,
                 // 工具可提供实际能力名称；MCP 工具用它传递 `mcp:<服务器>/<工具>` 身份。
                 capability: typeof tool.capability === 'function' ? tool.capability : undefined,
@@ -657,7 +663,18 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       }
       // 只解析一次网络目标，并将同一结果传给权限判定和执行。
       // 避免 DNS 在审批和连接之间变化，导致实际连接地址与批准地址不同。
-      const targetAddress = tool.networkTarget ?? (tool.targetArgument === undefined ? undefined : args[tool.targetArgument]);
+      let targetAddress: unknown;
+      if (tool.networkTarget !== undefined) {
+        targetAddress = tool.networkTarget;
+      } else if (tool.networkTargetOf !== undefined) {
+        try {
+          targetAddress = tool.networkTargetOf(args);
+        } catch (error) {
+          return await fail(entry, error instanceof KernelError ? error : new KernelError('tool_target_invalid', { cause: error, detail: errorMessage(error) }));
+        }
+      } else if (tool.targetArgument !== undefined) {
+        targetAddress = args[tool.targetArgument];
+      }
       const network = typeof targetAddress === 'string' ? await resolveTarget(targetAddress) : undefined;
       // 只选择一次命令解释器，并将同一后端用于语法解析、权限判定和执行。
       // 配置指定的解释器不可用时返回错误，不自动切换到另一种语法或程序。
