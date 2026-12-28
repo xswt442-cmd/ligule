@@ -20,7 +20,10 @@ import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
 import { createCronScheduler, createWebhookServer, type AutomationRecord, type WebhookServer } from '../automation/index.js';
 import { createFeishuAdapter, createImService, createTelegramAdapter, type ImAllowlist, type ImService } from '../im/index.js';
 import { IM_SERVICE } from '../runtime/seams.js';
-import { delegationPathOf, listDelegationGrants, requireDelegationGrant } from '../host/agent-control.js';
+import { createPermissionContext } from '../kernel/permission.js';
+import { isTrusted } from '../kernel/workspace-trust.js';
+import { createControl } from '../host/control.js';
+import { delegationPathOf, listDelegationGrants, recordDelegationEvent, requireDelegationGrant } from '../host/agent-control.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
 import { sessionDirectory } from '../session/list.js';
@@ -32,7 +35,7 @@ import { ENTRY_TRUSTED_UI } from '../host/entry.js';
 import { loadHostEnvironment } from '../host/environment.js';
 import { createHost } from '../host/host.js';
 import { HOST_CONNECTION_TRUST } from '../host/types.js';
-import type { Host } from '../host/types.js';
+import type { Host, HostClientConnection } from '../host/types.js';
 import { claimDaemonDescriptor, releaseDaemonDescriptor } from './lifecycle.js';
 import { createSessionReplayBuffer, type SessionReplayBuffer } from './replay.js';
 import {
@@ -282,43 +285,135 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   const durable = options.durable ?? createDurableEngine({ db: sqlite, migrate: false });
   const sessionBridge = createSqliteSessionBridge({ db: sqlite, migrate: false });
   const replayBuffer = options.replayBuffer ?? createSessionReplayBuffer();
+  let activeDispatchCount = 0;
   const dispatchToHost = async (input: {
     readonly workspaceIdentity: string;
     readonly grantId: string;
     readonly prompt: string;
   }): Promise<{ readonly status: 'succeeded' | 'failed'; readonly sessionId?: string; readonly runId?: string; readonly errorCode?: string }> => {
+    activeDispatchCount += 1;
+    refreshIdleTimer();
+    let grantHost: Host | undefined;
+    let grantControl: ReturnType<typeof createControl> | undefined;
+    let injectedSessionId: string | undefined;
+    let injectedHost: Host | undefined;
+    let injectedConnection: HostClientConnection | undefined;
     try {
-      const grant = await requireDelegationGrant(delegationPathOf(), input.grantId, input.workspaceIdentity);
-      const ws = await ensureWorkspace(grant.projectRoot);
-      if (ws.host === undefined) {
-        return { status: 'failed', errorCode: 'daemon_workspace_host_unavailable' };
+      const grantStorePath = delegationPathOf();
+      const grant = await requireDelegationGrant(grantStorePath, input.grantId, input.workspaceIdentity);
+      if (!(await isTrusted(grant.projectRoot))) {
+        return { status: 'failed', errorCode: 'control_project_untrusted' };
       }
-      const controlConnection = {
-        send() {},
-        close() {},
-        onRequest() {},
-        [HOST_CONNECTION_TRUST]: { permissionControl: false },
-      } as unknown as Parameters<Host['handle']>[1];
-      const created = await ws.host.handle({
-        method: 'session.create',
-        params: { projectRoot: ws.root },
-      }, controlConnection) as { sessionId?: string; id?: string };
-      const sessionId = typeof created.sessionId === 'string' ? created.sessionId : (typeof created.id === 'string' ? created.id : undefined);
-      if (!sessionId) {
-        return { status: 'failed', errorCode: 'automation_session_create_failed' };
+      if (options.hostFactory !== undefined) {
+        const ws = await ensureWorkspace(grant.projectRoot);
+        if (ws.host === undefined) {
+          return { status: 'failed', errorCode: 'daemon_workspace_host_unavailable' };
+        }
+        injectedHost = ws.host;
+        const controlConnection: HostClientConnection = {
+          notify() {},
+          request() {
+            return Promise.reject(new KernelError('control_operator_required'));
+          },
+          [HOST_CONNECTION_TRUST]: { permissionControl: false },
+        } as HostClientConnection;
+        injectedConnection = controlConnection;
+        const created = await ws.host.handle({
+          method: 'session.create',
+          params: { projectRoot: ws.root },
+        }, controlConnection) as { sessionId?: string; id?: string };
+        const sessionId = typeof created.sessionId === 'string' ? created.sessionId : (typeof created.id === 'string' ? created.id : undefined);
+        if (!sessionId) {
+          return { status: 'failed', errorCode: 'automation_session_create_failed' };
+        }
+        injectedSessionId = sessionId;
+        const started = await ws.host.handle({
+          method: 'run.start',
+          params: { sessionId, input: input.prompt },
+        }, controlConnection) as { runId?: string };
+        return {
+          status: 'succeeded',
+          sessionId,
+          ...(typeof started.runId === 'string' ? { runId: started.runId } : {}),
+        };
       }
-      const started = await ws.host.handle({
-        method: 'run.start',
-        params: { sessionId, input: input.prompt },
-      }, controlConnection) as { runId?: string };
-      return {
-        status: 'succeeded',
-        sessionId,
-        ...(typeof started.runId === 'string' ? { runId: started.runId } : {}),
-      };
+      const loadEnv = (root: string) => loadHostEnvironment(root, SHIPPED_MODES_DIR);
+      const { layers, ...environment } = await loadEnv(grant.projectRoot);
+      const capabilities = await createInteractivePermissionContext({
+        shellConfig: environment.config,
+        workspaceRoot: environment.config.workspaceRoot ?? environment.config.boundary ?? grant.projectRoot,
+      });
+      const permission = createPermissionContext(grant.defaultPermissionProfile, grant.defaultNetwork, capabilities.capabilities, {
+        profiles: capabilities.profiles,
+        limitations: capabilities.limitations,
+        partialWorkspaceWriteConfirmationRequired: capabilities.partialWorkspaceWriteConfirmationRequired,
+        partialWorkspaceWriteConfirmed: grant.confirmedPartialWorkspaceWrite,
+      });
+      const grantScope = runtime.createChild('workspace');
+      try {
+        grantHost = createHost({
+          ...environment,
+          permission,
+          loadEnvironment: loadEnv,
+          interactive: true,
+          configLayers: layers,
+          configStoreFor: (root, ownLayers) => createConfigStore({ projectRoot: root, layers: ownLayers }),
+          runtime: grantScope,
+          sqlite,
+          durable,
+          agentControl: {
+            grantId: grant.id,
+            storePath: grantStorePath,
+            operator: false,
+            validate: () => requireDelegationGrant(grantStorePath, grant.id, grant.projectRoot),
+          },
+        });
+        await recordDelegationEvent(grantStorePath, { kind: 'grant.used', grantId: grant.id });
+        grantControl = createControl(grantHost, grant.projectRoot, {
+          operator: false,
+          denyInteractionsWithoutOperator: true,
+        });
+        const created = await grantControl.create(grant.projectRoot);
+        const started = await grantControl.start(created.sessionId, input.prompt) as { operationId?: string; runId?: string };
+        const operationId = typeof started.operationId === 'string' ? started.operationId : undefined;
+        let runId = typeof started.runId === 'string' ? started.runId : undefined;
+        if (operationId !== undefined) {
+          const settled = await grantControl.await(operationId, 600_000) as { runId?: string; state?: string; code?: string };
+          if (runId === undefined && typeof settled.runId === 'string') runId = settled.runId;
+          if (settled.state === 'failed' || settled.state === 'cancelled') {
+            return {
+              status: 'failed',
+              sessionId: created.sessionId,
+              ...(runId === undefined ? {} : { runId }),
+              errorCode: typeof settled.code === 'string' ? settled.code : 'automation_run_failed',
+            };
+          }
+        }
+        return {
+          status: 'succeeded',
+          sessionId: created.sessionId,
+          ...(runId === undefined ? {} : { runId }),
+        };
+      } finally {
+        try {
+          if (grantControl !== undefined) await grantControl.release();
+        } finally {
+          grantScope.dispose();
+        }
+      }
     } catch (error) {
       const code = (error as { code?: string } | undefined)?.code;
       return { status: 'failed', errorCode: typeof code === 'string' ? code : 'automation_dispatch_failed' };
+    } finally {
+      if (injectedHost !== undefined && injectedSessionId !== undefined && injectedConnection !== undefined) {
+        try {
+          await injectedHost.handle({ method: 'session.close', params: { sessionId: injectedSessionId } }, injectedConnection);
+        } catch (closeError) {
+          process.stderr.write(`daemon_dispatch_session_close_failed (${injectedSessionId}): ${closeError instanceof Error ? closeError.message : String(closeError)}\n`);
+        }
+      }
+      activeDispatchCount -= 1;
+      refreshIdleTimer();
     }
   };
   const imService = createImService({
@@ -333,6 +428,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (found.expiresAt !== null && Date.parse(found.expiresAt) <= Date.now()) {
         throw new KernelError('agent_control_grant_expired', { detail: grantId });
       }
+      await requireDelegationGrant(delegationPathOf(), grantId, found.projectRoot);
     },
     onDispatch: async (message) => {
       const store = await listDelegationGrants(delegationPathOf());
@@ -340,11 +436,14 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (grant === undefined) {
         throw new KernelError('agent_control_grant_invalid', { detail: message.grantId });
       }
-      await dispatchToHost({
+      const outcome = await dispatchToHost({
         workspaceIdentity: grant.projectRoot,
         grantId: message.grantId,
         prompt: `[source=im chat=${message.chatKey} sender=${message.senderId}]\n${message.text}`,
       });
+      if (outcome.status !== 'succeeded') {
+        throw new KernelError(outcome.errorCode ?? 'im_dispatch_failed', { detail: message.messageKey });
+      }
     },
   });
   if (options.im?.telegramTokenEnv) {
@@ -398,7 +497,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   };
 
   const totalActiveRuns = (): number => {
-    let total = 0;
+    let total = activeDispatchCount;
     for (const ws of managedWorkspaces.values()) total += ws.activeRuns + ws.activeRunSessions.size;
     return total;
   };

@@ -372,11 +372,15 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
     activeRunIds.add(automation.id);
     const now = durable.clock.now();
     let status: 'succeeded' | 'failed' = 'failed';
+    let sessionId: string | undefined;
+    let runId: string | undefined;
     let lastError: string | undefined;
     try {
       await validateGrant(automation);
       const outcome = await onTrigger({ automation, scheduledFor, triggeredAt: now });
       status = outcome.status;
+      sessionId = outcome.sessionId;
+      runId = outcome.runId;
       lastError = outcome.errorCode;
     } catch (error) {
       status = 'failed';
@@ -385,6 +389,14 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
       if (lastError !== undefined) {
         process.stderr.write(`cron_automation_failed (${automation.id}): ${lastError}\n`);
       }
+      db.prepare(`
+        INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(event_id) DO UPDATE SET
+          session_id = excluded.session_id,
+          run_id = excluded.run_id,
+          status = excluded.status;
+      `).run(`cron:${automation.id}:${scheduledFor}`, automation.id, sessionId ?? null, runId ?? null, status, now);
       const latest = getAutomation(db, automation.id);
       if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.scheduleExpr) {
         const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(now, scheduledFor));
