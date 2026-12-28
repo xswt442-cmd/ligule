@@ -37,6 +37,12 @@ import { createLspService } from '../lsp/manager.js';
 import type { LspService } from '../lsp/types.js';
 import { createWorktreeService, type WorktreeService } from '../worktree/manager.js';
 import {
+  createForgeService,
+  createGitHubForgeProvider,
+  createGitLabForgeProvider,
+  type ForgeService,
+} from '../forge/index.js';
+import {
   asExecHostHandle,
   createContainerExecHost,
   createExecHostRegistry,
@@ -54,6 +60,7 @@ import {
   COMPACTION_SERVICE,
   EXEC_HOST_SERVICE,
   EXEC_SERVICE,
+  FORGE_SERVICE,
   FS_SERVICE,
   LSP_SERVICE,
   MEMORY_SERVICE,
@@ -305,6 +312,13 @@ export function createDefaultWorktreeService(sqlite?: SqliteDatabase): WorktreeS
   return createWorktreeService(sqlite === undefined ? {} : { sqlite });
 }
 
+export function createDefaultForgeService(): ForgeService {
+  return createForgeService([
+    createGitHubForgeProvider(),
+    createGitLabForgeProvider(),
+  ]);
+}
+
 export function createDefaultCompactionService(): CompactionService {
   return Object.freeze({
     createCompaction: (options: Parameters<typeof createCompaction>[0]) => createCompaction({
@@ -330,6 +344,7 @@ export interface DefaultRuntimeServiceOverrides {
   readonly memory?: MemoryService;
   readonly lsp?: LspService;
   readonly worktree?: WorktreeService;
+  readonly forge?: ForgeService;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
   readonly durable?: DurableEngine;
@@ -408,6 +423,10 @@ export function registerDefaultRuntimeServices(
     register(
       WORKTREE_SERVICE,
       overrides.worktree ?? createDefaultWorktreeService(overrides.sqlite),
+    );
+    register(
+      FORGE_SERVICE,
+      overrides.forge ?? createDefaultForgeService(),
     );
   } catch (error) {
     const cleanupErrors: unknown[] = [];

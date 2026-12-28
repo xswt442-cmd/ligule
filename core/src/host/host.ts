@@ -132,6 +132,7 @@ import {
   createRuntimeReloader,
   EXEC_HOST_SERVICE,
   EXEC_SERVICE,
+  FORGE_SERVICE,
   FS_SERVICE,
   LSP_SERVICE,
   WORKTREE_SERVICE,
@@ -466,6 +467,7 @@ export function createHost({
   const memoryService = runtime.resolve(MEMORY_SERVICE);
   const lspService = runtime.resolve(LSP_SERVICE);
   const worktreeService = runtime.resolve(WORKTREE_SERVICE);
+  const forgeService = runtime.resolve(FORGE_SERVICE);
   const teamTaskStore = sqlite === undefined ? undefined : createTeamTaskStore(sqlite);
   const teamMessageBoard = sqlite === undefined ? undefined : createTeamMessageBoard(sqlite);
   const goalStore = sqlite === undefined ? undefined : createGoalStore(sqlite);
@@ -2439,6 +2441,8 @@ export function createHost({
       ...(teamMessageBoard === undefined ? {} : { teamMessageBoard }),
       teamId: id,
       teamEnabled: isRecord(env.config.team) && env.config.team.enabled === true,
+      forgeService,
+      forgeEnabled: isRecord(env.config.forge) && env.config.forge.enabled === true,
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,

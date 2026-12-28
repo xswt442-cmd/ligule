@@ -25,6 +25,8 @@ import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
 import { createLspPlugin } from '../tools/lsp.js';
 import { createTeamTools } from '../tools/team.js';
+import { createForgeTool } from '../tools/forge.js';
+import { createForgeService } from '../forge/index.js';
 import { lspConfigOf } from '../lsp/config.js';
 import { createLspService } from '../lsp/manager.js';
 import { createDeferredToolState, createToolSearchPlugin } from '../tools/tool-search.js';
@@ -106,6 +108,9 @@ export async function settingsToolCatalog({ config, provider, policy, directory,
           teamId: 'settings-catalog',
           sessionId: 'settings-catalog',
         })]
+      : []),
+    ...(typeof config.forge === 'object' && config.forge !== null && (config.forge as Record<string, unknown>).enabled === true
+      ? [createForgeTool({ forgeService: createForgeService() })]
       : []),
     ...(toolsDeferThresholdOf(config) > 0
       ? [createToolSearchPlugin({ kernel, state: createDeferredToolState() })]

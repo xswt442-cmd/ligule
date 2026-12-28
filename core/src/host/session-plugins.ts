@@ -21,7 +21,9 @@ import { createMemoryPlugin } from '../tools/memory.js';
 import { createCodeModePlugin } from '../tools/code-mode.js';
 import { createLspPlugin } from '../tools/lsp.js';
 import { createTeamTools } from '../tools/team.js';
+import { createForgeTool } from '../tools/forge.js';
 import { createToolSearchPlugin, type DeferredToolState } from '../tools/tool-search.js';
+import type { ForgeService } from '../forge/types.js';
 import type { TeamMessageBoard } from '../team/messages.js';
 import type { TeamTaskStore } from '../team/tasks.js';
 import type { LspConfig, LspService } from '../lsp/types.js';
@@ -72,12 +74,14 @@ interface SessionPluginContext {
   readonly teamMessageBoard?: TeamMessageBoard;
   readonly teamId?: string;
   readonly teamEnabled?: boolean;
+  readonly forgeService?: ForgeService;
+  readonly forgeEnabled?: boolean;
   currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, teamTaskStore, teamMessageBoard, teamId, teamEnabled, currentPermission,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, teamTaskStore, teamMessageBoard, teamId, teamEnabled, forgeService, forgeEnabled, currentPermission,
 }: SessionPluginContext) {
   const effectiveCodemodeConfig = codemodeConfig ?? codemodeConfigOf({});
   return loadAssembly(kernel, [
@@ -132,6 +136,9 @@ export function assembleSessionPlugins({
           teamId: teamId ?? id,
           sessionId: id,
         })]
+      : []),
+    ...(forgeEnabled === true && forgeService !== undefined
+      ? [createForgeTool({ forgeService })]
       : []),
     subagents,
   ]);
