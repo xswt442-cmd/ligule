@@ -14,6 +14,8 @@ import { scanBeforeEnable } from '../security/shield.js';
 export interface ReloadGeneration<T> {
   readonly value: T;
   readonly digest?: string;
+  /** Optional files/directories scanned with AgentShield before committing this staged generation. */
+  readonly securityTargets?: readonly string[];
   dispose(): void | Promise<void>;
 }
 
@@ -128,6 +130,14 @@ export function createRuntimeReloader<T>(options: RuntimeReloaderOptions<T>): Ru
       staged = await build();
       if (!staged || typeof staged.dispose !== 'function') {
         throw new KernelError('runtime_reload_invalid_generation');
+      }
+      if (staged.securityTargets && staged.securityTargets.length > 0) {
+        try {
+          await scanBeforeEnable(staged.securityTargets);
+        } catch (scanError) {
+          await staged.dispose();
+          throw scanError;
+        }
       }
     } catch (error) {
       return {

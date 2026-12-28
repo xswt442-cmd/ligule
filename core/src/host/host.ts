@@ -4424,14 +4424,23 @@ export function createHost({
           if (message.params.trusted === true) {
             const env = await environmentFor(message.params.projectRoot);
             const serverName = typeof message.params.server === 'string' ? message.params.server : '';
-            const configs = await currentMcpConfigs(env);
-            const target = configs.find((item) => item.name === serverName);
-            if (target !== undefined) {
-              const findings = scanSecurityContent(`mcp:${target.name}.json`, JSON.stringify(target));
+            const latestLayers = await loadConfigLayers({ projectRoot: env.projectRoot });
+            const rawConfig = createConfig({
+              ...latestLayers,
+              ...(env.layers.flag === undefined ? {} : { flag: env.layers.flag }),
+            });
+            const rawServers = isRecord(rawConfig.mcp) && isRecord(rawConfig.mcp.servers)
+              ? rawConfig.mcp.servers
+              : undefined;
+            const rawTarget = rawServers !== undefined && Object.hasOwn(rawServers, serverName)
+              ? rawServers[serverName]
+              : undefined;
+            if (rawTarget !== undefined) {
+              const findings = scanSecurityContent(`mcp:${serverName}.json`, JSON.stringify(rawTarget));
               const critical = findings.filter((f) => f.severity === 'critical');
               if (critical.length > 0) {
                 throw new KernelError('security_shield_blocked', {
-                  detail: `blocked MCP server ${target.name} by ${critical.length} critical finding(s): ${[...new Set(critical.map((f) => f.ruleId))].join(', ')}`,
+                  detail: `blocked MCP server ${serverName} by ${critical.length} critical finding(s): ${[...new Set(critical.map((f) => f.ruleId))].join(', ')}`,
                 });
               }
             }
@@ -4711,6 +4720,7 @@ export function createHost({
               return {
                 value: { inspection, environment: nextEnv, stagedSessionProviders },
                 digest: inspection.bundles.map((b) => b.digest ?? '').join(':'),
+                securityTargets: nextEnv.extensions.paths,
                 dispose() {
                   for (const sp of stagedSessionProviders.values()) {
                     closeOwnedProvider(sp, [env.provider, nextEnv.provider]);

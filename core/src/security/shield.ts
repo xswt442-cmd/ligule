@@ -3,8 +3,8 @@
  * Profiles, modes, and MCP configurations. Heuristic detection only — complements
  * runtime sandboxing and Policy enforcement rather than replacing them.
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../errors.js';
 import { redactMemoryText } from '../memory/redact.js';
 
@@ -70,7 +70,7 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     severity: 'critical',
     summary: 'Possible plaintext secret assigned in configuration',
     remediation: 'Reference an environment variable name instead of embedding a literal secret value.',
-    pattern: /"(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)"\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{12,})"/i,
+    pattern: /(?:"(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)"\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{12,})"|\b(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\s*=\s*["'](?!\$\{|<|\s*$)(?:[^"']{12,})["'])/i,
     extensions: CONFIG_EXTENSIONS,
   },
   {
@@ -125,7 +125,7 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     severity: 'high',
     summary: 'Configuration attempts to disable safety or approval gates',
     remediation: 'Keep Policy enforcement and approval gates enabled.',
-    pattern: /"(?:disablePolicy|skipApproval|failOpen)"\s*:\s*true/i,
+    pattern: /(?:"(?:disablePolicy|skipApproval|failOpen)"\s*:\s*true|\b(?:disablePolicy|skipApproval|failOpen)\s*=\s*true)/i,
     extensions: CONFIG_EXTENSIONS,
   },
   {
@@ -133,7 +133,7 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     severity: 'high',
     summary: 'Configuration exposes filesystem root as workspace or allowed directory',
     remediation: 'Restrict MCP/Profile roots to the specific project directory.',
-    pattern: /"(?:root|roots|allowedRoot|workspaceRoot)"\s*:\s*"(?:\/|[A-Za-z]:\\\\?)"/i,
+    pattern: /(?:"(?:root|roots|allowedRoot|workspaceRoot)"\s*:\s*"(?:\/|[A-Za-z]:\\\\?)"|\b(?:root|roots|allowedRoot|workspaceRoot)\s*=\s*["'](?:\/|[A-Za-z]:\\\\?)["'])/i,
     extensions: CONFIG_EXTENSIONS,
   },
   {
@@ -141,17 +141,26 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     severity: 'high',
     summary: 'Unrestricted wildcard command allowlist detected',
     remediation: 'Replace "*" with explicit allowed command names or prefixes.',
-    pattern: /"(?:allowCommands|allowedCommands|commands)"\s*:\s*\[\s*"\*"\s*\]/i,
+    pattern: /(?:"(?:allowCommands|allowedCommands|commands)"\s*:\s*\[\s*"\*"\s*\]|\b(?:allowCommands|allowedCommands|commands|allow)\s*=\s*\[\s*["']\*["']\s*\])/i,
     extensions: CONFIG_EXTENSIONS,
   },
 ]);
 
 function redactEvidence(lineText: string): string {
-  const jsonRedacted = lineText
+  let redacted = lineText
     .trim()
-    .replace(/("(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)")\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{4,})"/gi, '$1: "[REDACTED:secret_env]"');
-  const redacted = redactMemoryText(jsonRedacted).text;
+    .replace(/("(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)")\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{4,})"/gi, '$1: "[REDACTED:secret_env]"')
+    .replace(/\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\s*=\s*(["'])(?!\$\{|<|\s*$)(?:[^"']{4,})\2/gi, '$1=$2[REDACTED:secret_env]$2');
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(redacted)) {
+    redacted = redacted.replace(/(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*$/i, '$1 [REDACTED:private_key]');
+  }
+  redacted = redactMemoryText(redacted).text;
   return redacted.length > 160 ? `${redacted.slice(0, 157)}...` : redacted;
+}
+
+function isWithinRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 /**
@@ -183,7 +192,12 @@ export function scanSecurityContent(file: string, content: string): SecurityFind
   return findings;
 }
 
-async function collectFiles(target: string, out: string[]): Promise<void> {
+async function collectFiles(
+  target: string,
+  scanRoot: string,
+  visitedDirs: Set<string>,
+  out: string[],
+): Promise<void> {
   let info;
   try {
     info = await stat(target);
@@ -195,21 +209,27 @@ async function collectFiles(target: string, out: string[]): Promise<void> {
       detail: `cannot access scan target ${target}: ${code ?? String(error)}`,
     });
   }
+  const canonical = await realpath(target);
+  if (!isWithinRoot(scanRoot, canonical)) {
+    throw new KernelError('security_scan_symlink_escape', {
+      detail: `scan target escapes root ${scanRoot}: ${target}`,
+    });
+  }
   if (info.isFile()) {
-    if (TEXT_EXTENSIONS.has(extname(target).toLowerCase())) out.push(target);
+    if (TEXT_EXTENSIONS.has(extname(canonical).toLowerCase())) out.push(canonical);
     return;
   }
   if (!info.isDirectory()) return;
-  const entries = await readdir(target, { withFileTypes: true });
+  if (visitedDirs.has(canonical)) return;
+  visitedDirs.add(canonical);
+  const entries = await readdir(canonical, { withFileTypes: true });
   for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) continue;
-    const child = join(target, entry.name);
-    if (entry.isDirectory()) {
-      await collectFiles(child, out);
+    const child = join(canonical, entry.name);
+    if (entry.isDirectory() || entry.isSymbolicLink()) {
+      await collectFiles(child, scanRoot, visitedDirs, out);
     } else if (entry.isFile() && TEXT_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
       out.push(child);
-    } else if (entry.isSymbolicLink()) {
-      await collectFiles(child, out);
     }
   }
 }
@@ -220,7 +240,20 @@ async function collectFiles(target: string, out: string[]): Promise<void> {
 export async function scanSecurityTargets(targets: readonly string[]): Promise<SecurityScanReport> {
   const files: string[] = [];
   for (const target of targets) {
-    await collectFiles(target, files);
+    const resolvedTarget = resolve(target);
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await realpath(resolvedTarget);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') continue;
+      throw new KernelError('security_scan_failed', {
+        cause: error,
+        detail: `cannot access scan target ${resolvedTarget}: ${code ?? String(error)}`,
+      });
+    }
+    const visitedDirs = new Set<string>();
+    await collectFiles(canonicalRoot, canonicalRoot, visitedDirs, files);
   }
   const uniqueFiles = [...new Set(files)];
   const findings: SecurityFinding[] = [];
@@ -245,17 +278,27 @@ export async function scanSecurityTargets(targets: readonly string[]): Promise<S
   };
 }
 
+export class SecurityShieldBlockedError extends KernelError {
+  readonly report: SecurityScanReport;
+
+  constructor(report: SecurityScanReport, detail: string) {
+    super('security_shield_blocked', { detail });
+    this.report = report;
+  }
+}
+
 /**
- * Pre-enable fail-closed guard. Throws `security_shield_blocked` when any
- * `critical` finding is detected in the target files/directories.
+ * Pre-enable fail-closed guard. Throws `security_shield_blocked` (with structured
+ * `report` attached) when any `critical` finding is detected in the targets.
  */
 export async function scanBeforeEnable(targets: readonly string[]): Promise<SecurityScanReport> {
   const report = await scanSecurityTargets(targets);
   if (report.blocked) {
     const rules = [...new Set(report.findings.filter((f) => f.severity === 'critical').map((f) => f.ruleId))];
-    throw new KernelError('security_shield_blocked', {
-      detail: `blocked by ${report.counts.critical} critical finding(s): ${rules.join(', ')}`,
-    });
+    throw new SecurityShieldBlockedError(
+      report,
+      `blocked by ${report.counts.critical} critical finding(s): ${rules.join(', ')}`,
+    );
   }
   return report;
 }

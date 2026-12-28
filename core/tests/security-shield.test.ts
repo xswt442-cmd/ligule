@@ -63,6 +63,33 @@ test('AgentShield detects plaintext secrets with redaction, dangerous hooks, pro
     const cleanReport = await scanSecurityTargets([cleanSkill, cleanExt]);
     assert.equal(cleanReport.blocked, false);
     assert.equal(cleanReport.counts.critical, 0);
+
+    // TOML configuration rules and single-line PEM redaction.
+    const tomlBad = join(dir, 'config.toml');
+    writeFileSync(tomlBad, [
+      'MY_TOML_API_KEY = "super-secret-toml-value-9999"',
+      'disablePolicy = true',
+      'allow = ["*"]',
+    ].join('\n'), 'utf8');
+    const tomlReport = await scanSecurityTargets([tomlBad]);
+    assert.equal(tomlReport.blocked, true);
+    assert.ok(tomlReport.findings.some((f) => f.ruleId === 'secret.mcp_env_literal'));
+    assert.ok(tomlReport.findings.some((f) => f.ruleId === 'config.disable_safety_gate'));
+    assert.ok(tomlReport.findings.some((f) => f.ruleId === 'config.wildcard_command'));
+    for (const finding of tomlReport.findings) {
+      assert.equal(finding.evidenceRedacted.includes('super-secret-toml-value-9999'), false);
+    }
+
+    // scanBeforeEnable attaches structured report to SecurityShieldBlockedError.
+    await assert.rejects(
+      () => scanBeforeEnable([tomlBad]),
+      (err: unknown) => {
+        const typed = err as { code?: string; report?: { blocked?: boolean; counts?: { critical?: number } } };
+        return typed.code === 'security_shield_blocked'
+          && typed.report?.blocked === true
+          && (typed.report?.counts?.critical ?? 0) >= 1;
+      },
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
