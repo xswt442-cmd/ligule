@@ -3,7 +3,7 @@
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { KernelError } from '../../errors.js';
-import { isLoopbackHostname } from '../service.js';
+import { checkedAdapterBaseUrl } from './shared.js';
 import type { ImAdapter, ImOutboundMessage } from '../types.js';
 
 export interface FeishuAdapterOptions {
@@ -15,20 +15,12 @@ export interface FeishuAdapterOptions {
   readonly timeoutMs?: number;
 }
 
-function checkedBaseUrl(raw: string, allowInsecureLoopback: boolean): string {
-  const parsed = new URL(raw);
-  if (parsed.protocol === 'https:') return raw.replace(/\/+$/, '');
-  if (parsed.protocol === 'http:' && allowInsecureLoopback && isLoopbackHostname(parsed.hostname)) {
-    return raw.replace(/\/+$/, '');
-  }
-  throw new KernelError('im_adapter_insecure_url', { detail: parsed.protocol });
-}
-
 export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & {
+  sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }>;
   verifyEventSignature(timestamp: string, nonce: string, rawBody: string, signature: string): boolean;
 } {
   const id = options.id ?? 'feishu';
-  const baseUrl = checkedBaseUrl(options.apiBaseUrl ?? 'https://open.feishu.cn', options.allowInsecureLoopback === true);
+  const baseUrl = checkedAdapterBaseUrl(options.apiBaseUrl ?? 'https://open.feishu.cn', options.allowInsecureLoopback === true);
   const timeoutMs = options.timeoutMs ?? 10_000;
 
   function requireToken(): string {
@@ -53,6 +45,33 @@ export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & 
           receive_id: message.chatKey,
           msg_type: 'text',
           content: JSON.stringify({ text: message.text }),
+        }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        throw new KernelError('im_feishu_send_failed', { detail: String(response.status) });
+      }
+      const data = await response.json() as { code?: number; data?: { message_id?: string } };
+      if (data.code !== 0) {
+        throw new KernelError('im_feishu_send_rejected', { detail: String(data.code) });
+      }
+      return data.data?.message_id === undefined
+        ? {}
+        : { platformRef: data.data.message_id };
+    },
+    async sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }> {
+      const token = requireToken();
+      const response = await fetch(`${baseUrl}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          receive_id: message.chatKey,
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
         }),
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),

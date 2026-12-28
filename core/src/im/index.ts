@@ -4,7 +4,7 @@ export {
   isLoopbackHostname,
   type ImServiceOptions,
 } from './service.js';
-export { createTelegramAdapter, type TelegramAdapterOptions } from './adapters/telegram.js';
+export { createTelegramAdapter, parseTelegramApprovalCallback, type TelegramAdapterOptions, type TelegramApprovalCallback } from './adapters/telegram.js';
 export { createFeishuAdapter, type FeishuAdapterOptions } from './adapters/feishu.js';
 export type {
   ImAdapter,

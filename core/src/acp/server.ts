@@ -16,7 +16,6 @@ import { loadHostEnvironment } from '../host/environment.js';
 import { createHost } from '../host/host.js';
 import {
   ACP_MAX_FRAME_BYTES,
-  ACP_MAX_IMAGE_BYTES,
   ACP_PROTOCOL_VERSION,
   type AcpContentBlock,
   type AcpInitializeResult,
@@ -43,7 +42,6 @@ function parsePromptBlocks(raw: unknown): string {
     throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_invalid');
   }
   const parts: string[] = [];
-  let imageBytes = 0;
   for (const item of raw) {
     if (!isRecord(item) || typeof item.type !== 'string') {
       throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_block_invalid');
@@ -55,18 +53,7 @@ function parsePromptBlocks(raw: unknown): string {
       }
       parts.push(block.text);
     } else if (block.type === 'image') {
-      if (typeof block.mimeType !== 'string' || !/^image\/(png|jpeg|webp|gif)$/i.test(block.mimeType)) {
-        throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_image_type_invalid');
-      }
-      if (typeof block.data !== 'string' || block.data.length === 0) {
-        throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_image_data_invalid');
-      }
-      const decodedBytes = Buffer.byteLength(block.data, 'base64');
-      imageBytes += decodedBytes;
-      if (decodedBytes <= 0 || imageBytes > ACP_MAX_IMAGE_BYTES) {
-        throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_image_too_large');
-      }
-      parts.push(`[attached image: ${block.mimeType}, ${decodedBytes} bytes]`);
+      throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_image_unsupported');
     } else {
       throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_block_unsupported');
     }
@@ -360,7 +347,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           agentCapabilities: {
             experimental: true,
             sessions: { new: true, load: true, list: true, close: true },
-            prompt: { text: true, image: true, streaming: true },
+            prompt: { text: true, image: false, streaming: true },
             cancel: true,
             setModel: true,
             approvals: operatorEnabled ? 'bidirectional' : 'deny',

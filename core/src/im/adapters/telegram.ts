@@ -2,7 +2,7 @@
  * @experimental Minimal Telegram Bot HTTP API adapter.
  */
 import { KernelError } from '../../errors.js';
-import { isLoopbackHostname } from '../service.js';
+import { checkedAdapterBaseUrl } from './shared.js';
 import type { ImAdapter, ImOutboundMessage } from '../types.js';
 
 export interface TelegramAdapterOptions {
@@ -13,20 +13,49 @@ export interface TelegramAdapterOptions {
   readonly timeoutMs?: number;
 }
 
-function checkedBaseUrl(raw: string, allowInsecureLoopback: boolean): string {
-  const parsed = new URL(raw);
-  if (parsed.protocol === 'https:') return raw.replace(/\/+$/, '');
-  if (parsed.protocol === 'http:' && allowInsecureLoopback && isLoopbackHostname(parsed.hostname)) {
-    return raw.replace(/\/+$/, '');
+export interface TelegramApprovalCallback {
+  readonly callbackQueryId: string;
+  readonly chatKey: string;
+  readonly senderId: string;
+  readonly requestId: string;
+  readonly decision: 'allow' | 'deny';
+  readonly source: 'im';
+}
+
+export function parseTelegramApprovalCallback(update: unknown): TelegramApprovalCallback | undefined {
+  if (typeof update !== 'object' || update === null) return undefined;
+  const cb = (update as { callback_query?: unknown }).callback_query;
+  if (typeof cb !== 'object' || cb === null) return undefined;
+  const record = cb as {
+    id?: unknown;
+    data?: unknown;
+    from?: { id?: unknown };
+    message?: { chat?: { id?: unknown } };
+  };
+  if (typeof record.id !== 'string' || typeof record.data !== 'string') return undefined;
+  const match = /^(allow|deny):([A-Za-z0-9._-]{1,160})$/.exec(record.data);
+  if (!match) return undefined;
+  const chatId = record.message?.chat?.id;
+  const senderId = record.from?.id;
+  if ((typeof chatId !== 'string' && typeof chatId !== 'number') || (typeof senderId !== 'string' && typeof senderId !== 'number')) {
+    return undefined;
   }
-  throw new KernelError('im_adapter_insecure_url', { detail: parsed.protocol });
+  return {
+    callbackQueryId: record.id,
+    chatKey: String(chatId),
+    senderId: String(senderId),
+    requestId: match[2]!,
+    decision: match[1] as 'allow' | 'deny',
+    source: 'im',
+  };
 }
 
 export function createTelegramAdapter(options: TelegramAdapterOptions): ImAdapter & {
   pollUpdates(offset?: number): Promise<unknown[]>;
+  answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void>;
 } {
   const id = options.id ?? 'telegram';
-  const baseUrl = checkedBaseUrl(options.apiBaseUrl ?? 'https://api.telegram.org', options.allowInsecureLoopback === true);
+  const baseUrl = checkedAdapterBaseUrl(options.apiBaseUrl ?? 'https://api.telegram.org', options.allowInsecureLoopback === true);
   const timeoutMs = options.timeoutMs ?? 10_000;
 
   function requireToken(): string {
@@ -79,6 +108,22 @@ export function createTelegramAdapter(options: TelegramAdapterOptions): ImAdapte
         throw new KernelError('im_telegram_poll_invalid');
       }
       return data.result;
+    },
+    async answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+      const token = requireToken();
+      const response = await fetch(`${baseUrl}/bot${token}/answerCallbackQuery`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          callback_query_id: callbackQueryId,
+          ...(text === undefined ? {} : { text }),
+        }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        throw new KernelError('im_telegram_callback_failed', { detail: String(response.status) });
+      }
     },
   };
 }
