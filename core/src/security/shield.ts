@@ -32,8 +32,32 @@ interface SecurityRule {
   readonly severity: SecuritySeverity;
   readonly summary: string;
   readonly remediation: string;
-  readonly pattern: RegExp;
+  readonly pattern?: RegExp;
+  readonly matchLine?: (lineText: string) => boolean;
   readonly extensions?: ReadonlySet<string>;
+}
+
+const SECRET_KEY_NAME_RE = /(?:API_KEY|SECRET|TOKEN|PASSWORD)/i;
+const JSON_STRING_PAIR_RE = /"([A-Za-z0-9_]+)"\s*:\s*"([^"]*)"/g;
+const TOML_STRING_PAIR_RE = /\b([A-Za-z0-9_]+)\s*=\s*(["'])([^"']*)\2/g;
+const PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
+
+function isLiteralSecretValue(value: string, minLength: number): boolean {
+  if (value.length < minLength) return false;
+  if (value.startsWith('${') || value.startsWith('<')) return false;
+  return value.trim().length > 0;
+}
+
+function hasSecretConfigLiteral(lineText: string, minLength: number): boolean {
+  JSON_STRING_PAIR_RE.lastIndex = 0;
+  for (const match of lineText.matchAll(JSON_STRING_PAIR_RE)) {
+    if (SECRET_KEY_NAME_RE.test(match[1]!) && isLiteralSecretValue(match[2]!, minLength)) return true;
+  }
+  TOML_STRING_PAIR_RE.lastIndex = 0;
+  for (const match of lineText.matchAll(TOML_STRING_PAIR_RE)) {
+    if (SECRET_KEY_NAME_RE.test(match[1]!) && isLiteralSecretValue(match[3]!, minLength)) return true;
+  }
+  return false;
 }
 
 const TEXT_EXTENSIONS = new Set(['.md', '.txt', '.js', '.mjs', '.cjs', '.ts', '.toml', '.json', '.yaml', '.yml']);
@@ -70,7 +94,7 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     severity: 'critical',
     summary: 'Possible plaintext secret assigned in configuration',
     remediation: 'Reference an environment variable name instead of embedding a literal secret value.',
-    pattern: /(?:"(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)"\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{12,})"|\b(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\s*=\s*["'](?!\$\{|<|\s*$)(?:[^"']{12,})["'])/i,
+    matchLine: (lineText) => hasSecretConfigLiteral(lineText, 12),
     extensions: CONFIG_EXTENSIONS,
   },
   {
@@ -147,12 +171,23 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
 ]);
 
 function redactEvidence(lineText: string): string {
+  JSON_STRING_PAIR_RE.lastIndex = 0;
   let redacted = lineText
     .trim()
-    .replace(/("(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)")\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{4,})"/gi, '$1: "[REDACTED:secret_env]"')
-    .replace(/\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)\s*=\s*(["'])(?!\$\{|<|\s*$)(?:[^"']{4,})\2/gi, '$1=$2[REDACTED:secret_env]$2');
-  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(redacted)) {
-    redacted = redacted.replace(/(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*$/i, '$1 [REDACTED:private_key]');
+    .replace(JSON_STRING_PAIR_RE, (full, key: string, value: string) => (
+      SECRET_KEY_NAME_RE.test(key) && isLiteralSecretValue(value, 4)
+        ? `"${key}": "[REDACTED:secret_env]"`
+        : full
+    ));
+  TOML_STRING_PAIR_RE.lastIndex = 0;
+  redacted = redacted.replace(TOML_STRING_PAIR_RE, (full, key: string, quote: string, value: string) => (
+    SECRET_KEY_NAME_RE.test(key) && isLiteralSecretValue(value, 4)
+      ? `${key}=${quote}[REDACTED:secret_env]${quote}`
+      : full
+  ));
+  const pemMatch = PEM_HEADER_RE.exec(redacted);
+  if (pemMatch !== null) {
+    redacted = `${redacted.slice(0, pemMatch.index + pemMatch[0].length)} [REDACTED:private_key]`;
   }
   redacted = redactMemoryText(redacted).text;
   return redacted.length > 160 ? `${redacted.slice(0, 157)}...` : redacted;
@@ -176,7 +211,8 @@ export function scanSecurityContent(file: string, content: string): SecurityFind
     if (rule.extensions && !rule.extensions.has(ext)) continue;
     for (let index = 0; index < lines.length; index += 1) {
       const lineText = lines[index]!;
-      if (rule.pattern.test(lineText)) {
+      const matched = rule.matchLine ? rule.matchLine(lineText) : rule.pattern?.test(lineText) === true;
+      if (matched) {
         findings.push({
           ruleId: rule.ruleId,
           severity: rule.severity,
