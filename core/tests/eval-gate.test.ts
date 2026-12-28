@@ -66,15 +66,15 @@ test('eval-gate canonical hashes, append-only SQLite triggers, atomic promotion,
     assert.equal(promoted.verdict, 'promoted');
     assert.equal(getActiveCandidate(db)?.candidateId, candGood.id);
 
-    // 4. Health failure triggers rolled_back and restores baseline pointer
+    // 4. Health failure triggers rolled_back and preserves the current healthy active pointer (candGood)
     const rolledBack = runPairedEvaluation(db, {
       candidateHash: candBadHealth.contentHash,
-      baselineHash: base.contentHash,
+      baselineHash: candGood.contentHash,
       seeds: [1, 2, 3],
       measurements: {
         format: 'recorded-v1',
         scores: {
-          [base.contentHash]: { '1': 0.5, '2': 0.6, '3': 0.5 },
+          [candGood.contentHash]: { '1': 0.5, '2': 0.6, '3': 0.5 },
           [candBadHealth.contentHash]: { '1': 0.9, '2': 0.9, '3': 0.9 },
         },
         health: { [candBadHealth.contentHash]: false },
@@ -86,7 +86,51 @@ test('eval-gate canonical hashes, append-only SQLite triggers, atomic promotion,
       now: 3000,
     });
     assert.equal(rolledBack.verdict, 'rolled_back');
-    assert.equal(getActiveCandidate(db)?.candidateId, base.id);
+    assert.equal(getActiveCandidate(db)?.candidateId, candGood.id);
+
+    // 4b. NaN thresholds fail closed with eval_gate_threshold_invalid
+    assert.throws(
+      () => runPairedEvaluation(db, {
+        candidateHash: candBadHealth.contentHash,
+        baselineHash: candGood.contentHash,
+        seeds: [1, 2, 3],
+        measurements: {
+          format: 'recorded-v1',
+          scores: {
+            [candGood.contentHash]: { '1': 0.5, '2': 0.6, '3': 0.5 },
+            [candBadHealth.contentHash]: { '1': 0.1, '2': 0.1, '3': 0.1 },
+          },
+          health: { [candBadHealth.contentHash]: true },
+        },
+        minSamples: 3,
+        minMeanDelta: Number.NaN,
+        minWinRate: 0.5,
+        now: 3001,
+      }),
+      (err: unknown) => (err as { code?: string }).code === 'eval_gate_threshold_invalid',
+    );
+
+    // 4c. Stale baselineHash that does not match active candidate is rejected
+    assert.throws(
+      () => runPairedEvaluation(db, {
+        candidateHash: candBadHealth.contentHash,
+        baselineHash: base.contentHash,
+        seeds: [1, 2, 3],
+        measurements: {
+          format: 'recorded-v1',
+          scores: {
+            [base.contentHash]: { '1': 0.5, '2': 0.6, '3': 0.5 },
+            [candBadHealth.contentHash]: { '1': 0.9, '2': 0.9, '3': 0.9 },
+          },
+          health: { [candBadHealth.contentHash]: false },
+        },
+        minSamples: 3,
+        minMeanDelta: 0.1,
+        minWinRate: 0.66,
+        now: 3002,
+      }),
+      (err: unknown) => (err as { code?: string }).code === 'eval_gate_baseline_not_active',
+    );
 
     const audit = listAudit(db);
     assert.ok(audit.some((a) => a.action === 'promoted'));

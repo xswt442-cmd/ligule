@@ -220,7 +220,7 @@ test('v0.1.10 ecosystem & security end-to-end regression across ACP, Cron, Webho
       body: whBody,
     });
     assert.equal(badRes.status, 401);
-    const goodSig = signWebhookPayload('v0110-e2e-webhook-secret', clock.now(), whBody);
+    const goodSig = signWebhookPayload('v0110-e2e-webhook-secret', clock.now(), whBody, whAuto.id, 'e2e-evt-1');
     const ok1 = await fetch(`${webhook.url}/webhooks/${whAuto.id}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-ligule-timestamp': String(clock.now()), 'x-ligule-signature': goodSig },
@@ -281,11 +281,11 @@ test('v0.1.10 ecosystem & security end-to-end regression across ACP, Cron, Webho
     assert.equal(promoted.verdict, 'promoted');
     const rb = runPairedEvaluation(db, {
       candidateHash: bad.contentHash,
-      baselineHash: base.contentHash,
+      baselineHash: good.contentHash,
       seeds: [1, 2],
       measurements: {
         format: 'recorded-v1',
-        scores: { [base.contentHash]: { '1': 0.5, '2': 0.5 }, [bad.contentHash]: { '1': 0.9, '2': 0.9 } },
+        scores: { [good.contentHash]: { '1': 0.5, '2': 0.5 }, [bad.contentHash]: { '1': 0.9, '2': 0.9 } },
         health: { [bad.contentHash]: false },
       },
       minSamples: 2,
@@ -294,7 +294,7 @@ test('v0.1.10 ecosystem & security end-to-end regression across ACP, Cron, Webho
       now: clock.now() + 5,
     });
     assert.equal(rb.verdict, 'rolled_back');
-    assert.equal(getActiveCandidate(db)?.candidateId, base.id);
+    assert.equal(getActiveCandidate(db)?.candidateId, good.id);
     assert.throws(() => db.prepare('DELETE FROM harness_eval_audit;').run());
 
     // 6. AgentShield blocks reload of critical extension fixture.

@@ -155,7 +155,7 @@ test('durable cron wakes on fake clock, recovers across DB reopen, coalesces mis
     assert.equal(getAutomation(db2, badAuto.id)?.lastStatus, 'failed');
   } finally {
     for (const close of closers.reverse()) {
-      try { close(); } catch {}
+      close();
     }
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

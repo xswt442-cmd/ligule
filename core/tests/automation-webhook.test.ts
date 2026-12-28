@@ -78,7 +78,7 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
       headers: {
         'content-type': 'application/json',
         'x-ligule-timestamp': String(oldTs),
-        'x-ligule-signature': signWebhookPayload('super-secret-webhook-key', oldTs, body),
+        'x-ligule-signature': signWebhookPayload('super-secret-webhook-key', oldTs, body, auto.id, 'evt-1'),
       },
       body,
     });
@@ -86,7 +86,7 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
     assert.equal(triggers.length, 0);
 
     // 4. Valid signature -> 200, triggers once
-    const sig = signWebhookPayload('super-secret-webhook-key', currentNow, body);
+    const sig = signWebhookPayload('super-secret-webhook-key', currentNow, body, auto.id, 'evt-1');
     const rOk = await fetch(url, {
       method: 'POST',
       headers: {
@@ -102,6 +102,41 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
     assert.equal(okJson.deduplicated, false);
     assert.equal(okJson.eventId, 'evt-1');
     assert.deepEqual(triggers, ['evt-1']);
+
+    // 4b. Tampering x-ligule-event-id header fails HMAC verification -> 401
+    const rTamperedEvent = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-event-id': 'evt-tampered',
+        'x-ligule-signature': sig,
+      },
+      body,
+    });
+    assert.equal(rTamperedEvent.status, 401);
+    assert.deepEqual(triggers, ['evt-1']);
+
+    // 4c. Cross-endpoint replay against another automationId fails HMAC verification -> 401
+    const auto2 = addAutomation(db, {
+      id: 'wh-2',
+      kind: 'webhook',
+      name: 'other-hook',
+      workspaceIdentity: dir,
+      grantId: 'grant-ok',
+      promptTemplate: 'other',
+      now: currentNow,
+    });
+    const rCrossEndpoint = await fetch(`${webhook.url}/webhooks/${auto2.id}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': sig,
+      },
+      body,
+    });
+    assert.equal(rCrossEndpoint.status, 401);
 
     // 5. Duplicate eventId -> 200 deduplicated: true, still only 1 trigger
     const rDup = await fetch(url, {
@@ -126,7 +161,7 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
       headers: {
         'content-type': 'application/json',
         'x-ligule-timestamp': String(currentNow),
-        'x-ligule-signature': signWebhookPayload('super-secret-webhook-key', currentNow, body2),
+        'x-ligule-signature': signWebhookPayload('super-secret-webhook-key', currentNow, body2, auto.id, 'evt-2'),
       },
       body: body2,
     });

@@ -211,7 +211,7 @@ test('ACP server handles initialize, session lifecycle, prompt streaming, cancel
   } finally {
     releaseDelayed?.();
     input.end();
-    await serverPromise.catch(() => {});
+    await serverPromise;
     server.close();
     if (prevHome === undefined) delete process.env.LIGULE_HOME;
     else process.env.LIGULE_HOME = prevHome;

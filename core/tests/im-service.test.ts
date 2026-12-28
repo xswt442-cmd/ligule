@@ -131,13 +131,25 @@ test('IM service enforces allowlist, inbound dedup, outbound idempotency, uncert
     assert.equal(uncertainReplay.reused, true);
     assert.equal(failingCalls, 1);
 
-    // 6. SSRF rules block file: and loopback/private URLs
+    // 6. SSRF rules block file:, loopback, private, CGNAT, and IPv4-mapped IPv6 URLs
     await assert.rejects(
       () => im.fetchMedia('file:///etc/passwd'),
       (err: unknown) => (err as { code?: string }).code === 'im_media_protocol_blocked',
     );
     await assert.rejects(
       () => im.fetchMedia('http://127.0.0.1/secret'),
+      (err: unknown) => (err as { code?: string }).code === 'im_media_ssrf_blocked',
+    );
+    await assert.rejects(
+      () => im.fetchMedia('http://[::ffff:127.0.0.1]/secret'),
+      (err: unknown) => (err as { code?: string }).code === 'im_media_ssrf_blocked',
+    );
+    await assert.rejects(
+      () => im.fetchMedia('http://[::ffff:a9fe:a9fe]/latest/meta-data'),
+      (err: unknown) => (err as { code?: string }).code === 'im_media_ssrf_blocked',
+    );
+    await assert.rejects(
+      () => im.fetchMedia('http://100.64.0.1/internal'),
       (err: unknown) => (err as { code?: string }).code === 'im_media_ssrf_blocked',
     );
     await assert.rejects(

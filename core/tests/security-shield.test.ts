@@ -9,11 +9,12 @@ test('AgentShield detects plaintext secrets with redaction, dangerous hooks, pro
   const dir = mkdtempSync(join(tmpdir(), 'ligule-shield-'));
   try {
     const rawKey = 'sk-proj-1234567890abcdefghijklmnop';
+    const customSecret = 'plaintext-secret-value-123456';
     const mcpBad = join(dir, 'mcp.json');
     writeFileSync(mcpBad, JSON.stringify({
       mcpServers: {
         leaky: {
-          env: { OPENAI_API_KEY: rawKey },
+          env: { OPENAI_API_KEY: rawKey, MY_CUSTOM_API_KEY: customSecret },
         },
       },
     }), 'utf8');
@@ -46,9 +47,10 @@ test('AgentShield detects plaintext secrets with redaction, dangerous hooks, pro
     assert.ok(report.findings.some((f) => f.ruleId === 'code.dynamic_eval'));
     assert.ok(report.findings.some((f) => f.ruleId === 'prompt.instruction_override'));
 
-    // Ensure plaintext API key is NEVER echoed in redacted evidence.
+    // Ensure plaintext API keys are NEVER echoed in redacted evidence.
     for (const finding of report.findings) {
       assert.equal(finding.evidenceRedacted.includes(rawKey), false);
+      assert.equal(finding.evidenceRedacted.includes(customSecret), false);
     }
 
     // scanBeforeEnable blocks critical findings.
