@@ -7,21 +7,49 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
+import { createDelegationGrant, delegationPathOf, listDelegationGrants } from '../../core/dist/host/agent-control.js';
+import { setTrusted } from '@ligule/core/kernel/workspace-trust.js';
+
 const execFileAsync = promisify(execFile);
 const cliEntry = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
 
-test('ligule schedule CLI adds, lists, disables, enables, and removes cron automations in SQLite', async () => {
+test('ligule schedule CLI validates trust/grant, adds, lists, disables, enables, and removes cron automations in SQLite', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ligule-cli-schedule-'));
+  const prevHome = process.env.LIGULE_HOME;
+  process.env.LIGULE_HOME = home;
   const env = { ...process.env, LIGULE_HOME: home };
 
   try {
+    await setTrusted(home, true);
+    const grantsPath = delegationPathOf();
+    const grantSnap = await createDelegationGrant(grantsPath, {
+      name: 'cli-schedule-grant',
+      projectRoot: home,
+      maxPermissionProfile: 'read-only',
+      defaultPermissionProfile: 'read-only',
+      maxNetwork: 'disabled',
+      defaultNetwork: 'disabled',
+      defaultPolicy: 'ask',
+      allowedPolicies: ['ask', 'never'],
+      allowOperator: false,
+      confirmFullAccess: false,
+      confirmUnrestrictedNetwork: false,
+      expiresAt: null,
+    }, (await listDelegationGrants(grantsPath)).version);
+    const grantId = grantSnap.grants[grantSnap.grants.length - 1]!.id;
+
+    // Invalid grant fails closed
+    await assert.rejects(() => execFileAsync(process.execPath, [
+      cliEntry, 'schedule', 'add', '--name', 'bad', '--cron', '0 2 * * *', '--grant', 'nonexistent', '--prompt', 'x', '--project', home, '--json',
+    ], { env }));
+
     const added = await execFileAsync(process.execPath, [
       cliEntry,
       'schedule',
       'add',
       '--name', 'nightly-check',
       '--cron', '0 2 * * *',
-      '--grant', 'grant-123',
+      '--grant', grantId,
       '--prompt', 'run nightly check',
       '--project', home,
       '--json',
@@ -48,6 +76,8 @@ test('ligule schedule CLI adds, lists, disables, enables, and removes cron autom
     const empty = await execFileAsync(process.execPath, [cliEntry, 'schedule', 'list', '--json'], { env });
     assert.equal((JSON.parse(empty.stdout) as { automations: unknown[] }).automations.length, 0);
   } finally {
+    if (prevHome === undefined) delete process.env.LIGULE_HOME;
+    else process.env.LIGULE_HOME = prevHome;
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
