@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
-import { createFeishuAdapter, createImService, createTelegramAdapter } from '../dist/im.js';
+import { createFeishuAdapter, createImService, createTelegramAdapter, parseTelegramApprovalCallback } from '../dist/im.js';
 
 test('Telegram and Feishu adapters send over loopback HTTP and verify signatures; non-loopback HTTP rejected', async () => {
   assert.throws(
@@ -34,6 +34,11 @@ test('Telegram and Feishu adapters send over loopback HTTP and verify signatures
       if (req.url?.includes('/getUpdates')) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, result: [{ update_id: 1 }] }));
+        return;
+      }
+      if (req.url?.includes('/answerCallbackQuery')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: true }));
         return;
       }
       if (req.url?.includes('/open-apis/im/v1/messages')) {
@@ -84,11 +89,18 @@ test('Telegram and Feishu adapters send over loopback HTTP and verify signatures
 
     const updates = await tg.pollUpdates();
     assert.equal(updates.length, 1);
+    const cb = parseTelegramApprovalCallback({
+      callback_query: { id: 'cb-1', data: 'allow:req-9', from: { id: 77 }, message: { chat: { id: 100 } } },
+    });
+    assert.deepEqual(cb, { callbackQueryId: 'cb-1', chatKey: '100', senderId: '77', requestId: 'req-9', decision: 'allow', source: 'im' });
+    await tg.answerCallbackQuery('cb-1', 'ok');
 
     const fsReceipt = await im.sendOutbound('feishu', { operationId: 'fs-op-1', chatKey: 'oc_1', text: 'hello fs' });
     assert.equal(fsReceipt.status, 'confirmed');
     assert.equal(fsReceipt.platformRef, 'om_123');
     assert.equal(feishuCalls, 1);
+    const cardRes = await fsAdapter.sendCard({ operationId: 'fs-card-1', chatKey: 'oc_1' }, { header: { title: { content: 'Approval' } } });
+    assert.equal(cardRes.platformRef, 'om_123');
 
     const rawBody = '{"event":"ok"}';
     const goodSig = createHash('sha256').update('1700000000').update('n1').update('fs-encrypt-key').update(rawBody).digest('hex');
