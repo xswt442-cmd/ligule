@@ -181,6 +181,18 @@ for (let index = 0; index < argv.length; index += 1) {
     continue;
   }
   if (arg === '--config' || arg === '--mode') {
+    const isEvalGateConfig = arg === '--config'
+      && positional[0] === 'eval-gate'
+      && positional[1] === 'record';
+    if (isEvalGateConfig) {
+      positional.push(arg);
+      const value = argv[index + 1];
+      if (value !== undefined) {
+        positional.push(value);
+        index += 1;
+      }
+      continue;
+    }
     const value = argv[index + 1];
     if (value === undefined) {
       if (arg === '--config') missingConfigValue = true;
@@ -1773,15 +1785,20 @@ if (invalidLanguage) {
       }
     }
     if (targets.length === 0) {
+      const { homedir } = await import('node:os');
       const { dataRoot } = await import('@ligule/core/tui.js');
       const root = dataRoot();
       targets.push(
         join(root, 'extensions'),
         join(root, 'skills'),
         join(root, 'config.toml'),
+        join(homedir(), '.agents', 'skills'),
+        join(process.cwd(), '.agents', 'skills'),
         join(process.cwd(), '.ligule', 'skills'),
         join(process.cwd(), '.ligule', 'modes'),
         join(process.cwd(), '.ligule', 'mcp.json'),
+        join(process.cwd(), '.ligule', 'config.toml'),
+        join(process.cwd(), '.ligule', 'config.local.toml'),
       );
     }
     const { scanSecurityTargets } = await import('@ligule/core/security.js');
@@ -1826,7 +1843,6 @@ if (invalidLanguage) {
           else if (token === '--evidence-ref') { evidenceRef = rest[i + 1]; i += 1; }
           else throw new KernelError('cli_eval_gate_arg_invalid', { detail: String(token) });
         }
-        if (!configPath && flags.length === 1) configPath = flags[0];
         if (!configPath) throw new KernelError('cli_eval_gate_config_required');
         const config = JSON.parse(await readFile(configPath, 'utf8')) as unknown;
         const recorded = recordCandidate(storage.sqlite, {
@@ -1863,7 +1879,15 @@ if (invalidLanguage) {
           const token = rest[i];
           if (token === '--candidate') { candidateHash = rest[i + 1]; i += 1; }
           else if (token === '--baseline') { baselineHash = rest[i + 1]; i += 1; }
-          else if (token === '--seed') { seeds.push(Number(rest[i + 1])); i += 1; }
+          else if (token === '--seed') {
+            const rawSeed = rest[i + 1];
+            const parsedSeed = Number(rawSeed);
+            if (rawSeed === undefined || !Number.isSafeInteger(parsedSeed)) {
+              throw new KernelError('cli_eval_gate_seed_invalid', { detail: String(rawSeed) });
+            }
+            seeds.push(parsedSeed);
+            i += 1;
+          }
           else if (token === '--measurements') { measurementsPath = rest[i + 1]; i += 1; }
           else if (token === '--evidence-ref') { evidenceRef = rest[i + 1]; i += 1; }
           else if (token === '--min-samples') { minSamples = Number(rest[i + 1]); i += 1; }
@@ -1911,7 +1935,7 @@ if (invalidLanguage) {
     if (sub !== 'status') {
       throw new KernelError('cli_im_subcommand_invalid', { detail: 'expected: im status' });
     }
-    const { readDaemonDescriptor, connectDaemonClient } = await import('@ligule/core/daemon.js');
+    const { readDaemonControlDescriptor, connectDaemonClient } = await import('@ligule/core/daemon.js');
     let source: 'daemon' | 'sqlite' = 'sqlite';
     let imStatus: {
       adapters: readonly string[];
@@ -1920,9 +1944,17 @@ if (invalidLanguage) {
       pendingMessages: number;
       receiptsByStatus: Record<string, number>;
     } | undefined;
-    const desc = await readDaemonDescriptor().catch(() => undefined);
+    const desc = await readDaemonControlDescriptor();
     if (desc !== undefined) {
-      const client = await connectDaemonClient(desc, 'cli', { token: desc.controlToken }).catch(() => undefined);
+      let client: Awaited<ReturnType<typeof connectDaemonClient>> | undefined;
+      try {
+        client = await connectDaemonClient(desc, 'cli', { token: desc.controlToken });
+      } catch (connectError) {
+        const code = (connectError as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT' && code !== 'ECONNREFUSED') {
+          throw connectError;
+        }
+      }
       if (client !== undefined) {
         try {
           imStatus = await client.request('im.status', {}) as typeof imStatus;
@@ -1990,7 +2022,8 @@ if (invalidLanguage) {
         if (!name || !cronExpr || !grantFlag || !promptTemplate) {
           throw new KernelError('cli_schedule_args_required', { detail: 'usage: schedule add --name <n> --cron "<expr>" --grant <id> --prompt "<text>" [--project <root>]' });
         }
-        const workspace = projectFlag ?? process.cwd();
+        const { realpath } = await import('node:fs/promises');
+        const workspace = await realpath(projectFlag ?? process.cwd());
         const { isTrusted } = await import('@ligule/core/kernel/workspace-trust.js');
         if (!(await isTrusted(workspace))) {
           throw new KernelError('control_project_untrusted', { detail: workspace });
@@ -2009,6 +2042,16 @@ if (invalidLanguage) {
       } else if (sub === 'enable' || sub === 'disable') {
         const id = rest[1];
         if (!id) throw new KernelError('cli_schedule_id_required');
+        if (sub === 'enable') {
+          const existing = listAutomations(storage.sqlite).find((item) => item.id === id);
+          if (existing === undefined) throw new KernelError('automation_not_found', { detail: id });
+          const { isTrusted } = await import('@ligule/core/kernel/workspace-trust.js');
+          if (!(await isTrusted(existing.workspaceIdentity))) {
+            throw new KernelError('control_project_untrusted', { detail: existing.workspaceIdentity });
+          }
+          const { delegationPathOf, requireDelegationGrant } = await import('@ligule/core/tui.js');
+          await requireDelegationGrant(delegationPathOf(), existing.grantId, existing.workspaceIdentity);
+        }
         const updated = setAutomationEnabled(storage.sqlite, id, sub === 'enable');
         console.log(jsonFlag ? JSON.stringify({ ok: true, automation: updated }) : `${updated.id}\t${updated.enabled ? 'enabled' : 'disabled'}`);
       } else if (sub === 'remove') {

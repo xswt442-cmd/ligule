@@ -502,7 +502,7 @@ maxCallsPerRun = 64
 ## 生态互联、自评门禁与安全体检
 
 - **ACP stdio 服务端**：运行 `ligule acp --project <绝对目录> [--grant <ID>] [--operator]`，通过按行分隔的 JSON-RPC 2.0（单帧上限 `1 MiB`）对接外部编辑器。默认拒绝需审批操作，传入 `--operator` 且 Grant 允许时可转发双向审批。
-- **定时例程与 Webhook**：使用 `ligule schedule list|add --name <n> --cron "<expr>" --grant <id> --prompt "<text>"|enable <id>|disable <id>|remove <id>` 管理持久化 UTC Cron 例程。Webhook 默认绑定 `127.0.0.1`，经 `timingSafeEqual` 校验 `HMAC-SHA256(timestamp + "." + rawBody)` 与时间窗（默认 `300_000 ms`），并按 `eventId` 去重。
+- **定时例程与 Webhook**：使用 `ligule schedule list|add --name <n> --cron "<expr>" --grant <id> --prompt "<text>"|enable <id>|disable <id>|remove <id>` 管理持久化 UTC Cron 例程。Webhook 默认绑定 `127.0.0.1`，经 `timingSafeEqual` 校验 `HMAC-SHA256(timestamp + "." + automationId + "." + eventId + "." + rawBody)` 与时间窗（默认 `300_000 ms`），并按 `eventId` 去重。
 - **IM 状态查询**：运行 `ligule im status [--json]` 查看已注册适配器、白名单数量、待处理入站消息与回执状态摘要（不含凭据）。出站消息按 `operationId` 幂等，`uncertain` 状态不会自动重发。
 - **Harness 自评门禁**：使用 `ligule eval-gate record|activate-initial|run|audit` 按规范化 SHA-256 管理候选配置、只增 SQLite 审计表与 `recorded-v1` 配对评测，支持原子晋升与健康失败回滚。
 - **AgentShield 静态安全扫描**：运行 `ligule security scan [--path <目录>] [--json]` 扫描 Skill、JS 扩展、模式与 MCP 配置中的明文凭据（报告脱敏）、提示注入、危险代码与过宽权限；命中 `critical` 风险时退出码非零。静态启发式扫描不替代运行时沙箱与 Policy 门禁。

@@ -240,7 +240,8 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
       let result: WebhookTriggerResult;
       try {
         result = await onTrigger({ automation, eventId, timestamp, rawBody: rawText, payload });
-      } catch {
+      } catch (error) {
+        process.stderr.write(`webhook_trigger_failed (${automationId}/${eventId}): ${error instanceof Error ? error.message : String(error)}\n`);
         db.prepare(`
           UPDATE automation_deliveries
           SET status = 'failed'
@@ -273,7 +274,8 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
         ...(result.sessionId === undefined ? {} : { sessionId: result.sessionId }),
         ...(result.runId === undefined ? {} : { runId: result.runId }),
       });
-    } catch {
+    } catch (error) {
+      process.stderr.write(`webhook_internal_error: ${error instanceof Error ? error.message : String(error)}\n`);
       if (!res.headersSent) {
         writeJson(res, 500, { ok: false, error: 'webhook_internal_error' });
       } else {
