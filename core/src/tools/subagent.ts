@@ -8,7 +8,7 @@ import type { DurableEngine } from '../durable/engine.js';
 import { randomUUID } from 'node:crypto';
 import { resolveSubagentSpec, type AgentPresetPreview, type PreparedSubagentRun, type SubagentCallContext, type SubagentProvider, type SubagentRunArguments } from './subagent-spec.js';
 import { opendir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createKernel, type Kernel } from '../kernel/kernel.js';
 import type { ExecController } from '../capability/exec.js';
 import type { FiniteCommandRegistry } from '../capability/finite-command.js';
@@ -118,7 +118,7 @@ export interface SubagentDeps {
   readonly durable?: DurableEngine;
   readonly lspService?: LspService;
   readonly worktreeService?: WorktreeService;
-  readonly teamToolsPlugin?: Plugin<Kernel>;
+  readonly createTeamToolsForSession?: (childSessionId: string) => Plugin<Kernel>;
   readonly onModelUsage?: import('../kernel/loop.js').LoopOptions['onModelUsage'];
 }
 
@@ -768,25 +768,33 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
               const repoRoot = typeof deps.config.workspaceRoot === 'string'
                 ? deps.config.workspaceRoot : boundaryOf(deps.config);
               const parentBoundary = boundaryOf(deps.config);
-              const normalizedRoot = process.platform === 'win32' ? repoRoot.toLowerCase() : repoRoot;
-              const normalizedBoundary = process.platform === 'win32' ? parentBoundary.toLowerCase() : parentBoundary;
-              if (normalizedBoundary !== normalizedRoot) {
+              const canonicalRoot = resolve(repoRoot);
+              const canonicalBoundary = resolve(parentBoundary);
+              const samePath = process.platform === 'win32'
+                ? canonicalRoot.toLowerCase() === canonicalBoundary.toLowerCase()
+                : canonicalRoot === canonicalBoundary;
+              if (!samePath) {
                 throw new KernelError('worktree_boundary_narrowed', {
                   detail: 'cannot allocate a full-repository worktree when the parent session boundary is narrower than workspaceRoot',
                 });
               }
               isolatedWorktree = await deps.worktreeService.createWorktree({
-                repoRoot,
+                repoRoot: canonicalRoot,
                 branch: `ligule/${id}`,
                 ownerSessionId: id,
               });
               lifecycle?.onWorktreeCreated?.(isolatedWorktree);
             }
+            const parentTrustRoot = typeof deps.config.workspaceRoot === 'string'
+              ? deps.config.workspaceRoot : boundaryOf(deps.config);
             const childConfig = isolatedWorktree === undefined
               ? deps.config
               : createConfig({
                 user: {
                   ...(deps.config as Record<string, unknown>),
+                  // Bind both workspaceRoot and boundary to the isolated worktree so relative
+                  // file and exec paths operate inside the worktree while trust and session
+                  // project identity stay bound to the parent project root.
                   workspaceRoot: isolatedWorktree.worktreePath,
                   boundary: isolatedWorktree.worktreePath,
                 },
@@ -816,9 +824,7 @@ const { session, acceptance, steering } = beginChildRun({
     ...(callId === undefined ? {} : { callId }),
   },
   meta: () => ({
-    projectRoot: typeof childConfig.workspaceRoot === 'string'
-      ? childConfig.workspaceRoot
-      : typeof childConfig.boundary === 'string' ? childConfig.boundary : undefined,
+    projectRoot: parentTrustRoot,
     mode: modeIdentity,
   }),
 });
@@ -835,6 +841,7 @@ const { session, acceptance, steering } = beginChildRun({
               const child = createKernel({
                 config: childConfig,
                 fileWriteQueue: deps.fileWriteQueue,
+                ...(isolatedWorktree === undefined ? {} : { trustWorkspaceRoot: parentTrustRoot }),
                 // 派生执行复用父会话的权限判定实例，包括拒绝次数与强制审批状态。
                 policy: deps.chain,
                 session,
@@ -872,8 +879,6 @@ const { session, acceptance, steering } = beginChildRun({
               };
               const mcp = deps.createMcp === undefined ? undefined : await deps.createMcp(id, media);
               closeMcp = mcp === undefined ? undefined : () => mcp.close();
-              const parentTrustRoot = typeof deps.config.workspaceRoot === 'string'
-                ? deps.config.workspaceRoot : boundaryOf(deps.config);
               const managedProcesses = parentTools.has('managed_process')
                 ? createManagedProcessRegistry({
                   validateWorkspaceTrust: async () => {
@@ -911,7 +916,7 @@ const { session, acceptance, steering } = beginChildRun({
                   ? [createLspPlugin({ lspService: deps.lspService, lspConfig: lspConfigOf(deps.config) })]
                   : []),
                 ...(deps.customToolPlugin === undefined ? [] : [deps.customToolPlugin]),
-                ...(deps.teamToolsPlugin === undefined ? [] : [deps.teamToolsPlugin]),
+                ...(deps.createTeamToolsForSession === undefined ? [] : [deps.createTeamToolsForSession(id)]),
               ]);
               disposeAssembly = () => assembly.dispose();
               let structuredSubmitted = false;

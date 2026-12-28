@@ -141,8 +141,15 @@ export function runBoundedGit(
 }
 
 export function sameFsPath(left: string, right: string): boolean {
-  const normalizedLeft = resolve(left);
-  const normalizedRight = resolve(right);
+  const canonical = (value: string): string => {
+    try {
+      return realpathSync.native(value);
+    } catch {
+      return resolve(value);
+    }
+  };
+  const normalizedLeft = canonical(left);
+  const normalizedRight = canonical(right);
   return process.platform === 'win32'
     ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
     : normalizedLeft === normalizedRight;

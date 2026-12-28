@@ -599,21 +599,33 @@ export interface HostMethodMap {
     readonly params: { readonly sessionId: string; readonly parentRunId?: string; readonly subrunId: string; readonly runId?: string };
     readonly result: { readonly subrunId: string; readonly runId: string; readonly cancelRequested: boolean; readonly state: string };
   };
+  readonly 'worktree.list': {
+    readonly params: { readonly workspaceIdentity?: string };
+    readonly result: { readonly worktrees: readonly import('../worktree/manager.js').WorktreeRecord[] };
+  };
+  readonly 'worktree.status': {
+    readonly params: { readonly id: string };
+    readonly result: import('../worktree/manager.js').WorktreeStatus;
+  };
+  readonly 'worktree.remove': {
+    readonly params: { readonly id: string; readonly force?: boolean; readonly approvedForce?: boolean };
+    readonly result: import('../worktree/manager.js').WorktreeRecord;
+  };
   readonly 'goal.set': {
     readonly params: { readonly sessionId: string; readonly objective: string; readonly maxGoalRounds?: number };
-    readonly result: Record<string, unknown>;
+    readonly result: import('../goal/store.js').GoalRecord;
   };
   readonly 'goal.get': {
     readonly params: { readonly sessionId: string };
-    readonly result: { readonly goal: Record<string, unknown> | null };
+    readonly result: { readonly goal: import('../goal/store.js').GoalRecord | null };
   };
   readonly 'goal.pause': {
     readonly params: { readonly sessionId: string; readonly expectedRevision?: number };
-    readonly result: Record<string, unknown>;
+    readonly result: import('../goal/store.js').GoalRecord;
   };
   readonly 'goal.resume': {
     readonly params: { readonly sessionId: string; readonly expectedRevision?: number };
-    readonly result: Record<string, unknown>;
+    readonly result: import('../goal/store.js').GoalRecord;
   };
   readonly 'goal.clear': {
     readonly params: { readonly sessionId: string };
@@ -631,7 +643,7 @@ export interface HostMethodMap {
       readonly maxRounds?: number;
       readonly requireZeroShouldFix?: boolean;
     };
-    readonly result: Record<string, unknown>;
+    readonly result: import('./adversarial-review.js').AdversarialReviewResult;
   };
   readonly 'status.get': {
     readonly params: { readonly sessionId: string };

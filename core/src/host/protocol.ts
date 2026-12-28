@@ -688,6 +688,22 @@ export const METHODS = Object.freeze({
       sessionId: SESSION_ID, parentRunId: SESSION_ID, subrunId: SESSION_ID, runId: SESSION_ID,
     }, required: ['sessionId', 'parentRunId', 'subrunId', 'runId'] },
   },
+  'worktree.list': {
+    description: 'List persisted Git worktrees tracked for this workspace or all workspaces.',
+    parameters: { type: 'object', properties: { workspaceIdentity: { type: 'string', minLength: 1, maxLength: 256 } } },
+  },
+  'worktree.status': {
+    description: 'Inspect the filesystem existence and dirty status of a tracked Git worktree.',
+    parameters: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 160 } }, required: ['id'] },
+  },
+  'worktree.remove': {
+    description: 'Remove a tracked Git worktree. Dirty worktrees require explicit force and approvedForce confirmation.',
+    parameters: { type: 'object', properties: {
+      id: { type: 'string', minLength: 1, maxLength: 160 },
+      force: { type: 'boolean' },
+      approvedForce: { type: 'boolean' },
+    }, required: ['id'] },
+  },
   'goal.set': {
     description: 'Set or replace the persistent same-session autonomous goal with a bounded maxGoalRounds ceiling.',
     parameters: { type: 'object', properties: {

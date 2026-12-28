@@ -54,6 +54,8 @@ export interface WorktreeStatus {
 
 export interface RemoveWorktreeOptions {
   readonly force?: boolean;
+  /** Must be true when `force` is requested against a dirty worktree (enforced by approval/trusted UI). */
+  readonly approvedForce?: boolean;
 }
 
 export interface WorktreeService {
@@ -133,7 +135,7 @@ function validateBaseRef(baseRef: string | undefined): string | undefined {
 
 function normalizeExistingPath(value: string, errorCode: string): string {
   try {
-    return realpathSync(value);
+    return realpathSync.native(value);
   } catch (cause) {
     throw new KernelError(errorCode, { cause, detail: value });
   }
@@ -280,7 +282,7 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
       const id = `wt-${randomUUID().slice(0, 12)}`;
       const baseParent = resolve(configuredRoot, workspaceHash(wsIdentity));
       mkdirSync(baseParent, { recursive: true });
-      const normalizedParent = realpathSync(baseParent);
+      const normalizedParent = realpathSync.native(baseParent);
       const targetPath = join(normalizedParent, id);
 
       const args = ['worktree', 'add', '-b', branch, targetPath];
@@ -292,7 +294,7 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
         });
       }
       await assertFilterUnchanged(repoRoot, configSnapshot);
-      const realWorktreePath = realpathSync(targetPath);
+      const realWorktreePath = realpathSync.native(targetPath);
       if (!sameFsPath(dirname(realWorktreePath), normalizedParent)) {
         throw new KernelError('worktree_path_boundary_violation', { detail: realWorktreePath });
       }
@@ -333,6 +335,11 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
       if (status.exists && status.dirty && !force) {
         throw new KernelError('worktree_dirty', {
           detail: `worktree ${id} has ${status.changedFiles.length} uncommitted or untracked path(s)`,
+        });
+      }
+      if (status.exists && status.dirty && force && removeOptions.approvedForce !== true) {
+        throw new KernelError('worktree_force_approval_required', {
+          detail: `removing dirty worktree ${id} with force requires explicit approval`,
         });
       }
       const { topLevel: repoRoot } = await assertSafeGitRepository(record.repoRoot);

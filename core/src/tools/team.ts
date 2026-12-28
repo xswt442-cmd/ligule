@@ -5,6 +5,7 @@
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
 import type { Plugin } from '../kernel/assembly.js';
+import { KernelError } from '../kernel/error.js';
 import { currentKernelExecutionContext } from '../kernel/execution-context.js';
 import type { Kernel } from '../kernel/kernel.js';
 import type { TeamMessageBoard } from '../team/messages.js';
@@ -14,14 +15,20 @@ export interface CreateTeamToolsOptions {
   readonly taskStore: TeamTaskStore;
   readonly messageBoard: TeamMessageBoard;
   readonly teamId: string;
-  readonly sessionId: string;
+  readonly sessionId?: string;
 }
 
 export function createTeamTools(options: CreateTeamToolsOptions): Plugin<Kernel> {
   const { taskStore, messageBoard, teamId, sessionId } = options;
 
   function trustedSenderSessionId(): string {
-    return currentKernelExecutionContext()?.sessionId ?? sessionId;
+    const resolved = currentKernelExecutionContext()?.sessionId ?? sessionId;
+    if (typeof resolved !== 'string' || resolved.trim() === '') {
+      throw new KernelError('team_sender_identity_unavailable', {
+        detail: 'cannot send a team message without a trusted execution session identity',
+      });
+    }
+    return resolved;
   }
 
   return {

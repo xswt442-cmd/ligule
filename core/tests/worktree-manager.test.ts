@@ -22,7 +22,7 @@ import { registerDefaultRuntimeServices } from '../dist/runtime/default-provider
 function initTempGitRepo(rootDir: string): string {
   const repoDir = join(rootDir, 'repo');
   execFileSync('git', ['init', repoDir], { stdio: 'pipe' });
-  const realRepo = realpathSync(repoDir);
+  const realRepo = realpathSync.native(repoDir);
   execFileSync('git', ['-C', realRepo, 'config', 'user.email', 'test@example.com'], { stdio: 'pipe' });
   execFileSync('git', ['-C', realRepo, 'config', 'user.name', 'Test User'], { stdio: 'pipe' });
   writeFileSync(join(realRepo, 'shared.txt'), 'base content\n', 'utf8');
@@ -77,8 +77,8 @@ test('createWorktreeService isolates concurrent edits, rejects dirty removal, an
     assert.equal(wtA.status, 'active');
     assert.equal(wtB.status, 'active');
     assert.notEqual(wtA.worktreePath, wtB.worktreePath);
-    assert.equal(wtA.worktreePath, realpathSync(wtA.worktreePath));
-    assert.equal(wtB.worktreePath, realpathSync(wtB.worktreePath));
+    assert.equal(wtA.worktreePath, realpathSync.native(wtA.worktreePath));
+    assert.equal(wtB.worktreePath, realpathSync.native(wtB.worktreePath));
 
     writeFileSync(join(wtA.worktreePath, 'shared.txt'), 'alpha edit\n', 'utf8');
     writeFileSync(join(wtB.worktreePath, 'shared.txt'), 'beta edit\n', 'utf8');
@@ -103,8 +103,12 @@ test('createWorktreeService isolates concurrent edits, rejects dirty removal, an
     const rowA = db.prepare('SELECT status FROM worktrees WHERE id = ?;').get(wtA.id) as { status: string };
     assert.equal(rowA.status, 'removed');
 
-    // Force-remove dirty wtB.
-    const removedB = await service.removeWorktree(wtB.id, { force: true });
+    // Force-removing a dirty worktree requires explicit approvedForce.
+    await assert.rejects(
+      () => service.removeWorktree(wtB.id, { force: true }),
+      (error: { code?: string }) => error.code === 'worktree_force_approval_required',
+    );
+    const removedB = await service.removeWorktree(wtB.id, { force: true, approvedForce: true });
     assert.equal(removedB.status, 'removed');
   } finally {
     db.close();
