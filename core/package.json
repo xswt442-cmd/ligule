@@ -29,6 +29,10 @@
       "types": "./dist/host/mcp-server.d.ts",
       "import": "./dist/host/mcp-server.js"
     },
+    "./acp.js": {
+      "types": "./dist/acp.d.ts",
+      "import": "./dist/acp.js"
+    },
     "./kernel/result.js": {
       "types": "./dist/kernel/result.d.ts",
       "import": "./dist/kernel/result.js"

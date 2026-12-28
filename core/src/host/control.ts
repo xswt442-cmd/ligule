@@ -77,6 +77,7 @@ interface CloseProgress {
 
 interface ControlOptions {
   readonly operator?: boolean;
+  readonly denyInteractionsWithoutOperator?: boolean;
   readonly onEvent?: (event: ControlEvent) => void;
 }
 
@@ -185,6 +186,12 @@ export function createControl(host: Host, projectRoot: string, options: ControlO
     }
 
     const type: InteractionType = method === APPROVAL_METHOD ? 'approval' : 'question';
+    if (!operator && options.denyInteractionsWithoutOperator === true) {
+      publish(found, 'interaction.rejected', { interactionType: type, code: 'control_operator_required' });
+      return method === APPROVAL_METHOD
+        ? Promise.resolve({ decision: 'deny', code: 'control_operator_required' })
+        : Promise.reject(new KernelError('control_operator_required'));
+    }
     const requestedId = typeof input.requestId === 'string' ? input.requestId : undefined;
     const requestId = requestedId !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/u.test(requestedId)
       ? requestedId : randomUUID();

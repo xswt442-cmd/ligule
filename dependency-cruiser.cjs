@@ -67,7 +67,7 @@ module.exports = {
       severity: 'error',
       from: {
         path: '^core/src/',
-        pathNot: '^core/src/(index|tui)[.]ts$|^core/src/(host|daemon)/',
+        pathNot: '^core/src/(index|tui|acp)[.]ts$|^core/src/(host|daemon|acp)/',
       },
       to: { path: '^core/src/host/' },
     },

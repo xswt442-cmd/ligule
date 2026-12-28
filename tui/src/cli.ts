@@ -579,14 +579,14 @@ if (invalidLanguage) {
   printFailure('cli_project_needs_a_value', t('--project 需要项目根目录，用于筛选列表', '--project needs a project root to filter the listing'));
 } else if (missingGrantValue) {
   printFailure('agent_control_grant_required', t('--grant 需要已创建的 Agent Control 授权 ID', '--grant needs an existing Agent Control grant ID'));
-} else if (grantFlag !== undefined && command !== 'mcp-server') {
-  printFailure('cli_grant_requires_mcp_server', t('--grant 只能与 mcp-server 一起使用', '--grant is only valid with mcp-server'));
+} else if (grantFlag !== undefined && command !== 'mcp-server' && command !== 'acp') {
+  printFailure('cli_grant_requires_mcp_server', t('--grant 只能与 mcp-server 或 acp 一起使用', '--grant is only valid with mcp-server or acp'));
 } else if (screenCaptureFlag && command !== undefined && !['run', 'resume', 'tui'].includes(command)) {
   printFailure('cli_screen_capture_flag_not_allowed', t('--allow-screen-capture 仅用于 run、resume 或 tui；MCP 截图须由可信界面明确创建授权。', '--allow-screen-capture is only valid for run, resume or tui; MCP screen capture requires a grant explicitly created in a trusted interface.'));
 } else if (fullAccessFlag && command !== 'run' && command !== 'review') {
   printFailure('cli_full_access_flag_not_allowed', t('--allow-full-access 只能与 run 或 review 一起使用', '--allow-full-access is only valid with run or review'));
-} else if (operatorFlag && command !== 'mcp-server') {
-  printFailure('cli_operator_requires_mcp_server', t('--operator 只能与 mcp-server 一起使用', '--operator is only valid with mcp-server'));
+} else if (operatorFlag && command !== 'mcp-server' && command !== 'acp') {
+  printFailure('cli_operator_requires_mcp_server', t('--operator 只能与 mcp-server 或 acp 一起使用', '--operator is only valid with mcp-server or acp'));
 } else if (command === '--version' || command === '-v') {
   console.log(pkg.version);
 } else if (command === 'tools') {
@@ -1766,6 +1766,16 @@ if (invalidLanguage) {
     process.stderr.write(`${controlErrorCode(error)}\n`);
     process.exitCode = 1;
   }
+} else if (command === 'acp') {
+  try {
+    if (projectFlag === undefined || rest.length > 0 || jsonFlag) throw new KernelError('control_project_required');
+    const { startAcpServer } = await import('@ligule/core/acp.js');
+    await startAcpServer({ projectRoot: projectFlag, version: pkg.version, flags, modeName: modeFlag, operator: operatorFlag, grantId: grantFlag });
+  } catch (error) {
+    const { controlErrorCode } = await import('@ligule/core/host/control.js');
+    process.stderr.write(`${controlErrorCode(error)}\n`);
+    process.exitCode = 1;
+  }
 } else if (command === 'host') {
   // Desktop 或脚本启动此进程后，双方通过 stdio 逐行交换 JSON；本地不开放网络端口。
   let storage: ReturnType<typeof openHostRuntimeStorage> | undefined;
@@ -1845,6 +1855,7 @@ if (invalidLanguage) {
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
+  console.log(t('acp --project <绝对目录> [--grant <ID>] [--operator]：启动实验性本地 stdio ACP（Agent Client Protocol）服务端；默认拒绝需审批操作。', 'acp --project <absolute-directory> [--grant <ID>] [--operator]: start the experimental local stdio ACP (Agent Client Protocol) server; denies approval-required actions by default.'));
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
   console.log(t('run/review --allow-full-access：本次运行明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
     'run/review --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
