@@ -95,7 +95,7 @@ module.exports = {
       name: 'capability-no-kernel-or-session-runtime-imports',
       severity: 'error',
       from: { path: '^core/src/capability/' },
-      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp|exec-host|web|worktree|team|goal|forge)/', dependencyTypesNot: ['type-only'] },
+      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp|exec-host|web|worktree|team|goal|forge|acp|automation|im|eval-gate|security)/', dependencyTypesNot: ['type-only'] },
     },
     {
       name: 'exec-host-no-host-daemon-web-imports',
@@ -155,6 +155,18 @@ module.exports = {
       name: 'forge-no-host-daemon-web-imports',
       severity: 'error',
       from: { path: '^core/src/forge/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
+    },
+    {
+      name: 'eval-gate-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/eval-gate/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
+    },
+    {
+      name: 'security-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/security/' },
       to: { path: '^core/src/(host|daemon|web)/' },
     },
     {
