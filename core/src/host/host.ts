@@ -516,7 +516,6 @@ export function createHost({
         value: { inspection: buildProfileInspection(env), environment: env },
         dispose() {},
       },
-      securityTargets: env.extensions.paths,
       isTurnActive: isWorkspaceTurnActive,
       waitForTurnBoundary: async (signal) => {
         while (isWorkspaceTurnActive()) {
@@ -663,20 +662,38 @@ export function createHost({
     return browser;
   }
 
-  async function currentMcpConfigs(env: ProjectEnvironment): Promise<ReturnType<typeof mcpServerConfigs>> {
+  async function currentMcpConfigSnapshot(env: ProjectEnvironment): Promise<{
+    readonly configs: ReturnType<typeof mcpServerConfigs>;
+    readonly rawServers?: Record<string, unknown>;
+  }> {
     await browserForEnvironment(env);
-    if (loadEnvironment === undefined) return env.mcpConfigs;
+    if (loadEnvironment === undefined) {
+      const rawServers = isRecord(env.config.mcp) && isRecord(env.config.mcp.servers)
+        ? env.config.mcp.servers
+        : undefined;
+      return { configs: env.mcpConfigs, rawServers };
+    }
     const latest = await loadConfigLayers({ projectRoot: env.projectRoot });
     const config = createConfig({
       ...latest,
       ...(env.layers.flag === undefined ? {} : { flag: env.layers.flag }),
     });
-    const mcpConfig = isRecord(config.mcp) ? { mcp: { servers: config.mcp.servers } } : {};
+    const rawServers = isRecord(config.mcp) && isRecord(config.mcp.servers)
+      ? config.mcp.servers
+      : undefined;
+    const mcpConfig = rawServers !== undefined ? { mcp: { servers: rawServers } } : {};
     const servers = mcpServerConfigs(mcpConfig, process.env, env.projectRoot);
     if (servers.some(server => server.name === BROWSER_SERVER)) throw new KernelError('browser_server_name_reserved');
     const browser = await createBrowserSupport({ ...config, boundary: env.config.boundary, workspaceRoot: env.projectRoot },
       { ...latest, ...(env.layers.flag === undefined ? {} : { flag: env.layers.flag }) });
-    return [...servers, ...(browser.server === undefined ? [] : [browser.server])];
+    return {
+      configs: [...servers, ...(browser.server === undefined ? [] : [browser.server])],
+      rawServers,
+    };
+  }
+
+  async function currentMcpConfigs(env: ProjectEnvironment): Promise<ReturnType<typeof mcpServerConfigs>> {
+    return (await currentMcpConfigSnapshot(env)).configs;
   }
 
   function customToolsPluginOf(customTools: Awaited<ReturnType<typeof discoverCustomTools>>) {
@@ -3464,6 +3481,17 @@ export function createHost({
     open,
     sessions: () => sessions.values(),
     currentMcpConfigs,
+    currentMcpConfigSnapshot,
+    scanRawMcpServer(serverName, rawTarget) {
+      if (rawTarget === undefined) return;
+      const findings = scanSecurityContent(`mcp:${serverName}.json`, JSON.stringify(rawTarget));
+      const critical = findings.filter((f) => f.severity === 'critical');
+      if (critical.length > 0) {
+        throw new KernelError('security_shield_blocked', {
+          detail: `blocked MCP server ${serverName} by ${critical.length} critical finding(s): ${[...new Set(critical.map((f) => f.ruleId))].join(', ')}`,
+        });
+      }
+    },
     stopMcpServersWithChangedConfig,
     revokeSessionMcp,
   });
@@ -4421,31 +4449,6 @@ export function createHost({
           return result;
         }
         case 'mcp.trust.set':
-          if (message.params.trusted === true) {
-            const env = await environmentFor(message.params.projectRoot);
-            const serverName = typeof message.params.server === 'string' ? message.params.server : '';
-            const latestLayers = await loadConfigLayers({ projectRoot: env.projectRoot });
-            const rawConfig = createConfig({
-              ...latestLayers,
-              ...(env.layers.flag === undefined ? {} : { flag: env.layers.flag }),
-            });
-            const rawServers = isRecord(rawConfig.mcp) && isRecord(rawConfig.mcp.servers)
-              ? rawConfig.mcp.servers
-              : undefined;
-            const rawTarget = rawServers !== undefined && Object.hasOwn(rawServers, serverName)
-              ? rawServers[serverName]
-              : undefined;
-            if (rawTarget !== undefined) {
-              const findings = scanSecurityContent(`mcp:${serverName}.json`, JSON.stringify(rawTarget));
-              const critical = findings.filter((f) => f.severity === 'critical');
-              if (critical.length > 0) {
-                throw new KernelError('security_shield_blocked', {
-                  detail: `blocked MCP server ${serverName} by ${critical.length} critical finding(s): ${[...new Set(critical.map((f) => f.ruleId))].join(', ')}`,
-                });
-              }
-            }
-          }
-          return await mcpExtensions[message.method](message.params);
         case 'mcp.trust.list':
         case 'mcp.trust.tools':
           return await mcpExtensions[message.method](message.params);

@@ -3,8 +3,9 @@
  * Profiles, modes, and MCP configurations. Heuristic detection only — complements
  * runtime sandboxing and Policy enforcement rather than replacing them.
  */
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { KernelError } from '../errors.js';
 import { redactMemoryText } from '../memory/redact.js';
 
@@ -38,9 +39,12 @@ interface SecurityRule {
 }
 
 const SECRET_KEY_NAME_RE = /(?:API_KEY|SECRET|TOKEN|PASSWORD)/i;
-const JSON_STRING_PAIR_RE = /"([A-Za-z0-9_]+)"\s*:\s*"([^"]*)"/g;
-const TOML_STRING_PAIR_RE = /\b([A-Za-z0-9_]+)\s*=\s*(["'])([^"']*)\2/g;
+const ENV_NAME_FIELD_RE = /(?:Env|_ENV)$/;
 const PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
+
+function isSecretKeyName(key: string): boolean {
+  return SECRET_KEY_NAME_RE.test(key) && !ENV_NAME_FIELD_RE.test(key);
+}
 
 function isLiteralSecretValue(value: string, minLength: number): boolean {
   if (value.length < minLength) return false;
@@ -48,14 +52,97 @@ function isLiteralSecretValue(value: string, minLength: number): boolean {
   return value.trim().length > 0;
 }
 
-function hasSecretConfigLiteral(lineText: string, minLength: number): boolean {
-  JSON_STRING_PAIR_RE.lastIndex = 0;
-  for (const match of lineText.matchAll(JSON_STRING_PAIR_RE)) {
-    if (SECRET_KEY_NAME_RE.test(match[1]!) && isLiteralSecretValue(match[2]!, minLength)) return true;
+interface ConfigAssignment {
+  readonly kind: 'json' | 'toml';
+  readonly start: number;
+  readonly end: number;
+  readonly key: string;
+  readonly quote: '"' | "'";
+  readonly value: string;
+  readonly unterminated: boolean;
+}
+
+function isIdentChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function skipSpaces(text: string, idx: number): number {
+  while (idx < text.length && (text.charCodeAt(idx) === 32 || text.charCodeAt(idx) === 9)) idx += 1;
+  return idx;
+}
+
+function readQuotedValue(text: string, quoteIdx: number, quote: '"' | "'"): { value: string; end: number; unterminated: boolean } {
+  let i = quoteIdx + 1;
+  let value = '';
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\\' && quote === '"') {
+      if (i + 1 >= text.length) return { value, end: text.length, unterminated: true };
+      value += text[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return { value, end: i + 1, unterminated: false };
+    }
+    value += ch;
+    i += 1;
   }
-  TOML_STRING_PAIR_RE.lastIndex = 0;
-  for (const match of lineText.matchAll(TOML_STRING_PAIR_RE)) {
-    if (SECRET_KEY_NAME_RE.test(match[1]!) && isLiteralSecretValue(match[3]!, minLength)) return true;
+  return { value, end: text.length, unterminated: true };
+}
+
+function scanConfigAssignments(lineText: string): ConfigAssignment[] {
+  const results: ConfigAssignment[] = [];
+  let i = 0;
+  while (i < lineText.length) {
+    const ch = lineText[i]!;
+    if (ch === '"') {
+      const keyStart = i;
+      let k = i + 1;
+      while (k < lineText.length && isIdentChar(lineText.charCodeAt(k))) k += 1;
+      if (k > i + 1 && lineText[k] === '"') {
+        const key = lineText.slice(i + 1, k);
+        const afterColon = skipSpaces(lineText, k + 1);
+        if (lineText[afterColon] === ':') {
+          const valStart = skipSpaces(lineText, afterColon + 1);
+          if (lineText[valStart] === '"') {
+            const parsed = readQuotedValue(lineText, valStart, '"');
+            results.push({ kind: 'json', start: keyStart, end: parsed.end, key, quote: '"', value: parsed.value, unterminated: parsed.unterminated });
+            i = parsed.end;
+            continue;
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (isIdentChar(lineText.charCodeAt(i)) && (i === 0 || !isIdentChar(lineText.charCodeAt(i - 1)))) {
+      const keyStart = i;
+      let k = i;
+      while (k < lineText.length && isIdentChar(lineText.charCodeAt(k))) k += 1;
+      const key = lineText.slice(keyStart, k);
+      const afterEq = skipSpaces(lineText, k);
+      if (lineText[afterEq] === '=') {
+        const valStart = skipSpaces(lineText, afterEq + 1);
+        const q = lineText[valStart];
+        if (q === '"' || q === "'") {
+          const parsed = readQuotedValue(lineText, valStart, q);
+          results.push({ kind: 'toml', start: keyStart, end: parsed.end, key, quote: q, value: parsed.value, unterminated: parsed.unterminated });
+          i = parsed.end;
+          continue;
+        }
+      }
+      i = k;
+      continue;
+    }
+    i += 1;
+  }
+  return results;
+}
+
+function hasSecretConfigLiteral(lineText: string, minLength: number): boolean {
+  for (const item of scanConfigAssignments(lineText)) {
+    if (isSecretKeyName(item.key) && isLiteralSecretValue(item.value, minLength)) return true;
   }
   return false;
 }
@@ -171,20 +258,20 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
 ]);
 
 function redactEvidence(lineText: string): string {
-  JSON_STRING_PAIR_RE.lastIndex = 0;
-  let redacted = lineText
-    .trim()
-    .replace(JSON_STRING_PAIR_RE, (full, key: string, value: string) => (
-      SECRET_KEY_NAME_RE.test(key) && isLiteralSecretValue(value, 4)
-        ? `"${key}": "[REDACTED:secret_env]"`
-        : full
-    ));
-  TOML_STRING_PAIR_RE.lastIndex = 0;
-  redacted = redacted.replace(TOML_STRING_PAIR_RE, (full, key: string, quote: string, value: string) => (
-    SECRET_KEY_NAME_RE.test(key) && isLiteralSecretValue(value, 4)
-      ? `${key}=${quote}[REDACTED:secret_env]${quote}`
-      : full
-  ));
+  const trimmed = lineText.trim();
+  const assignments = scanConfigAssignments(trimmed);
+  let redacted = trimmed;
+  let offset = 0;
+  for (const item of assignments) {
+    if (!isSecretKeyName(item.key)) continue;
+    if (item.unterminated) return '[REDACTED:line_omitted]';
+    if (!isLiteralSecretValue(item.value, 4)) continue;
+    const replacement = item.kind === 'json'
+      ? `"${item.key}": "[REDACTED:secret_env]"`
+      : `${item.key}=${item.quote}[REDACTED:secret_env]${item.quote}`;
+    redacted = redacted.slice(0, item.start + offset) + replacement + redacted.slice(item.end + offset);
+    offset += replacement.length - (item.end - item.start);
+  }
   const pemMatch = PEM_HEADER_RE.exec(redacted);
   if (pemMatch !== null) {
     redacted = `${redacted.slice(0, pemMatch.index + pemMatch[0].length)} [REDACTED:private_key]`;
@@ -195,7 +282,7 @@ function redactEvidence(lineText: string): string {
 
 function isWithinRoot(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
 }
 
 /**
@@ -232,7 +319,7 @@ async function collectFiles(
   target: string,
   scanRoot: string,
   visitedDirs: Set<string>,
-  out: string[],
+  out: { readonly file: string; readonly scanRoot: string }[],
 ): Promise<void> {
   let info;
   try {
@@ -252,7 +339,7 @@ async function collectFiles(
     });
   }
   if (info.isFile()) {
-    if (TEXT_EXTENSIONS.has(extname(canonical).toLowerCase())) out.push(canonical);
+    if (TEXT_EXTENSIONS.has(extname(canonical).toLowerCase())) out.push({ file: canonical, scanRoot });
     return;
   }
   if (!info.isDirectory()) return;
@@ -265,8 +352,32 @@ async function collectFiles(
     if (entry.isDirectory() || entry.isSymbolicLink()) {
       await collectFiles(child, scanRoot, visitedDirs, out);
     } else if (entry.isFile() && TEXT_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-      out.push(child);
+      out.push({ file: child, scanRoot });
     }
+  }
+}
+
+async function readVerifiedFile(file: string, scanRoot: string): Promise<string> {
+  const flags = fsConstants.O_RDONLY | (process.platform !== 'win32' && fsConstants.O_NOFOLLOW ? fsConstants.O_NOFOLLOW : 0);
+  const fh = await open(file, flags);
+  try {
+    const [fhStat, pathStat, verifiedPath] = await Promise.all([
+      fh.stat(),
+      lstat(file),
+      realpath(file),
+    ]);
+    if (!fhStat.isFile()) {
+      throw new KernelError('security_scan_symlink_escape', { detail: `scan target is not a regular file: ${file}` });
+    }
+    if (pathStat.isSymbolicLink() || pathStat.dev !== fhStat.dev || pathStat.ino !== fhStat.ino) {
+      throw new KernelError('security_scan_symlink_escape', { detail: `scan target changed during scan: ${file}` });
+    }
+    if (!isWithinRoot(scanRoot, verifiedPath)) {
+      throw new KernelError('security_scan_symlink_escape', { detail: `scan target escapes root ${scanRoot}: ${file}` });
+    }
+    return await fh.readFile('utf8');
+  } finally {
+    await fh.close();
   }
 }
 
@@ -274,7 +385,7 @@ async function collectFiles(
  * Scan one or more files/directories and produce a structured redacted report.
  */
 export async function scanSecurityTargets(targets: readonly string[]): Promise<SecurityScanReport> {
-  const files: string[] = [];
+  const entries: { readonly file: string; readonly scanRoot: string }[] = [];
   for (const target of targets) {
     const resolvedTarget = resolve(target);
     let canonicalRoot: string;
@@ -289,13 +400,18 @@ export async function scanSecurityTargets(targets: readonly string[]): Promise<S
       });
     }
     const visitedDirs = new Set<string>();
-    await collectFiles(canonicalRoot, canonicalRoot, visitedDirs, files);
+    await collectFiles(canonicalRoot, canonicalRoot, visitedDirs, entries);
   }
-  const uniqueFiles = [...new Set(files)];
+  const seen = new Set<string>();
+  const uniqueEntries = entries.filter((entry) => {
+    if (seen.has(entry.file)) return false;
+    seen.add(entry.file);
+    return true;
+  });
   const findings: SecurityFinding[] = [];
-  for (const file of uniqueFiles) {
-    const content = await readFile(file, 'utf8');
-    findings.push(...scanSecurityContent(file, content));
+  for (const entry of uniqueEntries) {
+    const content = await readVerifiedFile(entry.file, entry.scanRoot);
+    findings.push(...scanSecurityContent(entry.file, content));
   }
   const counts: Record<SecuritySeverity, number> = {
     critical: 0,
@@ -307,7 +423,7 @@ export async function scanSecurityTargets(targets: readonly string[]): Promise<S
     counts[finding.severity] += 1;
   }
   return {
-    scannedFiles: uniqueFiles.length,
+    scannedFiles: uniqueEntries.length,
     findings,
     counts,
     blocked: counts.critical > 0,

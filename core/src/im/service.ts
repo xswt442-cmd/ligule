@@ -32,8 +32,9 @@ export interface ImServiceOptions {
 const DEFAULT_MAX_MEDIA_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MEDIA_TIMEOUT_MS = 10_000;
 
-export function contentHashOfOutbound(message: ImOutboundMessage): string {
+export function contentHashOfOutbound(message: ImOutboundMessage, adapterId?: string): string {
   const canonical = JSON.stringify({
+    ...(adapterId === undefined ? {} : { adapterId }),
     chatKey: message.chatKey,
     replyToMessageKey: message.replyToMessageKey ?? null,
     text: message.text,
@@ -193,7 +194,12 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       }
 
       if (options.onDispatch !== undefined) {
-        await options.onDispatch({ ...message, source: 'im' });
+        try {
+          await options.onDispatch({ ...message, source: 'im' });
+        } catch (error) {
+          database.prepare("UPDATE im_messages SET dispatch_state = 'dispatch_failed' WHERE message_key = ?;").run(message.messageKey);
+          throw error;
+        }
         database.prepare("UPDATE im_messages SET dispatch_state = 'dispatched' WHERE message_key = ?;").run(message.messageKey);
       }
 
@@ -213,7 +219,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         throw new KernelError('im_operation_id_required');
       }
 
-      const contentHash = contentHashOfOutbound(message);
+      const contentHash = contentHashOfOutbound(message, adapterId);
       const ts = now();
       const existing = database.transaction((tx) => {
         const row = tx.prepare('SELECT * FROM im_receipts WHERE operation_id = ?;').get(message.operationId) as unknown as RawReceiptRow | undefined;
@@ -247,7 +253,13 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         return receiptFromRow(finalRow, false);
       } catch (error) {
         const code = error instanceof KernelError ? error.code : undefined;
-        if (code === 'im_telegram_token_missing' || code === 'im_feishu_token_missing' || code === 'im_adapter_insecure_url') {
+        if (
+          code === 'im_telegram_token_missing'
+          || code === 'im_feishu_token_missing'
+          || code === 'im_feishu_auth_failed'
+          || code === 'im_feishu_auth_rejected'
+          || code === 'im_adapter_insecure_url'
+        ) {
           database.prepare('DELETE FROM im_receipts WHERE operation_id = ? AND status = \'uncertain\';').run(message.operationId);
           throw error;
         }

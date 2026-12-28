@@ -19,6 +19,11 @@ interface McpExtensionContext<Environment extends McpEnvironment, State extends 
   open(id: string): State;
   sessions(): Iterable<State>;
   currentMcpConfigs(environment: Environment): Promise<NormalizedMcpServerConfig[]>;
+  currentMcpConfigSnapshot?(environment: Environment): Promise<{
+    readonly configs: NormalizedMcpServerConfig[];
+    readonly rawServers?: Record<string, unknown>;
+  }>;
+  scanRawMcpServer?(serverName: string, rawTarget: unknown): void;
   stopMcpServersWithChangedConfig(environment: Environment, configs: NormalizedMcpServerConfig[]): Promise<void>;
   revokeSessionMcp(state: State, name: string): Promise<void>;
 }
@@ -80,7 +85,12 @@ export function createMcpExtensionHandlers<Environment extends McpEnvironment, S
       const env = await context.environmentFor(params.projectRoot);
       const serverName = requiredString(params.server, 'server');
       const expectedIdentity = requiredString(params.identityDigest, 'identityDigest');
-      const server = await currentServer(env, serverName);
+      const snapshot = context.currentMcpConfigSnapshot !== undefined
+        ? await context.currentMcpConfigSnapshot(env)
+        : { configs: await context.currentMcpConfigs(env) };
+      await context.stopMcpServersWithChangedConfig(env, snapshot.configs);
+      const server = snapshot.configs.find(item => item.name === serverName);
+      if (server === undefined) throw new KernelError('mcp_server_unknown', { detail: serverName });
       if (server.identityDigest !== expectedIdentity) throw new KernelError('mcp_server_config_changed', { detail: serverName });
       const scope = requiredString(params.scope, 'scope');
       if (scope !== 'session' && scope !== 'project' && scope !== 'user') throw new KernelError('mcp_trust_scope_invalid');
@@ -88,6 +98,12 @@ export function createMcpExtensionHandlers<Environment extends McpEnvironment, S
       if (typeof trusted !== 'boolean') throw new KernelError('protocol_args_invalid', { detail: 'trusted must be a boolean' });
       if (trusted && (params.confirmTrust !== true || params.confirmExternalAccess !== true)) {
         throw new KernelError('mcp_trust_confirmation_required');
+      }
+      if (trusted && context.scanRawMcpServer !== undefined) {
+        const rawTarget = snapshot.rawServers !== undefined && Object.hasOwn(snapshot.rawServers, serverName)
+          ? snapshot.rawServers[serverName]
+          : undefined;
+        context.scanRawMcpServer(serverName, rawTarget);
       }
       if (scope === 'session') {
         const state = sessionIn(env, params.sessionId);

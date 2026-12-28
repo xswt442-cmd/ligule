@@ -71,19 +71,23 @@ export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & 
     chatKey: string,
     msgType: 'text' | 'interactive',
     content: Record<string, unknown>,
+    replyToMessageKey?: string,
   ): Promise<{ readonly platformRef?: string }> {
     const token = await requireToken();
-    const response = await fetch(`${baseUrl}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+    const isReply = typeof replyToMessageKey === 'string' && replyToMessageKey.length > 0;
+    const url = isReply
+      ? `${baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(replyToMessageKey)}/reply`
+      : `${baseUrl}/open-apis/im/v1/messages?receive_id_type=chat_id`;
+    const body = isReply
+      ? { msg_type: msgType, content: JSON.stringify(content) }
+      : { receive_id: chatKey, msg_type: msgType, content: JSON.stringify(content) };
+    const response = await fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({
-        receive_id: chatKey,
-        msg_type: msgType,
-        content: JSON.stringify(content),
-      }),
+      body: JSON.stringify(body),
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -102,10 +106,10 @@ export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & 
   return {
     id,
     sendMessage(message: ImOutboundMessage): Promise<{ readonly platformRef?: string }> {
-      return postMessage(message.chatKey, 'text', { text: message.text });
+      return postMessage(message.chatKey, 'text', { text: message.text }, message.replyToMessageKey);
     },
     sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }> {
-      return postMessage(message.chatKey, 'interactive', card);
+      return postMessage(message.chatKey, 'interactive', card, message.replyToMessageKey);
     },
     verifyEventSignature(timestamp: string, nonce: string, rawBody: string, signature: string): boolean {
       const encryptKey = options.encryptKeyEnv ? process.env[options.encryptKeyEnv] : undefined;
