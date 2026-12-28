@@ -3,8 +3,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isRecord } from '../shared/guards.js';
 import type { Readable, Writable } from 'node:stream';
-import { mkdirSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { constants, mkdirSync } from 'node:fs';
+import { lstat, open as openFile, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KernelError } from '../kernel/error.js';
 import { SETTLE_GRACE_MS, settleWithin } from '../kernel/settle.js';
@@ -473,8 +473,8 @@ export function createHost({
   const teamTaskStore = sqlite === undefined ? undefined : createTeamTaskStore(sqlite);
   const teamMessageBoard = sqlite === undefined ? undefined : createTeamMessageBoard(sqlite);
   const goalStore = sqlite === undefined ? undefined : createGoalStore(sqlite);
-  const goalAchievedForRun = new Map<string, boolean>();
-  const activeGoalRoundTask = new Map<string, string>();
+  const goalAchievedForRun = new Map<string, { readonly goalId: string; readonly runId?: string }>();
+  const activeGoalRoundTask = new Map<string, { readonly taskId: string; readonly goalId: string }>();
   if (durable !== undefined && goalStore !== undefined) {
     reconcilePendingGoalRounds(durable, goalStore);
   }
@@ -866,6 +866,7 @@ export function createHost({
 
   const sessions = new Map<string, HostSessionState>();
   const guardedRoleProviderBySession = new Map<string, (role: ModelRole, gen?: HostGenerationOptions, modelOverride?: Record<string, unknown>) => HostProvider>();
+  const authorizeRoleModelBySession = new Map<string, (role: ModelRole) => void>();
   const cacheHealthBySession = new WeakMap<object, () => import('../session/cache-ledger.js').CacheHealthSummary>();
   const subagentHistoryBySession = new Map<string, { hashes: string[]; headHash: string }>();
   const stableSubagentHistoryHash = (childId: string, messages: readonly unknown[]): { readonly headHash: string; readonly prefixHashes: string[] } => {
@@ -1477,6 +1478,7 @@ export function createHost({
       }
       sessions.delete(state.id);
       guardedRoleProviderBySession.delete(state.id);
+      authorizeRoleModelBySession.delete(state.id);
       retirementProgress.delete(state.id);
       retiringSessions.delete(state.id);
       if (failures.length > 0) throw new AggregateError(failures, 'host_session_retire_failed');
@@ -2465,7 +2467,12 @@ export function createHost({
       forgeEnabled: trustedForgeEnabled,
       ...(goalStore === undefined ? {} : {
         hasActiveGoal: () => goalStore.getGoal(id)?.phase === 'active',
-        onGoalAchieved: () => { goalAchievedForRun.set(id, true); },
+        onGoalAchieved: () => {
+          const activeGoal = goalStore.getGoal(id);
+          if (activeGoal !== null && activeGoal.phase === 'active') {
+            goalAchievedForRun.set(id, { goalId: activeGoal.id, ...(state.activeRunId === undefined ? {} : { runId: state.activeRunId }) });
+          }
+        },
       }),
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
@@ -2530,6 +2537,13 @@ export function createHost({
       await session.append({ kind: 'sessionLoopIterations', ignorable: true, iterations: initial.loopIterations });
     }
     guardedRoleProviderBySession.set(id, guardedRoleProvider);
+    authorizeRoleModelBySession.set(id, (role) => {
+      const layers = state.environment.layers;
+      if (state.modelCredentialBindings === undefined && Object.keys(layers).length > 0) {
+        state.modelCredentialBindings = modelConfigOf(createConfig({ user: layers.user ?? {}, flag: layers.flag ?? {} }));
+      }
+      authorizeRoleModel(state.generation.model ?? modelConfigOf(state.environment.config), role, role === 'primary' && state.generation.explicit === true);
+    });
     const { rebuild: rebuildCompaction, loop: loopCompaction, cacheHealth } = createSessionCompaction({
       config: env.config, provider: live, state, session, directory, id, logger,
       createCompactionImpl: compactionService.createCompaction,
@@ -2714,10 +2728,21 @@ export function createHost({
           }),
           ...(goalStore === undefined ? {} : {
             evaluateGoalContinuation: async (goalContext) => {
+              const previousRound = activeGoalRoundTask.get(id);
+              const achievedEntry = goalAchievedForRun.get(id);
+              goalAchievedForRun.delete(id);
               const currentGoal = goalStore.getGoal(id);
-              if (currentGoal === null || currentGoal.phase !== 'active') return;
-              const previousRoundTaskId = activeGoalRoundTask.get(id);
-              const achieved = goalAchievedForRun.get(id) === true;
+              const achieved = achievedEntry !== undefined
+                && currentGoal !== null
+                && achievedEntry.goalId === currentGoal.id
+                && (achievedEntry.runId === undefined || state.activeRunId === undefined || achievedEntry.runId === state.activeRunId);
+              if (currentGoal === null || currentGoal.phase !== 'active') {
+                if (previousRound !== undefined) {
+                  settleGoalRoundTask(durable, previousRound.taskId, 'aborted', 'goal no longer active');
+                  activeGoalRoundTask.delete(id);
+                }
+                return;
+              }
               const evaluation = evaluateGoalContinuation({
                 goal: currentGoal,
                 aborted: goalContext.signal.aborted,
@@ -2727,12 +2752,11 @@ export function createHost({
                 goalAchieved: achieved,
                 lastText: goalContext.lastText,
               });
-              if (previousRoundTaskId !== undefined) {
-                settleGoalRoundTask(
-                  durable,
-                  previousRoundTaskId,
-                  evaluation.action === 'pause' ? 'aborted' : evaluation.action === 'block' ? 'failed' : 'completed',
-                );
+              if (previousRound !== undefined) {
+                const outcome = previousRound.goalId !== currentGoal.id || evaluation.action === 'pause'
+                  ? 'aborted'
+                  : evaluation.action === 'block' ? 'failed' : 'completed';
+                settleGoalRoundTask(durable, previousRound.taskId, outcome);
                 activeGoalRoundTask.delete(id);
               }
               const applied = applyGoalEvaluation({
@@ -2743,28 +2767,29 @@ export function createHost({
                 sessionDir: directory,
               });
               if (evaluation.action === 'continue') {
-                if (applied.durableTaskId !== undefined) activeGoalRoundTask.set(id, applied.durableTaskId);
+                if (applied.durableTaskId !== undefined) activeGoalRoundTask.set(id, { taskId: applied.durableTaskId, goalId: currentGoal.id });
                 return { decision: 'continue' as const, context: evaluation.prompt };
               }
-              goalAchievedForRun.delete(id);
               return { decision: 'accept' as const };
             },
             onGoalInterrupted: async (interrupted) => {
-              const currentGoal = goalStore.getGoal(id);
-              if (currentGoal === null || currentGoal.phase !== 'active') return;
-              const previousRoundTaskId = activeGoalRoundTask.get(id);
-              if (previousRoundTaskId !== undefined) {
+              const previousRound = activeGoalRoundTask.get(id);
+              goalAchievedForRun.delete(id);
+              if (previousRound !== undefined) {
                 settleGoalRoundTask(
                   durable,
-                  previousRoundTaskId,
+                  previousRound.taskId,
                   interrupted.aborted ? 'aborted' : 'failed',
                   interrupted.errorCode,
                 );
                 activeGoalRoundTask.delete(id);
               }
+              const currentGoal = goalStore.getGoal(id);
+              if (currentGoal === null || currentGoal.phase !== 'active') return;
+              if (previousRound !== undefined && previousRound.goalId !== currentGoal.id) return;
               const evaluation = evaluateGoalContinuation({
                 goal: currentGoal,
-                aborted: interrupted.aborted,
+                aborted: interrupted.aborted || (!interrupted.permissionDenied && !interrupted.budgetExceeded),
                 permissionDenied: interrupted.permissionDenied,
                 budgetExceeded: interrupted.budgetExceeded,
                 lastText: interrupted.lastText,
@@ -2776,7 +2801,6 @@ export function createHost({
                 ...(durable === undefined ? {} : { durable }),
                 sessionDir: directory,
               });
-              goalAchievedForRun.delete(id);
             },
           }),
           onCompletionInvalidated: () => {
@@ -3871,6 +3895,7 @@ export function createHost({
           const maxGoalRounds = grant !== undefined && requestedRounds !== undefined
             ? Math.min(requestedRounds, DEFAULT_MAX_GOAL_ROUNDS)
             : requestedRounds;
+          goalAchievedForRun.delete(sessionId);
           return goalStore.setGoal({
             sessionId,
             objective,
@@ -3888,6 +3913,7 @@ export function createHost({
           const state = open(sessionId);
           if (grant !== undefined) assertGrantSessionScope(grant, state);
           const expectedRevision = typeof message.params.expectedRevision === 'number' ? message.params.expectedRevision : undefined;
+          goalAchievedForRun.delete(sessionId);
           return goalStore.pauseGoal(sessionId, expectedRevision);
         }
         case 'goal.resume': {
@@ -3901,6 +3927,7 @@ export function createHost({
           if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
           const state = open(sessionId);
           if (grant !== undefined) assertGrantSessionScope(grant, state);
+          goalAchievedForRun.delete(sessionId);
           return { cleared: goalStore.clearGoal(sessionId) };
         }
         case 'review.adversarial': {
@@ -4032,10 +4059,17 @@ export function createHost({
             ...(grant === undefined ? {} : {
               grant,
               refreshGrant: async () => {
-                const listed = await listDelegationGrants(grant.projectRoot);
+                const listed = await listDelegationGrants(delegationPathOf());
                 return listed.grants.find((entry) => entry.id === grant.id);
               },
             }),
+            authorizeModel: (role) => {
+              const auth = authorizeRoleModelBySession.get(sessionId);
+              if (auth === undefined) {
+                throw new KernelError('provider_credential_unbound', { detail: 'model credential authorizer unavailable for session' });
+              }
+              auth(role);
+            },
             resolveRoleProvider: (role, gen, model) => {
               const guarded = guardedRoleProviderBySession.get(sessionId);
               if (guarded === undefined) {
@@ -4043,16 +4077,38 @@ export function createHost({
               }
               return guarded(role, gen, model);
             },
-            readWorkspaceFile: async (relativePath: string) => {
+            readWorkspaceFile: async (relativePath: string, signal?: AbortSignal) => {
+              if (signal?.aborted === true) {
+                throw new KernelError('adversarial_review_timeout', { detail: 'workspace file read cancelled' });
+              }
               const resolvedPath = await fsService.resolveWithin(reviewBoundary, relativePath, { cwd: reviewBoundary });
-              const raw = await readFile(resolvedPath, 'utf8');
+              const preInfo = await lstat(resolvedPath);
+              if (!preInfo.isFile()) {
+                throw new KernelError('adversarial_review_file_not_regular', { detail: `refusing non-regular file: ${relativePath}` });
+              }
               const limit = 16 * 1024;
-              const truncated = Buffer.byteLength(raw, 'utf8') > limit;
-              return {
-                path: relativePath,
-                content: truncated ? Buffer.from(raw, 'utf8').subarray(0, limit).toString('utf8') : raw,
-                truncated,
-              };
+              const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
+              const handle = await openFile(resolvedPath, flags);
+              try {
+                const fdInfo = await handle.stat();
+                if (!fdInfo.isFile()) {
+                  throw new KernelError('adversarial_review_file_not_regular', { detail: `refusing non-regular file: ${relativePath}` });
+                }
+                const buffer = Buffer.allocUnsafe(limit + 1);
+                const { bytesRead } = await handle.read(buffer, 0, limit + 1, 0);
+                const cancelledAfterRead = (signal as AbortSignal | undefined)?.aborted === true;
+                if (cancelledAfterRead) {
+                  throw new KernelError('adversarial_review_timeout', { detail: 'workspace file read cancelled' });
+                }
+                const truncated = bytesRead > limit;
+                return {
+                  path: relativePath,
+                  content: buffer.subarray(0, Math.min(bytesRead, limit)).toString('utf8'),
+                  truncated,
+                };
+              } finally {
+                await handle.close();
+              }
             },
             ...(resolveFindings === undefined ? {} : { resolveFindings }),
             logger,

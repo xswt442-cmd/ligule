@@ -754,7 +754,7 @@ export const METHODS = Object.freeze({
       testSummary: { type: 'string', maxLength: 32768 },
       maxRounds: { type: 'integer', minimum: 1, maximum: 10 },
       requireZeroShouldFix: { type: 'boolean' },
-    }, required: ['sessionId', 'objective', 'diff'] },
+    }, required: ['sessionId', 'objective'] },
   },
   'status.get': {
     description: 'Read the Host state for this session, including its live phase and model output budget when a run is active',

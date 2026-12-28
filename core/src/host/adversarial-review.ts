@@ -85,7 +85,7 @@ export interface AdversarialReviewInput {
    */
   readonly onUsage?: (event: ReturnType<typeof usageEvent>) => void;
   /** Optional bounded read-only workspace file loader exposed to the fresh reviewer. */
-  readonly readWorkspaceFile?: (relativePath: string) => Promise<{ readonly path: string; readonly content: string; readonly truncated: boolean }>;
+  readonly readWorkspaceFile?: (relativePath: string, signal?: AbortSignal) => Promise<{ readonly path: string; readonly content: string; readonly truncated: boolean }>;
   readonly maxFileReadsPerRound?: number;
   /**
    * Invoked after a non-converged round so the main agent can fix issues or reject them with reasons.
@@ -294,7 +294,6 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     const maxFileReads = input.maxFileReadsPerRound ?? 8;
     let fileReads = 0;
     const conversation: ModelMessage[] = [{ role: 'user', text: user }];
-    const events: unknown[] = [];
     const textParts: string[] = [];
     let finishReason: string | undefined;
     const roundTimeoutMs = input.timeoutMs ?? 60_000;
@@ -313,21 +312,29 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
       for (let step = 0; step <= maxFileReads; step += 1) {
         textParts.length = 0;
         finishReason = undefined;
+        const stepEvents: unknown[] = [];
         const stepToolCalls: { id: string; name: string; args: unknown }[] = [];
         lastRequest = { system, tools: reviewerTools, messages: conversation };
-        for await (const event of provider.stream(lastRequest, { signal: roundController.signal })) {
-          events.push(event);
-          if (event.type === 'tool-call') {
-            if (input.readWorkspaceFile === undefined || event.name !== 'read_workspace_file') {
-              throw new KernelError('adversarial_review_tool_call_forbidden', {
-                detail: `reviewer unexpectedly requested tool call "${event.name}"`,
-              });
+        try {
+          for await (const event of provider.stream(lastRequest, { signal: roundController.signal })) {
+            stepEvents.push(event);
+            if (event.type === 'tool-call') {
+              if (input.readWorkspaceFile === undefined || event.name !== 'read_workspace_file') {
+                throw new KernelError('adversarial_review_tool_call_forbidden', {
+                  detail: `reviewer unexpectedly requested tool call "${event.name}"`,
+                });
+              }
+              stepToolCalls.push({ id: event.id, name: event.name, args: event.args });
+              continue;
             }
-            stepToolCalls.push({ id: event.id, name: event.name, args: event.args });
-            continue;
+            if (event.type === 'text') textParts.push(event.text);
+            if (event.type === 'finish') finishReason = event.reason;
           }
-          if (event.type === 'text') textParts.push(event.text);
-          if (event.type === 'finish') finishReason = event.reason;
+        } finally {
+          if (input.onUsage !== undefined) {
+            const event = usageEvent(lastRequest, stepEvents, 'reviewer', { unknownWhenUnreported: true });
+            if (event !== null) input.onUsage(event);
+          }
         }
         if (finishReason === undefined) {
           throw new KernelError('adversarial_review_incomplete', { detail: 'reviewer stream ended without a finish event' });
@@ -351,7 +358,24 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
             if (fileReads > maxFileReads) {
               throw new KernelError('adversarial_review_file_read_limit', { detail: `exceeded ${maxFileReads} reads` });
             }
-            const loaded = await input.readWorkspaceFile!(filePath);
+            const loaded = await new Promise<{ readonly path: string; readonly content: string; readonly truncated: boolean }>((resolveRead, rejectRead) => {
+              if (roundController.signal.aborted) {
+                rejectRead(roundController.signal.reason ?? new KernelError('adversarial_review_timeout'));
+                return;
+              }
+              const abortRead = () => rejectRead(roundController.signal.reason ?? new KernelError('adversarial_review_timeout'));
+              roundController.signal.addEventListener('abort', abortRead, { once: true });
+              input.readWorkspaceFile!(filePath, roundController.signal).then(
+                (value) => {
+                  roundController.signal.removeEventListener('abort', abortRead);
+                  resolveRead(value);
+                },
+                (err: unknown) => {
+                  roundController.signal.removeEventListener('abort', abortRead);
+                  rejectRead(err);
+                },
+              );
+            });
             conversation.push({
               role: 'tool',
               id: call.id,
@@ -374,10 +398,6 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     } finally {
       clearTimeout(timer);
       input.signal?.removeEventListener('abort', onAbort);
-    }
-    if (input.onUsage !== undefined) {
-      const event = usageEvent(lastRequest, events, 'reviewer', { unknownWhenUnreported: true });
-      if (event !== null) input.onUsage(event);
     }
 
     const findings = parseAdversarialReviewReply(textParts.join(''));

@@ -226,20 +226,26 @@ export async function readProjectWorkspaceDiff(projectRoot: string, boundary: st
   }
   const root = realpathSync(projectRoot);
   const diffArgs = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--find-renames', '--unified=3'];
-  const headDiff = await boundedGit([...diffArgs, 'HEAD'], root, MAX_DIFF_BYTES);
-  if (headDiff.kind === 'exit' && headDiff.code === 0) {
+  const headCheck = await runBoundedGit(['rev-parse', '--verify', '--quiet', 'HEAD'], root, { timeoutMs: STATUS_TIMEOUT_MS });
+  if (headCheck.kind === 'exit' && headCheck.code === 0) {
+    const headDiff = await boundedGit([...diffArgs, 'HEAD'], root, MAX_DIFF_BYTES);
+    if (headDiff.kind !== 'exit' || headDiff.code !== 0) {
+      throw new KernelError('adversarial_review_diff_unavailable', { detail: `git diff HEAD failed (${headDiff.kind})` });
+    }
     return headDiff.stdout.toString('utf8');
   }
   const [stagedResult, unstagedResult] = await Promise.all([
     boundedGit([...diffArgs, '--cached'], root, MAX_DIFF_BYTES),
     boundedGit([...diffArgs], root, MAX_DIFF_BYTES),
   ]);
+  if (stagedResult.kind !== 'exit' || stagedResult.code !== 0) {
+    throw new KernelError('adversarial_review_diff_unavailable', { detail: `staged git diff failed (${stagedResult.kind})` });
+  }
+  if (unstagedResult.kind !== 'exit' || unstagedResult.code !== 0) {
+    throw new KernelError('adversarial_review_diff_unavailable', { detail: `unstaged git diff failed (${unstagedResult.kind})` });
+  }
   const parts: string[] = [];
-  if (stagedResult.kind === 'exit' && stagedResult.code === 0 && stagedResult.stdout.length > 0) {
-    parts.push(stagedResult.stdout.toString('utf8'));
-  }
-  if (unstagedResult.kind === 'exit' && unstagedResult.code === 0 && unstagedResult.stdout.length > 0) {
-    parts.push(unstagedResult.stdout.toString('utf8'));
-  }
+  if (stagedResult.stdout.length > 0) parts.push(stagedResult.stdout.toString('utf8'));
+  if (unstagedResult.stdout.length > 0) parts.push(unstagedResult.stdout.toString('utf8'));
   return parts.join('\n');
 }

@@ -166,6 +166,7 @@ export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewI
   readonly state: Pick<HostSessionBase, 'generation'>;
   readonly grant?: DelegationGrant;
   readonly refreshGrant?: () => Promise<DelegationGrant | undefined>;
+  readonly authorizeModel?: (role: ModelRole) => void;
   readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
   readonly logger?: Pick<LoggerBackend, 'log'>;
 }
@@ -173,7 +174,7 @@ export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewI
 export async function runSessionAdversarialReview(
   options: SessionAdversarialReviewOptions,
 ): Promise<AdversarialReviewResult> {
-  const { id, session, state, grant, refreshGrant, resolveRoleProvider, logger, ...reviewInput } = options;
+  const { id, session, state, grant, refreshGrant, authorizeModel, resolveRoleProvider, logger, ...reviewInput } = options;
   let activeGrant = grant;
   const ensureGrantActive = async () => {
     if (grant === undefined) return;
@@ -193,8 +194,10 @@ export async function runSessionAdversarialReview(
         throw new KernelError('delegation_grant_inactive', { detail: 'grant became inactive during adversarial review' });
       }
       const generationModel = state.generation.model;
-      if (resolveRoleProvider !== undefined && generationModel !== undefined && hasRoleRoute(generationModel, 'reviewer')) {
-        return resolveRoleProvider('reviewer', genOptions, generationModel);
+      const useReviewerRoute = resolveRoleProvider !== undefined && generationModel !== undefined && hasRoleRoute(generationModel, 'reviewer');
+      authorizeModel?.(useReviewerRoute ? 'reviewer' : 'primary');
+      if (useReviewerRoute) {
+        return resolveRoleProvider!('reviewer', genOptions, generationModel);
       }
       return genOptions === undefined
         ? state.generation.provider
