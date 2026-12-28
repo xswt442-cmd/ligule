@@ -15,6 +15,7 @@ const supported = [
   './automation.js',
   './daemon.js',
   './durable.js',
+  './eval-gate.js',
   './exec-host.js',
   './im.js',
   './tui.js',
