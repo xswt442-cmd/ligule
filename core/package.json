@@ -45,6 +45,10 @@
       "types": "./dist/eval-gate.d.ts",
       "import": "./dist/eval-gate.js"
     },
+    "./security.js": {
+      "types": "./dist/security.d.ts",
+      "import": "./dist/security.js"
+    },
     "./kernel/result.js": {
       "types": "./dist/kernel/result.d.ts",
       "import": "./dist/kernel/result.js"

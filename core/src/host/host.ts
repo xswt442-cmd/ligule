@@ -64,6 +64,7 @@ import { publishRunResult, type RunAcceptance } from '../session/run.js';
 import type { SessionEvent } from '../session/format.js';
 import { chooseResumeMode } from '../session/list.js';
 import { readConfig, writeConfig } from './handlers/config.js';
+import { scanBeforeEnable } from '../security/shield.js';
 import { createMcpExtensionHandlers } from './handlers/mcp-extensions.js';
 import { handleProjectRequest } from './handlers/project.js';
 import { createRunSubmissionHandler, handleRunRequest, runOriginOf } from './handlers/run.js';
@@ -4422,6 +4423,17 @@ export function createHost({
         case 'mcp.trust.set':
         case 'mcp.trust.tools':
         case 'extensions.set':
+          if (message.params.enabled === true) {
+            const env = await environmentFor(message.params.projectRoot);
+            const targetName = typeof message.params.name === 'string' ? message.params.name : undefined;
+            const targetPaths = targetName
+              ? env.extensions.paths.filter((p) => basename(p, '.js') === targetName || env.extensions.installNames?.[resolve(p)] === targetName)
+              : env.extensions.paths;
+            const scanTargets = targetPaths.length > 0 ? targetPaths : (env.extensions.installedDirectory ? [env.extensions.installedDirectory] : []);
+            if (scanTargets.length > 0) {
+              await scanBeforeEnable(scanTargets);
+            }
+          }
           return await mcpExtensions[message.method](message.params);
         case 'settings.catalog': {
           const env = await environmentFor(message.params.projectRoot);

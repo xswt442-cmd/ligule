@@ -4,6 +4,7 @@
  * @experimental Introduced in v0.1.5; contract may evolve before v0.2.0.
  */
 import { KernelError } from '../kernel/error.js';
+import { scanBeforeEnable } from '../security/shield.js';
 
 /**
  * Built generation produced in an isolated staging context before swapping.
@@ -45,6 +46,8 @@ export interface RuntimeReloaderOptions<T> {
   readonly onCommit?: (next: T, previous: T, version: number) => void;
   /** Default timeout waiting for an active Turn boundary (ms). */
   readonly defaultWaitTimeoutMs?: number;
+  /** Optional files/directories scanned with AgentShield before committing a reload. */
+  readonly securityTargets?: readonly string[];
 }
 
 /**
@@ -117,6 +120,9 @@ export function createRuntimeReloader<T>(options: RuntimeReloaderOptions<T>): Ru
     timeoutMs: number,
   ): Promise<ReloadResult<T>> {
     // Phase 1: build and validate in isolation without touching active state.
+    if (options.securityTargets && options.securityTargets.length > 0) {
+      await scanBeforeEnable(options.securityTargets);
+    }
     let staged: ReloadGeneration<T>;
     try {
       staged = await build();

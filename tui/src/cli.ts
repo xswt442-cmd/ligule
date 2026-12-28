@@ -1756,6 +1756,44 @@ if (invalidLanguage) {
     const fields = errorFields(error);
     printFailure(fields.code ?? 'cli_daemon_failed', fields.detail);
   }
+} else if (command === 'security') {
+  try {
+    const sub = rest[0] ?? 'scan';
+    if (sub !== 'scan') {
+      throw new KernelError('cli_security_subcommand_invalid', { detail: 'expected: security scan [--path <dir>] [--json]' });
+    }
+    const targets: string[] = [];
+    for (let i = 1; i < rest.length; i += 1) {
+      const token = rest[i];
+      if (token === '--path' && rest[i + 1]) {
+        targets.push(rest[i + 1]!);
+        i += 1;
+      } else {
+        throw new KernelError('cli_security_arg_invalid', { detail: String(token) });
+      }
+    }
+    if (targets.length === 0) {
+      const { dataRoot } = await import('@ligule/core/tui.js');
+      const root = dataRoot();
+      targets.push(join(root, 'extensions'), join(root, 'skills'), join(root, 'config.toml'));
+    }
+    const { scanSecurityTargets } = await import('@ligule/core/security.js');
+    const report = await scanSecurityTargets(targets);
+    if (jsonFlag) {
+      console.log(JSON.stringify({ ok: !report.blocked, report }));
+    } else {
+      console.log(`scanned=${report.scannedFiles} critical=${report.counts.critical} high=${report.counts.high} medium=${report.counts.medium} low=${report.counts.low} blocked=${report.blocked}`);
+      for (const finding of report.findings) {
+        console.log(`${finding.severity.toUpperCase()}\t${finding.ruleId}\t${finding.file}:${finding.line ?? 0}\t${finding.summary}`);
+      }
+    }
+    if (report.blocked) {
+      process.exitCode = 1;
+    }
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_security_failed', fields.detail);
+  }
 } else if (command === 'eval-gate') {
   try {
     const { readFile } = await import('node:fs/promises');
@@ -2056,6 +2094,7 @@ if (invalidLanguage) {
   console.log(t('schedule list|add|enable|disable|remove：管理持久化 Cron 定时例程（add 需要 --name、--cron、--grant、--prompt）。', 'schedule list|add|enable|disable|remove: manage persistent Cron automations (add requires --name, --cron, --grant, --prompt).'));
   console.log(t('im status：查看 IM 自动化服务适配器、白名单计数、待处理消息与回执状态摘要（不含凭据）。', 'im status: show IM automation adapters, allowlist counts, pending messages, and receipt summary (no credentials).'));
   console.log(t('eval-gate record|activate-initial|run|audit：基于 SQLite 只增审计表的 Harness 自评回归门禁。', 'eval-gate record|activate-initial|run|audit: Harness evaluation regression gate backed by append-only SQLite audit tables.'));
+  console.log(t('security scan [--path <dir>] [--json]：AgentShield 静态安全扫描；命中 critical 风险时返回非零退出码。', 'security scan [--path <dir>] [--json]: AgentShield static security scan; exits non-zero when critical findings are detected.'));
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
   console.log(t('run/review --allow-full-access：本次运行明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
     'run/review --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
