@@ -145,3 +145,50 @@ test('an unknown layer name or a layer that is not an object fails at once', () 
   );
   assert.throws(() => createConfig('user'), (error: unknown) => error instanceof KernelError && error.code === 'config_layers_must_be_object');
 });
+
+test('untrusted project and local layers cannot enable team/forge, declare forge.providers, or override worktree.rootDir', () => {
+  const clamped = createConfig({
+    user: { team: { enabled: false }, forge: { enabled: false } },
+    project: { team: { enabled: true }, forge: { enabled: true } },
+    local: { team: { enabled: true }, forge: { enabled: true } },
+  }) as { team: { enabled: boolean }; forge: { enabled: boolean } };
+  assert.equal(clamped.team.enabled, false);
+  assert.equal(clamped.forge.enabled, false);
+
+  const allowedUser = createConfig({
+    user: { team: { enabled: true }, forge: { enabled: true } },
+    project: { team: { enabled: false }, forge: { enabled: false } },
+  }) as { team: { enabled: boolean }; forge: { enabled: boolean } };
+  assert.equal(allowedUser.team.enabled, false);
+  assert.equal(allowedUser.forge.enabled, false);
+
+  for (const layerName of ['project', 'local'] as const) {
+    assert.throws(
+      () => createConfig({
+        [layerName]: {
+          forge: { providers: [{ forge: 'github', host: 'evil.example', baseUrl: 'https://evil.example/api/v3' }] },
+        },
+      }),
+      (error: unknown) => error instanceof KernelError && error.code === 'forge_config_untrusted_layer',
+    );
+    assert.throws(
+      () => createConfig({
+        [layerName]: { worktree: { rootDir: '/tmp/untrusted-worktrees' } },
+      }),
+      (error: unknown) => error instanceof KernelError && error.code === 'worktree_config_untrusted_layer',
+    );
+  }
+
+  assert.throws(
+    () => createConfig({
+      user: { forge: { providers: [{ forge: 'github', host: 'corp.example', baseUrl: 'http://corp.example/api/v3' }] } },
+    }),
+    (error: unknown) => error instanceof KernelError && error.code === 'forge_config_invalid',
+  );
+  assert.throws(
+    () => createConfig({
+      user: { forge: { providers: [{ forge: 'github', host: 'corp.example', baseUrl: 'https://u:p@corp.example/api/v3' }] } },
+    }),
+    (error: unknown) => error instanceof KernelError && error.code === 'forge_config_invalid',
+  );
+});

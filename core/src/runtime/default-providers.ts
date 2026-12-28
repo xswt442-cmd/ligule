@@ -308,15 +308,41 @@ export function createDefaultSessionStoreService(sqlite?: SqliteDatabase): Sessi
   });
 }
 
-export function createDefaultWorktreeService(sqlite?: SqliteDatabase): WorktreeService {
-  return createWorktreeService(sqlite === undefined ? {} : { sqlite });
+export function createDefaultWorktreeService(sqlite?: SqliteDatabase, config?: ConfigSnapshot): WorktreeService {
+  const worktreeCfg = config !== undefined && typeof config.worktree === 'object' && config.worktree !== null
+    ? config.worktree as Record<string, unknown>
+    : undefined;
+  const rootDir = typeof worktreeCfg?.rootDir === 'string' && worktreeCfg.rootDir.trim() !== ''
+    ? worktreeCfg.rootDir.trim()
+    : undefined;
+  return createWorktreeService({
+    ...(sqlite === undefined ? {} : { sqlite }),
+    ...(rootDir === undefined ? {} : { rootDir }),
+  });
 }
 
-export function createDefaultForgeService(): ForgeService {
-  return createForgeService([
-    createGitHubForgeProvider(),
-    createGitLabForgeProvider(),
-  ]);
+export function createDefaultForgeService(config?: ConfigSnapshot): ForgeService {
+  const providers: ReturnType<typeof createGitHubForgeProvider>[] = [];
+  const overriddenHosts = new Set<string>();
+  const forgeCfg = config !== undefined && typeof config.forge === 'object' && config.forge !== null
+    ? config.forge as Record<string, unknown>
+    : undefined;
+  const configured = Array.isArray(forgeCfg?.providers) ? forgeCfg.providers : [];
+  for (const raw of configured) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const entry = raw as Record<string, unknown>;
+    const forge = entry.forge;
+    const host = typeof entry.host === 'string' ? entry.host.trim().toLowerCase() : '';
+    const baseUrl = typeof entry.baseUrl === 'string' ? entry.baseUrl.trim() : '';
+    const tokenEnv = typeof entry.tokenEnv === 'string' && entry.tokenEnv.trim() !== '' ? entry.tokenEnv.trim() : undefined;
+    if ((forge !== 'github' && forge !== 'gitlab') || host === '' || baseUrl === '') continue;
+    overriddenHosts.add(host);
+    const options = { host, baseUrl, ...(tokenEnv === undefined ? {} : { tokenEnv }) };
+    providers.push(forge === 'github' ? createGitHubForgeProvider(options) : createGitLabForgeProvider(options));
+  }
+  if (!overriddenHosts.has('github.com')) providers.push(createGitHubForgeProvider());
+  if (!overriddenHosts.has('gitlab.com')) providers.push(createGitLabForgeProvider());
+  return createForgeService(providers);
 }
 
 export function createDefaultCompactionService(): CompactionService {
@@ -422,11 +448,11 @@ export function registerDefaultRuntimeServices(
     );
     register(
       WORKTREE_SERVICE,
-      overrides.worktree ?? createDefaultWorktreeService(overrides.sqlite),
+      overrides.worktree ?? createDefaultWorktreeService(overrides.sqlite, overrides.config),
     );
     register(
       FORGE_SERVICE,
-      overrides.forge ?? createDefaultForgeService(),
+      overrides.forge ?? createDefaultForgeService(overrides.config),
     );
   } catch (error) {
     const cleanupErrors: unknown[] = [];

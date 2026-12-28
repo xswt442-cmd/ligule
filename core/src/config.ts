@@ -211,6 +211,79 @@ export function createConfig(layers: unknown): ConfigSnapshot {
   if (isPlainObject(snapshot.lsp) && snapshot.lsp.enabled === true && !trustedLspEnabled) {
     snapshot.lsp.enabled = false;
   }
+  // 不可信的项目配置层不得开启 `[team]` 或 `[forge]`（可显式关闭），也不得声明自定义 Forge 主机或 Worktree 根目录。
+  let trustedTeamEnabled = false;
+  let trustedForgeEnabled = false;
+  for (const name of ['user', 'flag', 'managed'] as const) {
+    const layer = layers[name];
+    if (!isPlainObject(layer)) continue;
+    if (isPlainObject(layer.team) && typeof layer.team.enabled === 'boolean') {
+      trustedTeamEnabled = layer.team.enabled;
+    }
+    if (isPlainObject(layer.forge) && typeof layer.forge.enabled === 'boolean') {
+      trustedForgeEnabled = layer.forge.enabled;
+    }
+  }
+  for (const name of ['project', 'local'] as const) {
+    const layer = layers[name];
+    if (!isPlainObject(layer)) continue;
+    if (isPlainObject(layer.forge) && layer.forge.providers !== undefined) {
+      throw new KernelError('forge_config_untrusted_layer', {
+        detail: `forge.providers cannot be declared in the ${name} configuration layer`,
+      });
+    }
+    if (isPlainObject(layer.worktree) && layer.worktree.rootDir !== undefined) {
+      throw new KernelError('worktree_config_untrusted_layer', {
+        detail: `worktree.rootDir cannot be declared in the ${name} configuration layer`,
+      });
+    }
+  }
+  if (isPlainObject(snapshot.team) && snapshot.team.enabled === true && !trustedTeamEnabled) {
+    snapshot.team.enabled = false;
+  }
+  if (isPlainObject(snapshot.forge) && snapshot.forge.enabled === true && !trustedForgeEnabled) {
+    snapshot.forge.enabled = false;
+  }
+  if (isPlainObject(snapshot.worktree) && snapshot.worktree.rootDir !== undefined) {
+    if (typeof snapshot.worktree.rootDir !== 'string' || snapshot.worktree.rootDir.trim() === '') {
+      throw new KernelError('worktree_config_invalid', {
+        detail: 'worktree.rootDir must be a non-empty directory path',
+      });
+    }
+  }
+  if (isPlainObject(snapshot.forge) && snapshot.forge.providers !== undefined) {
+    if (!Array.isArray(snapshot.forge.providers)) {
+      throw new KernelError('forge_config_invalid', {
+        detail: 'forge.providers must be an array',
+      });
+    }
+    for (const entry of snapshot.forge.providers) {
+      if (!isPlainObject(entry)
+        || (entry.forge !== 'github' && entry.forge !== 'gitlab')
+        || typeof entry.host !== 'string' || entry.host.trim() === ''
+        || typeof entry.baseUrl !== 'string' || entry.baseUrl.trim() === ''
+        || (entry.tokenEnv !== undefined && (typeof entry.tokenEnv !== 'string' || entry.tokenEnv.trim() === ''))) {
+        throw new KernelError('forge_config_invalid', {
+          detail: 'each forge.providers entry requires forge ("github"|"gitlab"), non-empty host, and non-empty baseUrl',
+        });
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(entry.baseUrl);
+      } catch {
+        throw new KernelError('forge_config_invalid', {
+          detail: `invalid forge.providers baseUrl: ${entry.baseUrl}`,
+        });
+      }
+      const lowerHost = parsed.hostname.toLowerCase();
+      const isLoopback = lowerHost === '127.0.0.1' || lowerHost === 'localhost' || lowerHost === '::1' || lowerHost === '[::1]';
+      if (parsed.username !== '' || parsed.password !== '' || (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback))) {
+        throw new KernelError('forge_config_invalid', {
+          detail: `forge.providers baseUrl must use HTTPS (or loopback HTTP) without userinfo: ${entry.baseUrl}`,
+        });
+      }
+    }
+  }
   deepFreeze(snapshot);
   return snapshot;
 }
