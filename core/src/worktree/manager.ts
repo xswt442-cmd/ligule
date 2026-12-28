@@ -139,7 +139,7 @@ function normalizeExistingPath(value: string, errorCode: string): string {
   }
 }
 
-async function assertSafeGitRepository(repoRoot: string): Promise<string> {
+async function assertSafeGitRepository(repoRoot: string): Promise<{ readonly topLevel: string; readonly configSnapshot: Buffer }> {
   if (GIT_EXECUTABLE === undefined) {
     throw new KernelError('worktree_git_unavailable', { detail: 'git executable was not found in PATH' });
   }
@@ -160,12 +160,14 @@ async function assertSafeGitRepository(repoRoot: string): Promise<string> {
   if (hasExecutableGitFilterKey(config.stdout)) {
     throw new KernelError('worktree_unsupported_filter', { detail: topLevel });
   }
-  return topLevel;
+  return { topLevel, configSnapshot: config.stdout };
 }
 
-async function assertFilterUnchanged(root: string): Promise<void> {
+async function assertFilterUnchanged(root: string, expectedConfig: Buffer): Promise<void> {
   const config = await effectiveGitConfigNames(root);
-  if (config.kind !== 'exit' || config.code !== 0 || hasExecutableGitFilterKey(config.stdout)) {
+  if (config.kind !== 'exit' || config.code !== 0
+    || !config.stdout.equals(expectedConfig)
+    || hasExecutableGitFilterKey(config.stdout)) {
     throw new KernelError('worktree_unsupported_filter', { detail: root });
   }
 }
@@ -193,58 +195,50 @@ function decodeStderr(stderr: Buffer): string {
 export function createWorktreeService(options: CreateWorktreeServiceOptions = {}): WorktreeService {
   const sqlite = options.sqlite;
   const configuredRoot = options.rootDir ?? join(dataRoot(), 'worktrees');
-  const memoryRecords = new Map<string, WorktreeRecord>();
+
+  function requireSqlite(): SqliteDatabase {
+    if (sqlite === undefined) {
+      throw new KernelError('worktree_storage_unavailable', { detail: 'SQLite database is required for worktree management' });
+    }
+    return sqlite;
+  }
 
   function getRecord(id: string): WorktreeRecord {
-    if (sqlite !== undefined) {
-      const row = sqlite.prepare('SELECT * FROM worktrees WHERE id = ?;').get(id) as WorktreeRow | undefined;
-      if (row === undefined) {
-        throw new KernelError('worktree_not_found', { detail: id });
-      }
-      return rowToRecord(row);
-    }
-    const existing = memoryRecords.get(id);
-    if (existing === undefined) {
+    const db = requireSqlite();
+    const row = db.prepare('SELECT * FROM worktrees WHERE id = ?;').get(id) as WorktreeRow | undefined;
+    if (row === undefined) {
       throw new KernelError('worktree_not_found', { detail: id });
     }
-    return existing;
+    return rowToRecord(row);
   }
 
   function insertRecord(record: WorktreeRecord): void {
-    if (sqlite !== undefined) {
-      sqlite.prepare(`
-        INSERT INTO worktrees (
-          id, workspace_identity, repo_root, worktree_path, branch,
-          base_ref, owner_session_id, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-      `).run(
-        record.id,
-        record.workspaceIdentity,
-        record.repoRoot,
-        record.worktreePath,
-        record.branch,
-        record.baseRef,
-        record.ownerSessionId,
-        record.status,
-        record.createdAt,
-        record.updatedAt,
-      );
-      return;
-    }
-    memoryRecords.set(record.id, record);
+    const db = requireSqlite();
+    db.prepare(`
+      INSERT INTO worktrees (
+        id, workspace_identity, repo_root, worktree_path, branch,
+        base_ref, owner_session_id, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    `).run(
+      record.id,
+      record.workspaceIdentity,
+      record.repoRoot,
+      record.worktreePath,
+      record.branch,
+      record.baseRef,
+      record.ownerSessionId,
+      record.status,
+      record.createdAt,
+      record.updatedAt,
+    );
   }
 
   function markRemoved(id: string, updatedAt: number): WorktreeRecord {
-    if (sqlite !== undefined) {
-      sqlite.prepare(`
-        UPDATE worktrees SET status = 'removed', updated_at = ? WHERE id = ?;
-      `).run(updatedAt, id);
-      return getRecord(id);
-    }
-    const current = getRecord(id);
-    const updated: WorktreeRecord = Object.freeze({ ...current, status: 'removed', updatedAt });
-    memoryRecords.set(id, updated);
-    return updated;
+    const db = requireSqlite();
+    db.prepare(`
+      UPDATE worktrees SET status = 'removed', updated_at = ? WHERE id = ?;
+    `).run(updatedAt, id);
+    return getRecord(id);
   }
 
   async function inspectStatus(record: WorktreeRecord): Promise<WorktreeStatus> {
@@ -266,7 +260,7 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
         detail: status.kind === 'exit' ? decodeStderr(status.stderr) : status.kind,
       });
     }
-    await assertFilterUnchanged(realWorktreePath);
+    await assertFilterUnchanged(realWorktreePath, config.stdout);
     const changedFiles = parsePorcelainPaths(status.stdout);
     return Object.freeze({
       record,
@@ -278,9 +272,10 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
 
   return Object.freeze({
     async createWorktree(input: CreateWorktreeInput): Promise<WorktreeRecord> {
+      requireSqlite();
       const branch = validateBranchName(input.branch);
       const baseRef = validateBaseRef(input.baseRef);
-      const repoRoot = await assertSafeGitRepository(input.repoRoot);
+      const { topLevel: repoRoot, configSnapshot } = await assertSafeGitRepository(input.repoRoot);
       const wsIdentity = computeWorkspaceIdentity(repoRoot);
       const id = `wt-${randomUUID().slice(0, 12)}`;
       const baseParent = resolve(configuredRoot, workspaceHash(wsIdentity));
@@ -296,7 +291,7 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
           detail: created.kind === 'exit' ? decodeStderr(created.stderr) : created.kind,
         });
       }
-      await assertFilterUnchanged(repoRoot);
+      await assertFilterUnchanged(repoRoot, configSnapshot);
       const realWorktreePath = realpathSync(targetPath);
       if (!sameFsPath(dirname(realWorktreePath), normalizedParent)) {
         throw new KernelError('worktree_path_boundary_violation', { detail: realWorktreePath });
@@ -319,17 +314,11 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
     },
 
     listWorktrees(wsIdentity?: string): readonly WorktreeRecord[] {
-      if (sqlite !== undefined) {
-        const rows = wsIdentity === undefined
-          ? sqlite.prepare('SELECT * FROM worktrees ORDER BY created_at DESC;').all() as unknown as WorktreeRow[]
-          : sqlite.prepare('SELECT * FROM worktrees WHERE workspace_identity = ? ORDER BY created_at DESC;').all(wsIdentity) as unknown as WorktreeRow[];
-        return rows.map(rowToRecord);
-      }
-      const items = [...memoryRecords.values()];
-      const filtered = wsIdentity === undefined
-        ? items
-        : items.filter((item) => item.workspaceIdentity === wsIdentity);
-      return filtered.sort((left, right) => right.createdAt - left.createdAt);
+      const db = requireSqlite();
+      const rows = wsIdentity === undefined
+        ? db.prepare('SELECT * FROM worktrees ORDER BY created_at DESC;').all() as unknown as WorktreeRow[]
+        : db.prepare('SELECT * FROM worktrees WHERE workspace_identity = ? ORDER BY created_at DESC;').all(wsIdentity) as unknown as WorktreeRow[];
+      return rows.map(rowToRecord);
     },
 
     async getWorktreeStatus(id: string): Promise<WorktreeStatus> {
@@ -346,7 +335,7 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
           detail: `worktree ${id} has ${status.changedFiles.length} uncommitted or untracked path(s)`,
         });
       }
-      const repoRoot = await assertSafeGitRepository(record.repoRoot);
+      const { topLevel: repoRoot } = await assertSafeGitRepository(record.repoRoot);
       if (status.exists) {
         const args = force
           ? ['worktree', 'remove', '--force', record.worktreePath]

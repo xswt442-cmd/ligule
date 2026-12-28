@@ -82,7 +82,6 @@ export function createTeamMessageBoard(
   options: CreateTeamMessageBoardOptions = {},
 ): TeamMessageBoard {
   const isMember = options.isMember ?? defaultIsMember;
-  let lastCreatedAt = 0;
 
   function assertMember(teamId: string, sessionId: string, role: string): void {
     if (!isMember(teamId, sessionId)) {
@@ -110,23 +109,24 @@ export function createTeamMessageBoard(
       }
 
       const id = `msg-${randomUUID().slice(0, 12)}`;
-      const row = sqlite.prepare('SELECT MAX(created_at) AS maxCreatedAt FROM team_messages WHERE team_id = ?;').get(teamId) as { maxCreatedAt?: number | null } | undefined;
-      const maxExisting = typeof row?.maxCreatedAt === 'number' ? row.maxCreatedAt : 0;
-      const createdAt = Math.max(Date.now(), lastCreatedAt + 1, maxExisting + 1);
-      lastCreatedAt = createdAt;
-      sqlite.prepare(`
-        INSERT INTO team_messages (
-          id, team_id, sender_session_id, target_session_id, content, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?);
-      `).run(id, teamId, senderSessionId, targetSessionId, content, createdAt);
+      return sqlite.transaction((tx) => {
+        const row = tx.prepare('SELECT MAX(created_at) AS maxCreatedAt FROM team_messages WHERE team_id = ?;').get(teamId) as { maxCreatedAt?: number | null } | undefined;
+        const maxExisting = typeof row?.maxCreatedAt === 'number' ? row.maxCreatedAt : 0;
+        const createdAt = Math.max(Date.now(), maxExisting + 1);
+        tx.prepare(`
+          INSERT INTO team_messages (
+            id, team_id, sender_session_id, target_session_id, content, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?);
+        `).run(id, teamId, senderSessionId, targetSessionId, content, createdAt);
 
-      return Object.freeze({
-        id,
-        teamId,
-        senderSessionId,
-        targetSessionId,
-        content,
-        createdAt,
+        return Object.freeze({
+          id,
+          teamId,
+          senderSessionId,
+          targetSessionId,
+          content,
+          createdAt,
+        });
       });
     },
 

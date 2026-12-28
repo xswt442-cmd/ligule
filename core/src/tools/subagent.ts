@@ -118,6 +118,7 @@ export interface SubagentDeps {
   readonly durable?: DurableEngine;
   readonly lspService?: LspService;
   readonly worktreeService?: WorktreeService;
+  readonly teamToolsPlugin?: Plugin<Kernel>;
   readonly onModelUsage?: import('../kernel/loop.js').LoopOptions['onModelUsage'];
 }
 
@@ -766,6 +767,14 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
               }
               const repoRoot = typeof deps.config.workspaceRoot === 'string'
                 ? deps.config.workspaceRoot : boundaryOf(deps.config);
+              const parentBoundary = boundaryOf(deps.config);
+              const normalizedRoot = process.platform === 'win32' ? repoRoot.toLowerCase() : repoRoot;
+              const normalizedBoundary = process.platform === 'win32' ? parentBoundary.toLowerCase() : parentBoundary;
+              if (normalizedBoundary !== normalizedRoot) {
+                throw new KernelError('worktree_boundary_narrowed', {
+                  detail: 'cannot allocate a full-repository worktree when the parent session boundary is narrower than workspaceRoot',
+                });
+              }
               isolatedWorktree = await deps.worktreeService.createWorktree({
                 repoRoot,
                 branch: `ligule/${id}`,
@@ -863,12 +872,12 @@ const { session, acceptance, steering } = beginChildRun({
               };
               const mcp = deps.createMcp === undefined ? undefined : await deps.createMcp(id, media);
               closeMcp = mcp === undefined ? undefined : () => mcp.close();
-              const childRoot = typeof childConfig.workspaceRoot === 'string'
-                ? childConfig.workspaceRoot : boundaryOf(childConfig);
+              const parentTrustRoot = typeof deps.config.workspaceRoot === 'string'
+                ? deps.config.workspaceRoot : boundaryOf(deps.config);
               const managedProcesses = parentTools.has('managed_process')
                 ? createManagedProcessRegistry({
                   validateWorkspaceTrust: async () => {
-                    if (childPermission.workspaceTrusted && !(await isTrusted(childRoot))) {
+                    if (childPermission.workspaceTrusted && !(await isTrusted(parentTrustRoot))) {
                       throw new KernelError('exec_workspace_untrusted', { detail: 'workspace trust was revoked while a child process was running' });
                     }
                   },
@@ -902,6 +911,7 @@ const { session, acceptance, steering } = beginChildRun({
                   ? [createLspPlugin({ lspService: deps.lspService, lspConfig: lspConfigOf(deps.config) })]
                   : []),
                 ...(deps.customToolPlugin === undefined ? [] : [deps.customToolPlugin]),
+                ...(deps.teamToolsPlugin === undefined ? [] : [deps.teamToolsPlugin]),
               ]);
               disposeAssembly = () => assembly.dispose();
               let structuredSubmitted = false;

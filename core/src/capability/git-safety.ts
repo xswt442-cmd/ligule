@@ -73,6 +73,7 @@ export function runBoundedGit(
           '-c', 'core.fsmonitor=false',
           '-c', 'core.untrackedCache=false',
           '-c', 'core.quotepath=false',
+          '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
           ...args,
         ],
         {
