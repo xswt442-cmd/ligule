@@ -6,6 +6,26 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增（实验性）**
+
+- 新增 ACP（Agent Client Protocol）stdio 服务端（`core/src/acp/`、`ligule acp --project <绝对目录> [--grant <ID>] [--operator]`），复用 `host/control.ts` 与 Grant 上限，默认拒绝需审批操作。
+- 新增 SQLite 迁移 `v0110_automation_im_eval`、Durable Cron 调度器与 HMAC-SHA256 Webhook 网关（`core/src/automation/`、`ligule schedule`）。
+- 新增 `IM_SERVICE` 自动化接入层（`core/src/im/`、`ligule im status`），支持准入白名单、入站去重、出站 `operationId` 幂等（`uncertain` 不重发）、防 SSRF 媒体拉取与 Telegram/飞书参考适配器。
+- 新增 Harness 自评回归门禁（`core/src/eval-gate/`、`ligule eval-gate`），依托只增 SQLite 触发器表执行 `recorded-v1` 配对评测并原子晋升或回滚。
+- 新增 AgentShield 静态安全扫描器（`core/src/security/shield.ts`、`ligule security scan`），在扩展启用与热重载前阻断 `critical` 风险（`security_shield_blocked`）。
+
+### English
+
+**Added (experimental)**
+
+- Added the experimental ACP (Agent Client Protocol) stdio server (`core/src/acp/`, `ligule acp --project <absolute-root> [--grant <id>] [--operator]`), reusing `host/control.ts` and Grant ceilings while denying approval-required actions by default.
+- Added SQLite migration `v0110_automation_im_eval`, the Durable Cron scheduler, and the HMAC-SHA256 Webhook gateway (`core/src/automation/`, `ligule schedule`).
+- Added `IM_SERVICE` (`core/src/im/`, `ligule im status`) with allowlist admission, inbound deduplication, outbound `operationId` idempotency (`uncertain` never auto-retried), SSRF-safe media fetching, and reference Telegram/Feishu adapters.
+- Added the Harness eval-gate (`core/src/eval-gate/`, `ligule eval-gate`) with append-only SQLite trigger tables and deterministic `recorded-v1` paired evaluation promotion/rollback.
+- Added the AgentShield static security scanner (`core/src/security/shield.ts`, `ligule security scan`) blocking `critical` findings before extension enablement and hot reload (`security_shield_blocked`).
+
 ## [0.1.9] - 2026-12-28
 
 ### 简体中文

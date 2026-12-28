@@ -499,6 +499,14 @@ maxCallsPerRun = 64
 - **Forge 集成（`[forge]`）**：在用户配置设置 `[forge].enabled = true` 并可选配置自托管 `[forge.providers]`（除回环外强制 HTTPS，禁止 userinfo），GitHub 评审线程统一使用 GraphQL Node ID（`PRRT_...`），且不提供自动合并接口。写工具（`forge_create_pr`、`forge_comment`、`forge_reply_thread`、`forge_resolve_thread`）在 `auto` 策略下仍逐次人工审批、在 `read-only` 档位预先拒绝（`permission_read_only`），并校验 `headSha`（`forge_head_sha_stale`）、阻止重定向（`forge_redirect_blocked`）且失败时不自动重试（`forge_write_uncertain`）。
 - **内置模板**：`shipped` 最低优先级模板层随包提供 `/grill` 与 `/task-to-pr`（`core/prompts/grill.md`、`core/prompts/task-to-pr.md`）。
 
+## 生态互联、自评门禁与安全体检
+
+- **ACP stdio 服务端**：运行 `ligule acp --project <绝对目录> [--grant <ID>] [--operator]`，通过按行分隔的 JSON-RPC 2.0（单帧上限 `1 MiB`）对接外部编辑器。默认拒绝需审批操作，传入 `--operator` 且 Grant 允许时可转发双向审批。
+- **定时例程与 Webhook**：使用 `ligule schedule list|add --name <n> --cron "<expr>" --grant <id> --prompt "<text>"|enable <id>|disable <id>|remove <id>` 管理持久化 UTC Cron 例程。Webhook 默认绑定 `127.0.0.1`，经 `timingSafeEqual` 校验 `HMAC-SHA256(timestamp + "." + rawBody)` 与时间窗（默认 `300_000 ms`），并按 `eventId` 去重。
+- **IM 状态查询**：运行 `ligule im status [--json]` 查看已注册适配器、白名单数量、待处理入站消息与回执状态摘要（不含凭据）。出站消息按 `operationId` 幂等，`uncertain` 状态不会自动重发。
+- **Harness 自评门禁**：使用 `ligule eval-gate record|activate-initial|run|audit` 按规范化 SHA-256 管理候选配置、只增 SQLite 审计表与 `recorded-v1` 配对评测，支持原子晋升与健康失败回滚。
+- **AgentShield 静态安全扫描**：运行 `ligule security scan [--path <目录>] [--json]` 扫描 Skill、JS 扩展、模式与 MCP 配置中的明文凭据（报告脱敏）、提示注入、危险代码与过宽权限；命中 `critical` 风险时退出码非零。静态启发式扫描不替代运行时沙箱与 Policy 门禁。
+
 ## 常见问题
 
 - `tui_terminal_required`：请在交互式终端运行 `ligule`，脚本中使用 `ligule run`。

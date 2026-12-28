@@ -495,6 +495,14 @@ Configure optional collaboration and delivery features in trusted user configura
 - **Forge integration (`[forge]`)**: Set `enabled = true` under `[forge]` in user config and configure optional self-hosted `[forge.providers]` (HTTPS required except loopback; userinfo forbidden). Read tools validate URLs and pin DNS answers; write tools (`forge_create_pr`, `forge_comment`, `forge_reply_thread`, `forge_resolve_thread`) always require per-call manual approval even under `auto` policy, are rejected up front in `read-only` profiles (`permission_read_only`), verify `headSha` freshness (`forge_head_sha_stale`), block redirects (`forge_redirect_blocked`), and never retry ambiguous writes (`forge_write_uncertain`). GitHub review threads use unified GraphQL node IDs (`PRRT_...`). Merge operations are intentionally excluded.
 - **Built-in prompts**: `/grill` and `/task-to-pr` ship in the lowest-priority `shipped` template layer (`core/prompts/grill.md`, `core/prompts/task-to-pr.md`).
 
+## Ecosystem, eval-gate, and security scan
+
+- **ACP stdio server**: Run `ligule acp --project <absolute-root> [--grant <id>] [--operator]` to connect external editors over newline-delimited JSON-RPC 2.0 (`1 MiB` frame limit). Approval-required operations are denied by default unless `--operator` is passed and allowed by the grant.
+- **Scheduled automations and Webhook**: Manage persistent UTC Cron jobs with `ligule schedule list|add --name <n> --cron "<expr>" --grant <id> --prompt "<text>"|enable <id>|disable <id>|remove <id>`. Webhook triggers bind to `127.0.0.1` by default, verify `HMAC-SHA256(timestamp + "." + rawBody)` with `timingSafeEqual` and skew checks (`300_000 ms`), and deduplicate deliveries by `eventId`.
+- **IM automation status**: Run `ligule im status [--json]` to inspect registered adapters, allowlist counts, pending inbound messages, and receipt status summaries without exposing credentials. Outbound sends are keyed by `operationId`; `uncertain` deliveries are never retried automatically.
+- **Harness eval-gate**: Use `ligule eval-gate record|activate-initial|run|audit` to track candidate configurations by canonical SHA-256 hash, enforce append-only SQLite audit tables, run deterministic `recorded-v1` paired evaluations, and atomically promote or roll back the active pointer.
+- **AgentShield static security scan**: Run `ligule security scan [--path <dir>] [--json]` to scan Skills, JS extensions, modes, and MCP configs for plaintext credentials (redacted in reports), prompt injection, dangerous code/hooks, and overly broad permissions. The command exits non-zero when `critical` findings are detected. Heuristic scanning supplements runtime sandboxing and Policy checks rather than replacing them.
+
 ## Common errors
 
 - `tui_terminal_required`: Run `ligule` in an interactive terminal; use `ligule run` in a script.

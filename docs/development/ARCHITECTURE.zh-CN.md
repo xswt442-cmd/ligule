@@ -310,6 +310,14 @@ CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面�
 - 随包模板与零历史对抗审查（`core/prompts/grill.md`、`core/prompts/task-to-pr.md`、`core/src/host/adversarial-review.ts`）：增加最低优先级的 `shipped` 模板层随包提供 `/grill` 与 `/task-to-pr`。多轮对抗审查每轮构建零主程历史的独立请求，经受保护的会话角色提供方路由至 `[model.routing].reviewer`，支持 diff 外受限 `read_workspace_file` 读取、外控授权重验，并在 `maxRounds > 1` 时驱动主代理修复后经 `readProjectWorkspaceDiff` 刷新 diff 收敛；同时提供 `review.adversarial` 与 `ligule review`。
 - Forge 能力接缝（`core/src/forge/`、`core/src/tools/forge.ts`、`FORGE_SERVICE`）：提供 GitHub（含 GraphQL `PRRT_...` 线程 ID）与 GitLab REST v4，经 DNS 固定的 `requestNetworkTarget` 发送请求并强制远程 HTTPS 与请求头鉴权。写工具在 `auto` 策略下仍逐次审批、在 `read-only` 档位预先拒绝，并校验 `headSha`、阻止重定向、禁止自动重试且不提供合并接口。
 
+`v0.1.10` 在此基础上新增以下标注 `@experimental` 的生态互联、自评门禁与静态安全体检能力：
+
+- ACP stdio 服务端（`core/src/acp/`、`ligule acp`）：通过按行分隔的 JSON-RPC 2.0（单帧上限 `1 MiB`）复用 `core/src/host/control.ts` 与 Agent Control Grant 上限。默认拒绝需审批操作，显式传入 `--operator` 且 Grant 允许时支持双向审批转发，并保持与人类审批记忆隔离。
+- Durable Cron 与 HMAC Webhook 触发器（`core/src/automation/`、`ligule schedule`）：SQLite 迁移 `v0110_automation_im_eval` 一次新增 `automations`、`automation_deliveries`、`im_messages`、`im_receipts`、`harness_eval_candidates`、`harness_eval_runs`、`harness_eval_audit` 与 `harness_eval_active` 八张表。Cron 基于 `DurableEngine.sleepUntil` 持久化调度并合并错过窗口；Webhook 默认绑定 `127.0.0.1`，经 `timingSafeEqual` 校验 `HMAC-SHA256(timestamp + "." + rawBody)` 与时间窗（默认 `300_000 ms`），并按 `eventId` 主键去重。
+- IM 自动化接入层（`core/src/im/`、`IM_SERVICE`、`ligule im status`）：强制显式聊天/发送者白名单、入站 `message_key` 去重与出站 `operationId` 幂等回执（冲突报 `im_operation_conflict`，超时记 `uncertain` 且禁止自动重发）。同时支持防 SSRF 媒体拉取（拒绝 `file:`、回环/私网/链路本地/组播地址与重定向）与 `source = 'im'` 审批边界隔离，并内置 Telegram 与飞书参考适配器。
+- Harness 自评回归门禁（`core/src/eval-gate/`、`ligule eval-gate`）：基于规范化 JSON SHA-256 寻址与只增 SQLite 触发器表，执行 `recorded-v1` 确定性配对评测并原子晋升或回滚基线指针。
+- AgentShield 静态安全扫描（`core/src/security/shield.ts`、`ligule security scan`）：扫描 Skill、JS 扩展、模式与 MCP 配置中的明文凭据（输出脱敏）、提示注入、危险代码（如 `NODE_TLS_REJECT_UNAUTHORIZED=0`、`eval`）与过宽权限。命中 `critical` 风险默认阻断 `extensions.set` 与 `RuntimeReloader` 热重载（`security_shield_blocked`）。
+
 ## 相关文档
 
 [术语表](GLOSSARY.zh-CN.md)定义项目用语，[贡献指南](../../.github/CONTRIBUTING.md)与[测试说明](TESTING.zh-CN.md)列出开发命令和检查范围，[使用手册](../guide.zh-CN.md)说明 CLI、TUI 和 Desktop 的用户操作。
