@@ -3,7 +3,7 @@
 // 纯函数和命令表从此模块导出，供自动检查和界面复用。
 import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './renderer/index.js';
 import { Box, Static, Text, useApp } from './renderer/index.js';
-import { answerOf, candidatesOf, describeChange, findUiCommand, localizedCommand, mentionToken, resolveSessionId, routeInput } from './commands.js';
+import { answerOf, candidatesOf, describeChange, findUiCommand, localizedCommand, mentionToken, parseGoalCommand, resolveSessionId, routeInput } from './commands.js';
 import { pushHistory } from '@ligule/core/tui.js';
 import { searchHistory } from './history.js';
 import { copyToClipboard } from './clipboard.js';
@@ -1161,6 +1161,37 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
     if (integrationCommands.handle(name, argument)) return;
     if (configCommands.handle(name, argument)) return;
     if (infoCommands.handle(name, argument)) return;
+    if (name === 'goal') {
+      const parsed = parseGoalCommand(argument);
+      if ('code' in parsed) {
+        push({ kind: 'error', text: t('用法：/goal [set <目标>|status|pause|resume|clear]', 'Usage: /goal [set <objective>|status|pause|resume|clear]') });
+        return;
+      }
+      void (async () => {
+        try {
+          if (parsed.action === 'status') {
+            const res = await client.request('goal.get', { sessionId }) as { goal: Record<string, unknown> | null };
+            push({ kind: 'info', text: res.goal === null ? t('当前会话没有目标。', 'No active goal for this session.') : JSON.stringify(res.goal) });
+          } else if (parsed.action === 'set') {
+            const res = await client.request('goal.set', { sessionId, objective: parsed.objective });
+            push({ kind: 'info', text: `${t('已设置目标', 'Goal set')}: ${JSON.stringify(res)}` });
+          } else if (parsed.action === 'pause') {
+            await client.request('goal.pause', { sessionId });
+            push({ kind: 'info', text: t('已暂停目标。', 'Goal paused.') });
+          } else if (parsed.action === 'resume') {
+            await client.request('goal.resume', { sessionId });
+            push({ kind: 'info', text: t('已恢复目标。', 'Goal resumed.') });
+          } else {
+            await client.request('goal.clear', { sessionId });
+            push({ kind: 'info', text: t('已清除目标。', 'Goal cleared.') });
+          }
+        } catch (error) {
+          const failure = requestFailure(error, 'goal_command_failed');
+          push({ kind: 'error', text: `${t('目标操作失败', 'Goal command failed')}: ${failure.code}` });
+        }
+      })();
+      return;
+    }
     if (name === 'new') {
       const lease = beginSessionNavigation(sessionId);
       if (lease === undefined) return;

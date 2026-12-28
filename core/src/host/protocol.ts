@@ -724,6 +724,17 @@ export const METHODS = Object.freeze({
       sessionId: SESSION_ID,
       objective: { type: 'string', minLength: 1, maxLength: 8192 },
       diff: { type: 'string', minLength: 1, maxLength: 262144 },
+      acceptanceCriteria: { type: 'array', items: { type: 'string', maxLength: 1024 }, maxItems: 32 },
+      affectedFiles: { type: 'array', maxItems: 32, items: { type: 'object', properties: {
+        path: { type: 'string', minLength: 1, maxLength: 512 },
+        excerpt: { type: 'string', maxLength: 32768 },
+      }, required: ['path', 'excerpt'] } },
+      dismissedFindings: { type: 'array', maxItems: 64, items: { type: 'object', properties: {
+        id: { type: 'string', minLength: 1, maxLength: 160 },
+        summary: { type: 'string', minLength: 1, maxLength: 1024 },
+        reason: { type: 'string', minLength: 1, maxLength: 2048 },
+        evidence: { type: 'string', maxLength: 2048 },
+      }, required: ['id', 'summary', 'reason'] } },
       testSummary: { type: 'string', maxLength: 32768 },
       maxRounds: { type: 'integer', minimum: 1, maximum: 10 },
       requireZeroShouldFix: { type: 'boolean' },

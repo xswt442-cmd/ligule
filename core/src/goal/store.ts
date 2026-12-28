@@ -138,29 +138,18 @@ export function createGoalStore(sqlite: SqliteDatabase): GoalStore {
       return sqlite.transaction((tx) => {
         const existing = selectLatest(tx, sessionId);
         if (existing !== undefined) {
-          tx.prepare(`
-            UPDATE goals
-            SET revision = revision + 1,
-                objective = ?,
-                phase = 'active',
-                blocked_code = NULL,
-                blocked_message = NULL,
-                rounds_started = 0,
-                max_goal_rounds = ?,
-                updated_at = ?
-            WHERE id = ? AND session_id = ?;
-          `).run(objective, maxGoalRounds, now, existing.id, sessionId);
-          const updated = tx.prepare('SELECT * FROM goals WHERE id = ?;').get(existing.id) as unknown as GoalRow;
-          return rowToRecord(updated);
+          tx.prepare('DELETE FROM goals WHERE session_id = ?;').run(sessionId);
         }
+        // Always mint a fresh goal ID so DurableEngine requestId keys never collide across replaced goals.
         const id = `goal-${randomUUID().slice(0, 12)}`;
+        const nextRevision = existing === undefined ? 1 : existing.revision + 1;
         tx.prepare(`
           INSERT INTO goals (
             id, session_id, revision, objective, phase,
             blocked_code, blocked_message, rounds_started, max_goal_rounds,
             created_at, updated_at
-          ) VALUES (?, ?, 1, ?, 'active', NULL, NULL, 0, ?, ?, ?);
-        `).run(id, sessionId, objective, maxGoalRounds, now, now);
+          ) VALUES (?, ?, ?, ?, 'active', NULL, NULL, 0, ?, ?, ?);
+        `).run(id, sessionId, nextRevision, objective, maxGoalRounds, now, now);
         const created = tx.prepare('SELECT * FROM goals WHERE id = ?;').get(id) as unknown as GoalRow;
         return rowToRecord(created);
       });
@@ -229,34 +218,38 @@ export function createGoalStore(sqlite: SqliteDatabase): GoalStore {
 
     pauseGoal(sessionId: string, expectedRevision?: number): GoalRecord {
       const normalized = requireNonEmpty(sessionId, 'goal_invalid', 'sessionId');
-      const existing = selectLatest(sqlite, normalized);
-      if (existing === undefined) {
-        throw new KernelError('goal_not_found', { detail: normalized });
-      }
-      return this.updateGoal({
-        id: existing.id,
-        sessionId: normalized,
-        expectedRevision: expectedRevision ?? existing.revision,
-        phase: 'paused',
+      return sqlite.transaction((tx) => {
+        const existing = selectLatest(tx, normalized);
+        if (existing === undefined) {
+          throw new KernelError('goal_not_found', { detail: normalized });
+        }
+        return this.updateGoal({
+          id: existing.id,
+          sessionId: normalized,
+          expectedRevision: expectedRevision ?? existing.revision,
+          phase: 'paused',
+        });
       });
     },
 
     resumeGoal(sessionId: string, expectedRevision?: number): GoalRecord {
       const normalized = requireNonEmpty(sessionId, 'goal_invalid', 'sessionId');
-      const existing = selectLatest(sqlite, normalized);
-      if (existing === undefined) {
-        throw new KernelError('goal_not_found', { detail: normalized });
-      }
-      if (existing.phase === 'complete') {
-        throw new KernelError('goal_already_complete', { detail: existing.id });
-      }
-      return this.updateGoal({
-        id: existing.id,
-        sessionId: normalized,
-        expectedRevision: expectedRevision ?? existing.revision,
-        phase: 'active',
-        blockedCode: null,
-        blockedMessage: null,
+      return sqlite.transaction((tx) => {
+        const existing = selectLatest(tx, normalized);
+        if (existing === undefined) {
+          throw new KernelError('goal_not_found', { detail: normalized });
+        }
+        if (existing.phase === 'complete') {
+          throw new KernelError('goal_already_complete', { detail: existing.id });
+        }
+        return this.updateGoal({
+          id: existing.id,
+          sessionId: normalized,
+          expectedRevision: expectedRevision ?? existing.revision,
+          phase: 'active',
+          blockedCode: null,
+          blockedMessage: null,
+        });
       });
     },
 
@@ -267,17 +260,19 @@ export function createGoalStore(sqlite: SqliteDatabase): GoalStore {
     },
 
     incrementRound(id: string, sessionId: string, expectedRevision: number): GoalRecord {
-      const existing = sqlite
-        .prepare('SELECT * FROM goals WHERE id = ? AND session_id = ?;')
-        .get(id, sessionId) as unknown as GoalRow | undefined;
-      if (existing === undefined) {
-        throw new KernelError('goal_not_found', { detail: id });
-      }
-      return this.updateGoal({
-        id,
-        sessionId,
-        expectedRevision,
-        roundsStarted: existing.rounds_started + 1,
+      return sqlite.transaction((tx) => {
+        const existing = tx
+          .prepare('SELECT * FROM goals WHERE id = ? AND session_id = ?;')
+          .get(id, sessionId) as unknown as GoalRow | undefined;
+        if (existing === undefined) {
+          throw new KernelError('goal_not_found', { detail: id });
+        }
+        return this.updateGoal({
+          id,
+          sessionId,
+          expectedRevision,
+          roundsStarted: existing.rounds_started + 1,
+        });
       });
     },
   });

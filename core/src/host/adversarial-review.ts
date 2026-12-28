@@ -73,6 +73,7 @@ export interface AdversarialReviewInput {
   readonly initialDismissedFindings?: readonly DismissedFinding[];
   readonly maxRounds?: number;
   readonly maxDiffBytes?: number;
+  readonly timeoutMs?: number;
   readonly requireZeroShouldFix?: boolean;
   readonly signal?: AbortSignal;
   /**
@@ -277,15 +278,40 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     const provider = input.provider();
     const events: unknown[] = [];
     const textParts: string[] = [];
+    let finishReason: string | undefined;
     // Zero-history isolation: always pass a single fresh user message.
     const request = {
       system,
       tools: [],
       messages: [{ role: 'user' as const, text: user }],
     };
-    for await (const event of provider.stream(request, input.signal === undefined ? undefined : { signal: input.signal })) {
-      events.push(event);
-      if (event.type === 'text') textParts.push(event.text);
+    const roundTimeoutMs = input.timeoutMs ?? 60_000;
+    const roundController = new AbortController();
+    const timer = setTimeout(() => roundController.abort(new KernelError('adversarial_review_timeout')), roundTimeoutMs);
+    timer.unref();
+    const onAbort = () => roundController.abort(input.signal?.reason);
+    if (input.signal?.aborted) onAbort();
+    else input.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      for await (const event of provider.stream(request, { signal: roundController.signal })) {
+        events.push(event);
+        if (event.type === 'tool-call') {
+          throw new KernelError('adversarial_review_tool_call_forbidden', {
+            detail: `reviewer unexpectedly requested tool call "${event.name}"`,
+          });
+        }
+        if (event.type === 'text') textParts.push(event.text);
+        if (event.type === 'finish') finishReason = event.reason;
+      }
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener('abort', onAbort);
+    }
+    if (finishReason === undefined) {
+      throw new KernelError('adversarial_review_incomplete', { detail: 'reviewer stream ended without a finish event' });
+    }
+    if (finishReason === 'length' || finishReason === 'max_tokens') {
+      throw new KernelError('adversarial_review_incomplete', { detail: `reviewer output truncated (${finishReason})` });
     }
     if (input.onUsage !== undefined) {
       const event = usageEvent(request, events, 'reviewer', { unknownWhenUnreported: true });

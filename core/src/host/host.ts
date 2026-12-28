@@ -109,6 +109,7 @@ import { checkedImageReferences } from '../media.js';
 import { createSkillPlugin } from '../tools/skill.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
 import { createTeamMessageBoard, createTeamTaskStore } from '../team/index.js';
+import { createTeamTools } from '../tools/team.js';
 import { applyGoalEvaluation, createGoalStore, DEFAULT_MAX_GOAL_ROUNDS, evaluateGoalContinuation } from '../goal/index.js';
 import { createCustomToolsPlugin, discoverCustomTools } from '../tools/custom.js';
 import { mcpServerConfigs } from '../capability/mcp.js';
@@ -2269,10 +2270,39 @@ export function createHost({
     const basePlugins = [...loaded, ...(search.plugin === undefined ? [] : [search.plugin])];
     // 提问属于父会话，因为派生执行没有客户端可以回答。
     // 提问和审批走不同流程；只有支持交互回答的客户端才注册提问工具。
+    const trustedTeamEnabled = (() => {
+      let enabled = false;
+      for (const layerName of ['user', 'flag'] as const) {
+        const layer = env.layers[layerName];
+        if (isRecord(layer) && isRecord(layer.team) && typeof layer.team.enabled === 'boolean') {
+          enabled = layer.team.enabled;
+        }
+      }
+      return enabled;
+    })();
+    const trustedForgeEnabled = (() => {
+      let enabled = false;
+      for (const layerName of ['user', 'flag'] as const) {
+        const layer = env.layers[layerName];
+        if (isRecord(layer) && isRecord(layer.forge) && typeof layer.forge.enabled === 'boolean') {
+          enabled = layer.forge.enabled;
+        }
+      }
+      return enabled;
+    })();
+    const teamToolsPlugin = trustedTeamEnabled && teamTaskStore !== undefined && teamMessageBoard !== undefined
+      ? createTeamTools({
+          taskStore: teamTaskStore,
+          messageBoard: teamMessageBoard,
+          teamId: id,
+          sessionId: id,
+        })
+      : undefined;
     const subagents = createSubagentPlugin({
       durable,
       lspService,
       worktreeService,
+      ...(teamToolsPlugin === undefined ? {} : { teamToolsPlugin }),
       config,
       fileWriteQueue,
       provider: live,
@@ -2440,9 +2470,9 @@ export function createHost({
       ...(teamTaskStore === undefined ? {} : { teamTaskStore }),
       ...(teamMessageBoard === undefined ? {} : { teamMessageBoard }),
       teamId: id,
-      teamEnabled: isRecord(env.config.team) && env.config.team.enabled === true,
+      teamEnabled: trustedTeamEnabled,
       forgeService,
-      forgeEnabled: isRecord(env.config.forge) && env.config.forge.enabled === true,
+      forgeEnabled: trustedForgeEnabled,
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,
@@ -3818,6 +3848,12 @@ export function createHost({
           if (grant !== undefined) assertGrantSessionScope(grant, state);
           const objective = requiredString(message.params.objective, 'objective');
           const diff = requiredString(message.params.diff, 'diff');
+          const acceptanceCriteria = Array.isArray(message.params.acceptanceCriteria)
+            ? (message.params.acceptanceCriteria as string[]) : undefined;
+          const affectedFiles = Array.isArray(message.params.affectedFiles)
+            ? (message.params.affectedFiles as { path: string; excerpt: string }[]) : undefined;
+          const dismissedFindings = Array.isArray(message.params.dismissedFindings)
+            ? (message.params.dismissedFindings as { id: string; summary: string; reason: string; evidence?: string }[]) : undefined;
           const testSummary = typeof message.params.testSummary === 'string' ? message.params.testSummary : undefined;
           const maxRounds = typeof message.params.maxRounds === 'number' ? message.params.maxRounds : undefined;
           const requireZeroShouldFix = message.params.requireZeroShouldFix === true;
@@ -3825,6 +3861,7 @@ export function createHost({
             id: sessionId,
             session: state.session,
             state,
+            ...(grant === undefined ? {} : { grant }),
             resolveRoleProvider: (role, gen, model) => {
               const base = state.environment.config;
               const nextCfg = model === undefined ? base : createConfig({
@@ -3836,6 +3873,9 @@ export function createHost({
             logger,
             objective,
             initialDiff: diff,
+            ...(acceptanceCriteria === undefined ? {} : { acceptanceCriteria }),
+            ...(affectedFiles === undefined ? {} : { affectedFiles }),
+            ...(dismissedFindings === undefined ? {} : { dismissedFindings }),
             ...(testSummary === undefined ? {} : { testSummary }),
             ...(maxRounds === undefined ? {} : { maxRounds }),
             requireZeroShouldFix,

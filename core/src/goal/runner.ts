@@ -62,7 +62,7 @@ export function evaluateGoalContinuation(input: EvaluateGoalContinuationInput): 
   if (goal.roundsStarted >= goal.maxGoalRounds) {
     return Object.freeze({
       action: 'block',
-      blockedCode: 'max_rounds_reached',
+      blockedCode: 'max-rounds-reached',
       blockedMessage: `Reached maxGoalRounds limit (${goal.maxGoalRounds}).`,
     });
   }

@@ -164,6 +164,7 @@ export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewI
   readonly id: string;
   readonly session: SessionLog;
   readonly state: Pick<HostSessionBase, 'generation'>;
+  readonly grant?: DelegationGrant;
   readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
   readonly logger?: Pick<LoggerBackend, 'log'>;
 }
@@ -171,15 +172,26 @@ export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewI
 export async function runSessionAdversarialReview(
   options: SessionAdversarialReviewOptions,
 ): Promise<AdversarialReviewResult> {
-  const { id, session, state, resolveRoleProvider, logger, ...reviewInput } = options;
+  const { id, session, state, grant, resolveRoleProvider, logger, ...reviewInput } = options;
+  if (grant !== undefined && !isGrantActive(grant)) {
+    throw new KernelError('delegation_grant_inactive', { detail: 'grant is no longer active for adversarial review' });
+  }
+  const genOptions: HostGenerationOptions | undefined = grant?.maxOutputTokens === undefined
+    ? undefined
+    : { outputTokensCeiling: grant.maxOutputTokens };
   return await runAdversarialReview({
     ...reviewInput,
     provider: () => {
+      if (grant !== undefined && !isGrantActive(grant)) {
+        throw new KernelError('delegation_grant_inactive', { detail: 'grant became inactive during adversarial review' });
+      }
       const generationModel = state.generation.model;
       if (resolveRoleProvider !== undefined && generationModel !== undefined && hasRoleRoute(generationModel, 'reviewer')) {
-        return resolveRoleProvider('reviewer', undefined, generationModel);
+        return resolveRoleProvider('reviewer', genOptions, generationModel);
       }
-      return state.generation.provider;
+      return genOptions === undefined
+        ? state.generation.provider
+        : state.generation.provider.withGeneration(genOptions);
     },
     onUsage(event) {
       if (event === null) return;

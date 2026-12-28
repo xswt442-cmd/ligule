@@ -624,6 +624,9 @@ export interface HostMethodMap {
       readonly sessionId: string;
       readonly objective: string;
       readonly diff: string;
+      readonly acceptanceCriteria?: readonly string[];
+      readonly affectedFiles?: readonly { readonly path: string; readonly excerpt: string }[];
+      readonly dismissedFindings?: readonly { readonly id: string; readonly summary: string; readonly reason: string; readonly evidence?: string }[];
       readonly testSummary?: string;
       readonly maxRounds?: number;
       readonly requireZeroShouldFix?: boolean;
