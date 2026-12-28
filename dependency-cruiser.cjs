@@ -95,7 +95,7 @@ module.exports = {
       name: 'capability-no-kernel-or-session-runtime-imports',
       severity: 'error',
       from: { path: '^core/src/capability/' },
-      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp|exec-host|web)/', dependencyTypesNot: ['type-only'] },
+      to: { path: '^core/src/(kernel|session|runtime|durable|daemon|memory|codemode|lsp|exec-host|web|worktree|team|goal|forge)/', dependencyTypesNot: ['type-only'] },
     },
     {
       name: 'exec-host-no-host-daemon-web-imports',
@@ -132,6 +132,30 @@ module.exports = {
       severity: 'error',
       from: { path: '^core/src/memory/' },
       to: { path: '^core/src/(host|daemon)/' },
+    },
+    {
+      name: 'worktree-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/worktree/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
+    },
+    {
+      name: 'team-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/team/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
+    },
+    {
+      name: 'goal-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/goal/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
+    },
+    {
+      name: 'forge-no-host-daemon-web-imports',
+      severity: 'error',
+      from: { path: '^core/src/forge/' },
+      to: { path: '^core/src/(host|daemon|web)/' },
     },
     {
       name: 'model-no-host-or-daemon-imports',
