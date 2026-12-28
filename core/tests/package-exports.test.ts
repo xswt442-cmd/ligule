@@ -27,6 +27,7 @@ const supported = [
   './kernel/result.js',
   './kernel/workspace-trust.js',
   './runtime.js',
+  './security.js',
   './session/atif.js',
   './modes/*',
   './package.json',
