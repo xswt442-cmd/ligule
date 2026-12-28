@@ -546,7 +546,7 @@ export type GoalCommand =
 
 export function parseGoalCommand(argument: string): GoalCommand {
   const trimmed = argument.trim();
-  if (trimmed === '' || trimmed === 'status') return { action: 'status' };
+  if (trimmed === '' || trimmed === 'status' || trimmed === 'get') return { action: 'status' };
   if (trimmed === 'pause' || trimmed === 'resume' || trimmed === 'clear') return { action: trimmed };
   const setMatch = /^set\s+(.+)$/su.exec(trimmed);
   if (setMatch !== null && setMatch[1]!.trim() !== '') {

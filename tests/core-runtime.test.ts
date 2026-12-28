@@ -30,6 +30,7 @@ async function withCoreTrees(action: (trees: CoreTrees) => Promise<void>) {
     'dist/host/desktop-entry.js': 'export {};\n',
     'modes/minimal.toml': 'name = "minimal"\n',
     'agents/research.toml': 'name = "research"\n',
+    'prompts/grill.md': '# grill\n',
     'README.md': '# Core\n',
     'LICENSE': 'license text\n',
   };
@@ -100,6 +101,7 @@ test('accepts a deployed Core workspace link inside its package tree and compare
       'dist/host/desktop-entry.js': await readFile(join(deployed, 'dist/host/desktop-entry.js'), 'utf8'),
       'modes/minimal.toml': await readFile(join(deployed, 'modes/minimal.toml'), 'utf8'),
       'agents/research.toml': await readFile(join(deployed, 'agents/research.toml'), 'utf8'),
+      'prompts/grill.md': await readFile(join(deployed, 'prompts/grill.md'), 'utf8'),
       'README.md': await readFile(join(deployed, 'README.md'), 'utf8'),
       'LICENSE': await readFile(join(deployed, 'LICENSE'), 'utf8'),
     });

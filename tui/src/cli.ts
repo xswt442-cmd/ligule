@@ -912,7 +912,8 @@ if (invalidLanguage) {
       printFailure('cli_goal_max_rounds_invalid', t('--max-rounds 必须是正整数', '--max-rounds must be a positive integer'));
     } else {
       try {
-        const { config, extensions, layers } = await configSnapshot();
+        const targetRoot = resolve(projectFlag ?? process.cwd());
+        const { config, extensions, layers } = await configSnapshot(targetRoot);
         const storage = openHostRuntimeStorage();
         const hostInstance = createHost({
           config,
@@ -921,6 +922,7 @@ if (invalidLanguage) {
           provider: hostProviderFromConfig(config),
           sqlite: storage.sqlite,
           durable: storage.durable,
+          ...resolveMode(config, targetRoot),
         });
         const connection: Pick<Connection, 'notify' | 'request'> = {
           notify: () => {},
@@ -988,8 +990,8 @@ if (invalidLanguage) {
     printFailure('cli_review_max_rounds_invalid', t('--max-rounds 必须是正整数', '--max-rounds must be a positive integer'));
   } else {
     try {
-      const { config, extensions, layers } = await configSnapshot();
-      const reviewRoot = projectFlag ?? process.cwd();
+      const reviewRoot = resolve(projectFlag ?? process.cwd());
+      const { config, extensions, layers } = await configSnapshot(reviewRoot);
       const diff = diffFile === undefined ? undefined : readFileSync(resolve(reviewRoot, diffFile), 'utf8');
       const storage = openHostRuntimeStorage();
       const hostInstance = createHost({
@@ -999,6 +1001,7 @@ if (invalidLanguage) {
         provider: hostProviderFromConfig(config),
         sqlite: storage.sqlite,
         durable: storage.durable,
+        ...resolveMode(config, reviewRoot),
       });
       const connection: Pick<Connection, 'notify' | 'request'> = {
         notify: () => {},
@@ -1010,7 +1013,10 @@ if (invalidLanguage) {
           const created = responseRecord(await hostInstance.handle({ method: 'session.create', params: {} }, connection));
           sessionId = responseString(created, 'sessionId');
         } else {
-          await hostInstance.handle({ method: 'session.open', params: { sessionId } }, connection);
+          await hostInstance.handle({
+            method: 'session.open',
+            params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) },
+          }, connection);
         }
         const result = await hostInstance.handle({
           method: 'review.adversarial',

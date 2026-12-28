@@ -1184,27 +1184,27 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
         try {
           if (parsed.action === 'status') {
             const res = await client.request('goal.get', { sessionId: targetSessionId }) as { goal: Record<string, unknown> | null };
-            if (targetSessionId !== sessionId) return;
+            if (activeSession.current !== targetSessionId) return;
             push({ kind: 'info', text: res.goal === null ? t('当前会话没有目标。', 'No active goal for this session.') : formatGoal(res.goal) });
           } else if (parsed.action === 'set') {
             const res = await client.request('goal.set', { sessionId: targetSessionId, objective: parsed.objective }) as unknown as Record<string, unknown>;
-            if (targetSessionId !== sessionId) return;
+            if (activeSession.current !== targetSessionId) return;
             push({ kind: 'info', text: `${t('已设置目标', 'Goal set')}\n${formatGoal(res)}` });
           } else if (parsed.action === 'pause') {
             await client.request('goal.pause', { sessionId: targetSessionId });
-            if (targetSessionId !== sessionId) return;
+            if (activeSession.current !== targetSessionId) return;
             push({ kind: 'info', text: t('已暂停目标。', 'Goal paused.') });
           } else if (parsed.action === 'resume') {
             await client.request('goal.resume', { sessionId: targetSessionId });
-            if (targetSessionId !== sessionId) return;
+            if (activeSession.current !== targetSessionId) return;
             push({ kind: 'info', text: t('已恢复目标。', 'Goal resumed.') });
           } else {
             await client.request('goal.clear', { sessionId: targetSessionId });
-            if (targetSessionId !== sessionId) return;
+            if (activeSession.current !== targetSessionId) return;
             push({ kind: 'info', text: t('已清除目标。', 'Goal cleared.') });
           }
         } catch (error) {
-          if (targetSessionId !== sessionId) return;
+          if (activeSession.current !== targetSessionId) return;
           const failure = requestFailure(error, 'goal_command_failed');
           push({ kind: 'error', text: `${t('目标操作失败', 'Goal command failed')}: ${failure.code}` });
         }
