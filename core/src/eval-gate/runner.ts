@@ -81,7 +81,7 @@ export function runPairedEvaluation(
     throw new KernelError('eval_gate_health_missing', { detail: input.candidateHash });
   }
 
-  let deltaSum = 0;
+  let meanDelta = 0;
   let wins = 0;
   const perSeed: { seed: number; candidate: number; baseline: number; delta: number }[] = [];
   for (const seed of uniqueSeeds) {
@@ -92,14 +92,19 @@ export function runPairedEvaluation(
       throw new KernelError('eval_gate_seed_score_missing', { detail: key });
     }
     const delta = c - b;
-    deltaSum += delta;
+    if (!Number.isFinite(delta)) {
+      throw new KernelError('eval_gate_score_overflow', { detail: key });
+    }
     if (delta > 0) wins += 1;
     perSeed.push({ seed, candidate: c, baseline: b, delta });
+    meanDelta += (delta - meanDelta) / perSeed.length;
   }
 
   const sampleCount = uniqueSeeds.length;
-  const meanDelta = deltaSum / sampleCount;
   const winRate = wins / sampleCount;
+  if (!Number.isFinite(meanDelta) || !Number.isFinite(winRate)) {
+    throw new KernelError('eval_gate_score_overflow');
+  }
   const healthOk = healthFlag;
 
   let verdict: EvalVerdict;

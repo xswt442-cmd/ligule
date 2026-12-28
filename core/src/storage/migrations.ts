@@ -293,12 +293,13 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
         ON automations (enabled, kind, next_run_at ASC);
 
       CREATE TABLE IF NOT EXISTS automation_deliveries (
-        event_id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL,
         automation_id TEXT NOT NULL,
         session_id TEXT,
         run_id TEXT,
         status TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (automation_id, event_id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_automation_deliveries_automation

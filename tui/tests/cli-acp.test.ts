@@ -22,8 +22,18 @@ interface RpcMsg {
 
 function attachLineReader(stream: NodeJS.ReadableStream) {
   let buffer = '';
+  let closedError: Error | undefined;
   const queue: RpcMsg[] = [];
-  const waiters: ((msg: RpcMsg) => void)[] = [];
+  const waiters: { resolve(msg: RpcMsg): void; reject(err: Error): void }[] = [];
+
+  const failAll = (err: Error) => {
+    if (closedError !== undefined) return;
+    closedError = err;
+    while (waiters.length > 0) {
+      waiters.shift()!.reject(err);
+    }
+  };
+
   stream.on('data', (chunk: Buffer) => {
     buffer += chunk.toString('utf8');
     while (true) {
@@ -34,22 +44,35 @@ function attachLineReader(stream: NodeJS.ReadableStream) {
       if (!line) continue;
       const parsed = JSON.parse(line) as RpcMsg;
       const w = waiters.shift();
-      if (w) w(parsed);
+      if (w) w.resolve(parsed);
       else queue.push(parsed);
     }
   });
+  stream.once('end', () => failAll(new Error('ACP stdout ended before expected RPC response')));
+  stream.once('close', () => failAll(new Error('ACP stdout closed before expected RPC response')));
+  stream.once('error', (err: Error) => failAll(err));
+
   return {
     next(): Promise<RpcMsg> {
       const existing = queue.shift();
       if (existing !== undefined) return Promise.resolve(existing);
-      return new Promise<RpcMsg>((resolve) => { waiters.push(resolve); });
+      if (closedError !== undefined) return Promise.reject(closedError);
+      return new Promise<RpcMsg>((resolve, reject) => { waiters.push({ resolve, reject }); });
     },
-    async waitFor(id: number | string): Promise<{ response: RpcMsg; notifications: RpcMsg[] }> {
+    async waitFor(id: number | string, timeoutMs = 15_000): Promise<{ response: RpcMsg; notifications: RpcMsg[] }> {
       const notifications: RpcMsg[] = [];
-      while (true) {
-        const msg = await this.next();
-        if (msg.id === id && msg.method === undefined) return { response: msg, notifications };
-        notifications.push(msg);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out waiting for ACP RPC response id=${id}`)), timeoutMs);
+      });
+      try {
+        while (true) {
+          const msg = await Promise.race([this.next(), timeoutPromise]);
+          if (msg.id === id && msg.method === undefined) return { response: msg, notifications };
+          notifications.push(msg);
+        }
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
     },
   };

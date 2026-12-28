@@ -36,7 +36,7 @@ function normalizeValue(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((item) => normalizeValue(item));
   const record = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
+  const sorted = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(record).sort()) {
     const entry = record[key];
     if (entry !== undefined) {

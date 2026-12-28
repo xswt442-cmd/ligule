@@ -227,6 +227,10 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
     operator: operatorEnabled,
     denyInteractionsWithoutOperator: true,
     onEvent(event) {
+      if ((event.kind === 'run.completed' || event.kind === 'run.cancelled' || event.kind === 'run.failed')
+        && activeOperations.get(event.sessionId) === event.operationId) {
+        activeOperations.delete(event.sessionId);
+      }
       sendNotification('session/update', {
         sessionId: event.sessionId,
         operationId: event.operationId,
@@ -375,8 +379,9 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
       case 'session/close': {
         const sessionId = asOptionalString(args.sessionId);
         if (sessionId === undefined) throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_session_id_required');
+        const result = await control.close(sessionId);
         activeOperations.delete(sessionId);
-        return await control.close(sessionId);
+        return result;
       }
       case 'session/prompt': {
         const sessionId = asOptionalString(args.sessionId);
@@ -389,8 +394,22 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         const started = await control.submit(sessionId, promptText, undefined, requestKey);
         const opId = typeof started.operationId === 'string' ? started.operationId : undefined;
         if (opId !== undefined) activeOperations.set(sessionId, opId);
+        let stillRunning = false;
         try {
           const outcome = opId === undefined ? started : await control.await(opId, timeoutMs);
+          if (outcome.state === 'running') {
+            stillRunning = true;
+            return {
+              sessionId,
+              operationId: opId,
+              state: 'running',
+              timedOut: true,
+              stopReason: 'timed_out',
+              ...(outcome.code === undefined ? {} : { code: outcome.code }),
+              ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+              ...(outcome.result === undefined ? {} : { result: outcome.result }),
+            };
+          }
           return {
             sessionId,
             operationId: opId,
@@ -405,7 +424,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
             ...(outcome.result === undefined ? {} : { result: outcome.result }),
           };
         } finally {
-          if (opId !== undefined && activeOperations.get(sessionId) === opId) {
+          if (!stillRunning && opId !== undefined && activeOperations.get(sessionId) === opId) {
             activeOperations.delete(sessionId);
           }
         }

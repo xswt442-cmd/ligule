@@ -144,6 +144,30 @@ export async function verifyDependencyFixtures({ repositoryRoot, config, tempRoo
       'capability_to_daemon_negative_fixture',
       'capability-no-kernel-or-session-runtime-imports',
     );
+    await writeFixture(fixtureRoot, 'core/src/automation.ts', 'export const auto = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/daemon.ts', 'export const d = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/web.ts', 'export const w = 1;\n');
+    await writeFixture(fixtureRoot, 'core/src/capability/leak-automation-barrel.ts', "import { auto } from '../automation.js';\nexport const x = auto;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/capability/leak-automation-barrel.ts'], fixtureRoot),
+      1,
+      'capability_to_automation_barrel_negative_fixture',
+      'capability-no-kernel-or-session-runtime-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/eval-gate/leak-daemon-barrel.ts', "import { d } from '../daemon.js';\nexport const x = d;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/eval-gate/leak-daemon-barrel.ts'], fixtureRoot),
+      1,
+      'eval_gate_to_daemon_barrel_negative_fixture',
+      'eval-gate-no-host-daemon-web-imports',
+    );
+    await writeFixture(fixtureRoot, 'core/src/security/leak-web-barrel.ts', "import { w } from '../web.js';\nexport const x = w;\n");
+    assertStatus(
+      dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/security/leak-web-barrel.ts'], fixtureRoot),
+      1,
+      'security_to_web_barrel_negative_fixture',
+      'security-no-host-daemon-web-imports',
+    );
     await writeFixture(fixtureRoot, 'core/src/durable/leak-daemon.ts', "import { srv } from '../daemon/srv.js';\nexport const x = srv;\n");
     assertStatus(
       dependencyCruiser(['--config', config, '--output-type', 'err', 'core/src/durable/leak-daemon.ts'], fixtureRoot),

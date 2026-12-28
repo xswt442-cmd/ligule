@@ -83,6 +83,7 @@ export function openSqliteDatabase(options: OpenSqliteOptions = {}): SqliteDatab
   try {
     raw.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
     raw.exec('PRAGMA foreign_keys = ON;');
+    raw.exec('PRAGMA recursive_triggers = ON;');
     if (!readOnly && targetPath !== ':memory:') {
       raw.exec('PRAGMA journal_mode = WAL;');
       raw.exec('PRAGMA synchronous = NORMAL;');
