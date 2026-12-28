@@ -4,6 +4,6 @@
 
 `@ligule/core` is Ligule's **private shared source package**, integrated into CLI/TUI and Desktop. It has no standalone npm publication, version, changelog, or release tag.
 
-Core contains the Node.js **Host** (models, configuration, protocol, and sessions), **Kernel** (tool validation, Permission, and Policy), Session JSONL storage and recovery, the SQLite WAL durable recovery engine, the local resident Daemon, the local Web gateway, unified ExecHost (`local`, `ssh`, `container`), provider adapters, and execution capabilities. Dependencies flow `tui → core ← desktop`; Core does not depend on the UI or Electron.
+Core contains the Node.js **Host** (models, configuration, protocol, and sessions), **Kernel** (tool validation, Permission, and Policy), Session JSONL storage and recovery, the SQLite WAL durable recovery engine, the local resident Daemon, the local Web gateway, and unified ExecHost (`local`, `ssh`, `container`). It also provides Git worktree isolation, a shared team task DAG and message board, persistent Goal loops, multi-round adversarial review, the Forge seam, and shipped prompt templates. Dependencies flow `tui → core ← desktop`; Core does not depend on the UI or Electron.
 
 From the repository root, run `pnpm run build:core` and `pnpm run test:core`. Product versions and release notes belong to [TUI](../tui/README.en.md) and [Desktop](../desktop/README.en.md).

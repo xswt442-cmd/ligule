@@ -31,7 +31,7 @@ ligule run --json "Review the project structure and suggest improvements"
 
 The result includes `status`, `state` from the Host's persisted Session terminal event, `sessionId`, the `runId` returned by the Host or recorded in its acceptance event, and model-call counts. Failures include a stable `errorCode` and exit non-zero. If no terminal event can be verified, `state` is `unknown`. The JSON output omits response text, prompts, and tool content.
 
-CLI one-off runs are read-only by default. Add `--allow-full-access` to `ligule run` only when you explicitly want full local file, process, and network permissions for that run. Shell commands execute as the current OS user; this flag does not provide an OS sandbox. It is valid only for `run` and cannot be enabled by project configuration or model output. Policy approvals, denial rules, and dangerous-command hard denials still apply.
+CLI one-off runs are read-only by default. Add `--allow-full-access` to `ligule run` or `ligule review` only when you explicitly want full local file, process, and network permissions for that run. Shell commands execute as the current OS user; this flag does not provide an OS sandbox. It is valid only for `run` and `review` and cannot be enabled by project configuration or model output. Policy approvals, denial rules, and dangerous-command hard denials still apply.
 
 Run `ligule` to open the interactive TUI for ongoing conversations, session and approval review, and model or tool-mode selection.
 
@@ -43,6 +43,7 @@ Run `ligule` to open the interactive TUI for ongoing conversations, session and 
 - **Multi-protocol, routing, and memory (experimental):** supports the OpenAI Responses API (including native WebSocket), native Gemini API, `[model.routing]` five-role routing, `compact` decompression/search, and opt-in `ligule memory` long-term memory.
 - **Code Mode, deferred tool search, and LSP (experimental):** supports running `run_code` orchestration scripts inside an isolated QuickJS-WASM worker, deferring and discovering tools via `tool_search` beyond `[tools].deferThreshold`, and connecting trusted stdio language servers for `lsp` queries and post-edit diagnostics.
 - **Web access and execution hosts (experimental):** `ligule web` serves the browser UI locally behind a single-use launch link; `ligule exec-host list|show|check` inspects and probes `local`, `ssh`, and `container` execution hosts. The terminal UI uses a built-in differential renderer instead of React and Ink.
+- **Worktrees, goals, adversarial review, and Forge (experimental):** supports subagent `worktree: true` isolation, `[team].enabled` task DAG and messaging, persistent goals via `ligule goal` and `/goal`, zero-history adversarial review via `ligule review`, and `[forge].enabled` GitHub/GitLab integration. The `shipped` template layer bundles `/grill` and `/task-to-pr`.
 - **Agent Control:** use `/control` to create, view, and revoke project-bound grants so other agents can control Ligule through local MCP. Grant ceilings and hard Policy denials remain in force.
 
 ## Local MCP

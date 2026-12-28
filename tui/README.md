@@ -31,7 +31,7 @@ ligule run --json "检查项目结构并提出建议"
 
 结果包含 `status`、Host 持久 Session 终态事件中的 `state`、`sessionId`、Host 返回或接受事件记录的 `runId` 和模型调用计数。失败时输出稳定 `errorCode` 并以非零状态退出。未能验证终态事件时 `state` 为 `unknown`。回答正文、提示词和工具内容不会写入 JSON 输出。
 
-CLI 单轮任务默认只读。只有明确使用 `ligule run --allow-full-access "..."` 才会为本次运行启用本机完整文件、进程和网络权限。此时 Shell 命令以当前操作系统用户身份执行，不提供 OS 沙箱。此标志仅适用于 `run`，不能通过项目配置或模型调用启用。它不会绕过 Policy 审批、规则拒绝或危险命令硬拒绝。
+CLI 单轮任务默认只读。只有明确使用 `ligule run --allow-full-access "..."` 或 `ligule review --allow-full-access ...` 才会为本次运行启用本机完整文件、进程和网络权限。此时 Shell 命令以当前操作系统用户身份执行，不提供 OS 沙箱。此标志仅适用于 `run` 和 `review`，不能通过项目配置或模型调用启用。它不会绕过 Policy 审批、规则拒绝或危险命令硬拒绝。
 
 运行 `ligule` 打开交互式 TUI，可进行持续对话、查看会话与审批，并选择模型及工具模式。
 
@@ -43,6 +43,7 @@ CLI 单轮任务默认只读。只有明确使用 `ligule run --allow-full-acces
 - **多协议、路由与记忆（实验性）**：支持 OpenAI Responses API（含原生 WebSocket）、原生 Gemini API、`[model.routing]` 五角色路由、`compact` 解压/检索，以及默认关闭的 `ligule memory` 跨会话长期记忆。
 - **Code Mode、延迟工具搜索与 LSP（实验性）**：支持在隔离 QuickJS-WASM Worker 中运行 `run_code` 编排脚本、按 `[tools].deferThreshold` 延迟加载并搜索工具（`tool_search`），以及配置可信 stdio 语言服务器使用 `lsp` 工具和改后增量诊断。
 - **Web 访问与执行宿主（实验性）**：`ligule web` 在本机提供浏览器界面，启动链接仅可使用一次；`ligule exec-host list|show|check` 查看并探测 `local`、`ssh`、`container` 执行宿主。终端界面使用内置差分渲染器，不再依赖 React 与 Ink。
+- **Worktree、Goal、对抗审查与 Forge（实验性）**：支持子代理 `worktree: true` 隔离、`[team].enabled` 共享任务 DAG 与消息板、`ligule goal` 与 `/goal` 持久目标闭环、`ligule review` 零历史对抗审查，以及 `[forge].enabled` GitHub/GitLab 集成。随包 `shipped` 模板层内置 `/grill` 与 `/task-to-pr`。
 - **Agent Control（外部控制）**：使用 `/control` 创建、查看和撤销项目专属 Grant，允许其他 Agent 通过本地 MCP 控制 Ligule。Grant 上限与 Policy 硬拒绝仍然生效。
 
 ## 本地 MCP
