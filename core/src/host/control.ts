@@ -79,6 +79,13 @@ interface ControlOptions {
   readonly operator?: boolean;
   readonly denyInteractionsWithoutOperator?: boolean;
   readonly onEvent?: (event: ControlEvent) => void;
+  readonly onInteractionRequired?: (interaction: {
+    readonly sessionId: string;
+    readonly operationId: string;
+    readonly requestId: string;
+    readonly interactionType: InteractionType;
+    readonly details: Record<string, unknown>;
+  }) => void;
 }
 
 export interface McpInitialSettings {
@@ -251,7 +258,14 @@ export function createControl(host: Host, projectRoot: string, options: ControlO
       requestId, sessionId, operationId: found.operationId, type, createdAt: Date.now(), details,
       ...(questionList === undefined ? {} : { questions: questionList }), resolve, reject,
     });
-    publish(found, 'interaction.required', { requestId, interactionType: type, details });
+    publish(found, 'interaction.required', { requestId, interactionType: type });
+    options.onInteractionRequired?.({
+      sessionId,
+      operationId: found.operationId,
+      requestId,
+      interactionType: type,
+      details,
+    });
     return response;
   }
 
