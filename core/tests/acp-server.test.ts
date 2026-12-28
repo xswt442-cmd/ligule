@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTrusted } from '../dist/kernel/workspace-trust.js';
+import { createDelegationGrant, delegationPathOf, listDelegationGrants } from '../dist/host/agent-control.js';
 import { ACP_MAX_FRAME_BYTES, ACP_PROTOCOL_VERSION, startAcpServer } from '../dist/acp.js';
 
 interface RpcMessage {
@@ -254,6 +255,76 @@ test('ACP server disconnects on malformed JSON and oversized frame', async () =>
       assert.equal(err.error?.message, 'acp_frame_too_large');
       await serverPromise;
     }
+  } finally {
+    if (prevHome === undefined) delete process.env.LIGULE_HOME;
+    else process.env.LIGULE_HOME = prevHome;
+    await rm(root, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('ACP server rejects operator=true when grant forbids operator and advertises bidirectional approvals when allowed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-acp-grant-'));
+  const home = await mkdtemp(join(tmpdir(), 'ligule-acp-grant-home-'));
+  const prevHome = process.env.LIGULE_HOME;
+  process.env.LIGULE_HOME = home;
+  await setTrusted(root, true);
+
+  try {
+    const grantsPath = delegationPathOf();
+    const deniedSnap = await createDelegationGrant(grantsPath, {
+      name: 'acp-no-op',
+      projectRoot: root,
+      maxPermissionProfile: 'read-only',
+      defaultPermissionProfile: 'read-only',
+      maxNetwork: 'disabled',
+      defaultNetwork: 'disabled',
+      defaultPolicy: 'ask',
+      allowedPolicies: ['ask', 'never'],
+      allowOperator: false,
+      confirmFullAccess: false,
+      confirmUnrestrictedNetwork: false,
+      expiresAt: null,
+    }, (await listDelegationGrants(grantsPath)).version);
+    const deniedGrant = deniedSnap.grants[deniedSnap.grants.length - 1]!;
+
+    await assert.rejects(
+      () => startAcpServer({ projectRoot: root, version: '0.1.10-test', operator: true, grantId: deniedGrant.id }),
+      (err: unknown) => (err as { code?: string }).code === 'agent_control_operator_not_allowed',
+    );
+
+    const allowedSnap = await createDelegationGrant(grantsPath, {
+      name: 'acp-op',
+      projectRoot: root,
+      maxPermissionProfile: 'read-only',
+      defaultPermissionProfile: 'read-only',
+      maxNetwork: 'disabled',
+      defaultNetwork: 'disabled',
+      defaultPolicy: 'ask',
+      allowedPolicies: ['ask', 'never'],
+      allowOperator: true,
+      confirmFullAccess: false,
+      confirmUnrestrictedNetwork: false,
+      expiresAt: null,
+    }, (await listDelegationGrants(grantsPath)).version);
+    const allowedGrant = allowedSnap.grants[allowedSnap.grants.length - 1]!;
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const reader = createLineReader(output);
+    const serverPromise = startAcpServer({
+      projectRoot: root,
+      version: '0.1.10-test',
+      operator: true,
+      grantId: allowedGrant.id,
+      input,
+      output,
+    });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+    const init = await waitForResponse(reader, 1);
+    assert.equal((init.response.result?.agentCapabilities as Record<string, unknown>)?.approvals, 'bidirectional');
+    input.end();
+    await serverPromise;
   } finally {
     if (prevHome === undefined) delete process.env.LIGULE_HOME;
     else process.env.LIGULE_HOME = prevHome;

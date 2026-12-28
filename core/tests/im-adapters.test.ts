@@ -115,3 +115,73 @@ test('Telegram and Feishu adapters send over loopback HTTP and verify signatures
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('Telegram answerCallbackQuery rejects ok:false and Feishu exchanges and caches appId/appSecret token', async () => {
+  let tokenExchanges = 0;
+  let feishuSends = 0;
+  const authHeaders: string[] = [];
+
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url?.includes('/answerCallbackQuery')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, description: 'query expired' }));
+        return;
+      }
+      if (req.url?.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+        tokenExchanges += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, tenant_access_token: `cached-tok-${tokenExchanges}`, expire: 3600 }));
+        return;
+      }
+      if (req.url?.includes('/open-apis/im/v1/messages')) {
+        feishuSends += 1;
+        authHeaders.push(String(req.headers.authorization ?? ''));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { message_id: `om_${feishuSends}` } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  process.env.LIGULE_TEST_TG_TOK2 = 'tg-tok';
+  process.env.LIGULE_TEST_FS_APP_ID = 'cli_test';
+  process.env.LIGULE_TEST_FS_APP_SECRET = 'sec_test';
+
+  try {
+    const tg = createTelegramAdapter({
+      tokenEnv: 'LIGULE_TEST_TG_TOK2',
+      apiBaseUrl: baseUrl,
+      allowInsecureLoopback: true,
+    });
+    await assert.rejects(
+      () => tg.answerCallbackQuery('cb-expired', 'too late'),
+      (err: unknown) => (err as { code?: string }).code === 'im_telegram_callback_rejected',
+    );
+
+    const fsAdapter = createFeishuAdapter({
+      appIdEnv: 'LIGULE_TEST_FS_APP_ID',
+      appSecretEnv: 'LIGULE_TEST_FS_APP_SECRET',
+      apiBaseUrl: baseUrl,
+      allowInsecureLoopback: true,
+    });
+    const r1 = await fsAdapter.sendMessage({ operationId: 'op-a', chatKey: 'oc_1', text: 'first' });
+    const r2 = await fsAdapter.sendMessage({ operationId: 'op-b', chatKey: 'oc_1', text: 'second' });
+    assert.equal(r1.platformRef, 'om_1');
+    assert.equal(r2.platformRef, 'om_2');
+    assert.equal(tokenExchanges, 1);
+    assert.deepEqual(authHeaders, ['Bearer cached-tok-1', 'Bearer cached-tok-1']);
+  } finally {
+    server.close();
+    delete process.env.LIGULE_TEST_TG_TOK2;
+    delete process.env.LIGULE_TEST_FS_APP_ID;
+    delete process.env.LIGULE_TEST_FS_APP_SECRET;
+  }
+});

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
-import { createDelegationGrant, delegationPathOf, listDelegationGrants } from '../../core/dist/host/agent-control.js';
+import { createDelegationGrant, delegationPathOf, listDelegationGrants, revokeDelegationGrant } from '../../core/dist/host/agent-control.js';
 import { setTrusted } from '@ligule/core/kernel/workspace-trust.js';
 
 const execFileAsync = promisify(execFile);
@@ -69,6 +69,10 @@ test('ligule schedule CLI validates trust/grant, adds, lists, disables, enables,
 
     const enabled = await execFileAsync(process.execPath, [cliEntry, 'schedule', 'enable', id, '--json'], { env });
     assert.equal((JSON.parse(enabled.stdout) as { automation: { enabled: boolean } }).automation.enabled, true);
+
+    await execFileAsync(process.execPath, [cliEntry, 'schedule', 'disable', id, '--json'], { env });
+    await revokeDelegationGrant(grantsPath, grantId, (await listDelegationGrants(grantsPath)).version);
+    await assert.rejects(() => execFileAsync(process.execPath, [cliEntry, 'schedule', 'enable', id, '--json'], { env }));
 
     const removed = await execFileAsync(process.execPath, [cliEntry, 'schedule', 'remove', id, '--json'], { env });
     assert.equal((JSON.parse(removed.stdout) as { removed: string }).removed, id);

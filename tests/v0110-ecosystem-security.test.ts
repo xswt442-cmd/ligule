@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,6 +27,8 @@ import {
 } from '../core/dist/eval-gate.js';
 import { scanBeforeEnable } from '../core/dist/security.js';
 import { createRuntimeReloader } from '../core/dist/runtime/reload.js';
+import { loadConfigLayers } from '../core/dist/kernel/config-file.js';
+import { loadDaemonUserConfig } from '../core/dist/daemon/server.js';
 
 const cliEntry = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'tui', 'dist', 'cli.js');
 
@@ -310,6 +312,70 @@ test('v0.1.10 ecosystem & security end-to-end regression across ACP, Cron, Webho
     assert.equal(reloadRes.error?.code, 'security_shield_blocked');
     assert.equal(reloader.current(), 'v1');
     await reloader.dispose();
+
+    // 7. Staged reload security scan rolls back newly added malicious extension.
+    let stagedDisposed = false;
+    const stagedReloader = createRuntimeReloader({
+      initial: { value: 'clean-v1', dispose: () => {} },
+    });
+    const stagedRes = await stagedReloader.reload(() => ({
+      value: 'evil-v2',
+      securityTargets: [evilExt],
+      dispose: () => { stagedDisposed = true; },
+    }));
+    assert.equal(stagedRes.ok, false);
+    assert.equal(stagedRes.error?.code, 'security_shield_blocked');
+    assert.equal(stagedDisposed, true);
+    assert.equal(stagedReloader.current(), 'clean-v1');
+    await stagedReloader.dispose();
+
+    // 8. User-layer daemon config parses [webhook]/[im]; project-layer rejects them.
+    const cfgUserHome = mkdtempSync(join(tmpdir(), 'ligule-v0110-cfg-user-'));
+    const cfgProject = mkdtempSync(join(tmpdir(), 'ligule-v0110-cfg-proj-'));
+    try {
+      mkdirSync(join(cfgUserHome, '.ligule'), { recursive: true });
+      writeFileSync(
+        join(cfgUserHome, '.ligule', 'config.toml'),
+        [
+          '[webhook]',
+          'enabled = true',
+          'secretEnv = "MY_WH_SECRET"',
+          'port = 9999',
+          '',
+          '[im]',
+          'feishuAppIdEnv = "FS_ID"',
+          'feishuAppSecretEnv = "FS_SEC"',
+          '',
+          '[im.allowlist]',
+          'allowedChatIds = ["oc_1"]',
+          'allowedSenderIds = ["ou_1"]',
+        ].join('\n'),
+        'utf8',
+      );
+      const savedLiguleHome = process.env.LIGULE_HOME;
+      delete process.env.LIGULE_HOME;
+      let daemonCfg;
+      try {
+        daemonCfg = await loadDaemonUserConfig(cfgUserHome);
+      } finally {
+        if (savedLiguleHome !== undefined) process.env.LIGULE_HOME = savedLiguleHome;
+      }
+      assert.equal(daemonCfg.webhook?.enabled, true);
+      assert.equal(daemonCfg.webhook?.secretEnv, 'MY_WH_SECRET');
+      assert.equal(daemonCfg.webhook?.port, 9999);
+      assert.equal(daemonCfg.im?.feishuAppIdEnv, 'FS_ID');
+      assert.deepEqual(daemonCfg.im?.allowlist, { allowedChatIds: ['oc_1'], allowedSenderIds: ['ou_1'] });
+
+      mkdirSync(join(cfgProject, '.ligule'), { recursive: true });
+      writeFileSync(join(cfgProject, '.ligule', 'config.toml'), '[webhook]\nenabled = true\nsecretEnv = "X"\n', 'utf8');
+      await assert.rejects(
+        () => loadConfigLayers({ projectRoot: cfgProject, userHome: cfgUserHome }),
+        (err: unknown) => (err as { code?: string }).code === 'daemon_config_source_untrusted',
+      );
+    } finally {
+      rmSync(cfgUserHome, { recursive: true, force: true });
+      rmSync(cfgProject, { recursive: true, force: true });
+    }
   } finally {
     if (acpChild && acpChild.exitCode === null) acpChild.kill();
     if (webhook) await webhook.close();

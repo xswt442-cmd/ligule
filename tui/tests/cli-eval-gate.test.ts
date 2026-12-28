@@ -25,6 +25,12 @@ test('ligule eval-gate CLI records, activates initial baseline, runs paired eval
     ], { env });
     const baseHash = (JSON.parse(rBase.stdout) as { candidate: { contentHash: string } }).candidate.contentHash;
 
+    // Global --config key=value must coexist with eval-gate record --config <path>.
+    const rGlobalCfg = await execFileAsync(process.execPath, [
+      cliEntry, '--config', 'model.temperature=0', 'eval-gate', 'record', '--config', candCfg, '--label', 'cand-g', '--evidence-ref', 'ev-g', '--json',
+    ], { env });
+    assert.equal((JSON.parse(rGlobalCfg.stdout) as { ok: boolean }).ok, true);
+
     const rCand = await execFileAsync(process.execPath, [
       cliEntry, 'eval-gate', 'record', '--config', candCfg, '--label', 'cand', '--evidence-ref', 'ev-1', '--json',
     ], { env });

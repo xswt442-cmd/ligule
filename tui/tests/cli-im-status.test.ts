@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +49,15 @@ test('ligule im status queries running daemon when available and falls back to s
     } finally {
       await daemon.stop();
     }
+
+    // 3. Corrupt control-runtime.json must surface an error instead of silently falling back to sqlite
+    const daemonDir = join(home, 'daemon');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(daemonDir, { recursive: true });
+    writeFileSync(join(daemonDir, 'control-runtime.json'), '{not-valid-json', 'utf8');
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliEntry, 'im', 'status', '--json'], { env }),
+    );
   } finally {
     if (prevHome === undefined) delete process.env.LIGULE_HOME;
     else process.env.LIGULE_HOME = prevHome;

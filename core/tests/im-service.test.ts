@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { requestNetworkBinaryTarget, resolveTarget } from '../dist/capability/network.js';
 import { createImService } from '../dist/im.js';
 
 test('IM service enforces allowlist, inbound dedup, outbound idempotency, uncertain non-retry, SSRF blocking, and source=im boundary', async () => {
@@ -169,6 +171,60 @@ test('IM service enforces allowlist, inbound dedup, outbound idempotency, uncert
     assert.equal(st.receiptsByStatus.confirmed, 1);
     assert.equal(st.receiptsByStatus.uncertain, 1);
   } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('requestNetworkBinaryTarget preserves non-UTF-8 binary media bytes and IM keeps failed dispatch as pending', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ligule-im-bin-'));
+  const db = openSqliteDatabase({ path: join(dir, 'state.sqlite') });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+
+  const rawPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x80]);
+  const mediaServer = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'image/png' });
+    res.end(rawPng);
+  });
+  await new Promise<void>((resolve) => mediaServer.listen(0, '127.0.0.1', resolve));
+  const addr = mediaServer.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  try {
+    const target = await resolveTarget(`http://127.0.0.1:${addr.port}/sample.png`);
+    const response = await requestNetworkBinaryTarget(
+      target,
+      { method: 'GET', maxBytes: 1024, timeoutMs: 5_000 },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.contentType, 'image/png');
+    assert.deepEqual(Buffer.from(response.bytes), rawPng);
+
+    const im = createImService({
+      db,
+      allowlist: { allowedChatIds: ['c-1'], allowedSenderIds: ['u-1'] },
+      onDispatch: async () => {
+        throw new Error('host_dispatch_boom');
+      },
+    });
+
+    await assert.rejects(
+      () => im.ingestInbound({
+        messageKey: 'm-fail-dispatch',
+        chatKey: 'c-1',
+        seq: 1,
+        sourceId: 'feishu',
+        senderId: 'u-1',
+        addressed: true,
+        text: 'trigger failure',
+        grantId: 'grant-1',
+      }),
+      /host_dispatch_boom/,
+    );
+    const row = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-fail-dispatch') as { dispatch_state: string } | undefined;
+    assert.equal(row?.dispatch_state, 'pending');
+  } finally {
+    mediaServer.close();
     db.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

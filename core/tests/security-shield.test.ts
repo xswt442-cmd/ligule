@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -92,5 +92,44 @@ test('AgentShield detects plaintext secrets with redaction, dangerous hooks, pro
     );
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('AgentShield blocks symlink escape and terminates cleanly on symlink directory cycles', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'ligule-shield-sym-'));
+  const scanRoot = join(base, 'root');
+  const outside = join(base, 'outside');
+  mkdirSync(scanRoot);
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'secret.txt'), 'ok\n', 'utf8');
+  writeFileSync(join(scanRoot, 'clean.md'), '# ok\n', 'utf8');
+
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  try {
+    symlinkSync(outside, join(scanRoot, 'escape-dir'), linkType);
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    rmSync(base, { recursive: true, force: true });
+    if (code === 'EPERM' || code === 'EACCES') {
+      t.skip(`symlink creation not permitted (${code})`);
+      return;
+    }
+    throw error;
+  }
+
+  try {
+    await assert.rejects(
+      () => scanSecurityTargets([scanRoot]),
+      (err: unknown) => (err as { code?: string }).code === 'security_scan_symlink_escape',
+    );
+
+    rmSync(join(scanRoot, 'escape-dir'), { recursive: true, force: true });
+    const nested = join(scanRoot, 'nested');
+    mkdirSync(nested);
+    symlinkSync(scanRoot, join(nested, 'loop'), linkType);
+    const loopReport = await scanSecurityTargets([scanRoot]);
+    assert.equal(loopReport.blocked, false);
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

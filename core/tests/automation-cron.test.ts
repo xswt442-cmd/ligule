@@ -93,6 +93,15 @@ test('durable cron wakes on fake clock, recovers across DB reopen, coalesces mis
     const afterFirst = getAutomation(db1, auto.id)!;
     assert.equal(afterFirst.lastStatus, 'succeeded');
     assert.equal(afterFirst.nextRunAt, Date.UTC(2026, 0, 1, 12, 10, 0));
+    const receipt = db1.prepare(
+      'SELECT event_id, session_id, run_id, status FROM automation_deliveries WHERE automation_id = ?',
+    ).get(auto.id) as { event_id: string; session_id: string | null; run_id: string | null; status: string } | undefined;
+    assert.deepEqual({ ...receipt }, {
+      event_id: `cron:${auto.id}:${Date.UTC(2026, 0, 1, 12, 5, 0)}`,
+      session_id: 's-1',
+      run_id: 'r-1',
+      status: 'succeeded',
+    });
 
     scheduler1.close();
     durable1.close();
