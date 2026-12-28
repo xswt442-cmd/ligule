@@ -281,7 +281,11 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
           throw new KernelError('forge_http_error', { detail: payload.errors[0]?.message ?? 'GitHub GraphQL error' });
         }
         const pr = payload.data?.repository?.pullRequest;
-        if (headSha === '') headSha = pr?.headRefOid ?? '';
+        if (headSha === '') {
+          headSha = pr?.headRefOid ?? '';
+        } else if (pr?.headRefOid !== undefined && pr.headRefOid !== headSha) {
+          assertExpectedHeadSha(pr.headRefOid, headSha);
+        }
         const nodes = pr?.reviewThreads?.nodes ?? [];
         for (const thread of nodes) {
           const allComments: GitHubGraphqlCommentNode[] = [...(thread.comments?.nodes ?? [])];

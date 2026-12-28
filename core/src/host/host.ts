@@ -1851,8 +1851,13 @@ export function createHost({
       })(),
       adopt: async () => {},
     };
-    const authorizeRoleModel = (configuredModel: Record<string, unknown>, role: ModelRole, explicit = state.generation.explicit === true): void => {
-      const bindings = state.modelCredentialBindings;
+    const authorizeRoleModel = (
+      configuredModel: Record<string, unknown>,
+      role: ModelRole,
+      explicit = state.generation.explicit === true,
+      bindingsOverride?: Record<string, unknown>,
+    ): void => {
+      const bindings = bindingsOverride ?? state.modelCredentialBindings;
       if (bindings === undefined) return;
       // 没有模型配置时，提供方由进程内调用者注入，不使用配置中的 HTTP 凭据。
       if (Object.keys(configuredModel).length === 0) return;
@@ -2539,10 +2544,15 @@ export function createHost({
     guardedRoleProviderBySession.set(id, guardedRoleProvider);
     authorizeRoleModelBySession.set(id, (role) => {
       const layers = state.environment.layers;
-      if (state.modelCredentialBindings === undefined && Object.keys(layers).length > 0) {
-        state.modelCredentialBindings = modelConfigOf(createConfig({ user: layers.user ?? {}, flag: layers.flag ?? {} }));
-      }
-      authorizeRoleModel(state.generation.model ?? modelConfigOf(state.environment.config), role, role === 'primary' && state.generation.explicit === true);
+      const freshBindings = state.running === undefined
+        ? (Object.keys(layers).length === 0 ? undefined : modelConfigOf(createConfig({ user: layers.user ?? {}, flag: layers.flag ?? {} })))
+        : state.modelCredentialBindings;
+      authorizeRoleModel(
+        state.generation.model ?? modelConfigOf(state.environment.config),
+        role,
+        role === 'primary' && state.generation.explicit === true,
+        freshBindings,
+      );
     });
     const { rebuild: rebuildCompaction, loop: loopCompaction, cacheHealth } = createSessionCompaction({
       config: env.config, provider: live, state, session, directory, id, logger,
@@ -3895,12 +3905,13 @@ export function createHost({
           const maxGoalRounds = grant !== undefined && requestedRounds !== undefined
             ? Math.min(requestedRounds, DEFAULT_MAX_GOAL_ROUNDS)
             : requestedRounds;
-          goalAchievedForRun.delete(sessionId);
-          return goalStore.setGoal({
+          const created = goalStore.setGoal({
             sessionId,
             objective,
             ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }),
           });
+          goalAchievedForRun.delete(sessionId);
+          return created;
         }
         case 'goal.get': {
           if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
@@ -3913,8 +3924,9 @@ export function createHost({
           const state = open(sessionId);
           if (grant !== undefined) assertGrantSessionScope(grant, state);
           const expectedRevision = typeof message.params.expectedRevision === 'number' ? message.params.expectedRevision : undefined;
+          const paused = goalStore.pauseGoal(sessionId, expectedRevision);
           goalAchievedForRun.delete(sessionId);
-          return goalStore.pauseGoal(sessionId, expectedRevision);
+          return paused;
         }
         case 'goal.resume': {
           if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
@@ -3927,8 +3939,9 @@ export function createHost({
           if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
           const state = open(sessionId);
           if (grant !== undefined) assertGrantSessionScope(grant, state);
-          goalAchievedForRun.delete(sessionId);
-          return { cleared: goalStore.clearGoal(sessionId) };
+          const cleared = goalStore.clearGoal(sessionId);
+          if (cleared) goalAchievedForRun.delete(sessionId);
+          return { cleared };
         }
         case 'review.adversarial': {
           const state = open(sessionId);

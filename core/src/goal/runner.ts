@@ -173,29 +173,47 @@ export function settleGoalRoundTask(
  */
 export function reconcilePendingGoalRounds(
   durable: DurableEngine,
-  goalStore: GoalStore,
+  _goalStore: GoalStore,
   sessionId?: string,
 ): number {
   const tasks = durable.store.listByStatus(['pending', 'running', 'sleeping']).filter(
     (task) => task.kind === 'goal_round' && (sessionId === undefined || task.ownerSessionId === sessionId),
   );
   let reconciled = 0;
-  for (const task of tasks) {
-    if (durable.isOwnerActive(task)) continue;
-    durable.abort(task.id, 'interrupted by process restart; goal paused for human resume');
-    const goal = goalStore.getGoal(task.ownerSessionId);
-    const checkpointGoalId = typeof (task.checkpoint as { goalId?: unknown } | null)?.goalId === 'string'
-      ? (task.checkpoint as { goalId: string }).goalId
-      : undefined;
-    if (goal !== null && goal.phase === 'active' && (checkpointGoalId === undefined || goal.id === checkpointGoalId)) {
-      goalStore.updateGoal({
-        id: goal.id,
-        sessionId: goal.sessionId,
-        expectedRevision: goal.revision,
-        phase: 'paused',
-      });
-    }
-    reconciled += 1;
+  for (const candidate of tasks) {
+    const didReconcile = durable.store.db.transaction((tx) => {
+      const task = durable.store.getTask(candidate.id, tx);
+      if (task === undefined) return false;
+      if (task.status !== 'pending' && task.status !== 'running' && task.status !== 'sleeping') return false;
+      if (durable.isOwnerActive(task)) return false;
+      const now = durable.clock.now();
+      durable.store.updateTask({
+        ...task,
+        status: 'aborted',
+        wakeAt: null,
+        signalKey: null,
+        signalTimeoutAt: null,
+        outcome: { code: 'aborted', detail: 'interrupted by process restart; goal paused for human resume' },
+        updatedAt: now,
+      }, tx);
+      const goalRow = tx.prepare('SELECT id, revision, phase FROM goals WHERE session_id = ?;').get(task.ownerSessionId) as {
+        readonly id: string;
+        readonly revision: number;
+        readonly phase: string;
+      } | undefined;
+      const checkpointGoalId = typeof (task.checkpoint as { goalId?: unknown } | null)?.goalId === 'string'
+        ? (task.checkpoint as { goalId: string }).goalId
+        : undefined;
+      if (goalRow !== undefined && goalRow.phase === 'active' && (checkpointGoalId === undefined || goalRow.id === checkpointGoalId)) {
+        tx.prepare(`
+          UPDATE goals
+          SET phase = 'paused', revision = revision + 1, updated_at = ?
+          WHERE id = ? AND session_id = ? AND revision = ? AND phase = 'active';
+        `).run(now, goalRow.id, task.ownerSessionId, goalRow.revision);
+      }
+      return true;
+    });
+    if (didReconcile) reconciled += 1;
   }
   return reconciled;
 }

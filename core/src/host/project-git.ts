@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { realpathSync } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
+import { lstat, open as openFile } from 'node:fs/promises';
+import { resolveWithin } from '../capability/paths.js';
 import { KernelError } from '../kernel/error.js';
 import {
   effectiveGitConfigNames,
@@ -224,28 +226,78 @@ export async function readProjectWorkspaceDiff(projectRoot: string, boundary: st
   if (status.state !== 'ready') {
     throw new KernelError('adversarial_review_diff_unavailable', { detail: `git status state: ${status.state}` });
   }
+  if (status.truncated) {
+    throw new KernelError('adversarial_review_diff_unavailable', { detail: 'git status output was truncated' });
+  }
   const root = realpathSync(projectRoot);
   const diffArgs = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--find-renames', '--unified=3'];
+  const parts: string[] = [];
+  let totalBytes = 0;
+  const appendPart = (text: string) => {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (totalBytes + bytes > MAX_DIFF_BYTES) {
+      throw new KernelError('adversarial_review_diff_unavailable', { detail: `workspace diff exceeded ${MAX_DIFF_BYTES} bytes` });
+    }
+    totalBytes += bytes;
+    parts.push(text);
+  };
   const headCheck = await runBoundedGit(['rev-parse', '--verify', '--quiet', 'HEAD'], root, { timeoutMs: STATUS_TIMEOUT_MS });
   if (headCheck.kind === 'exit' && headCheck.code === 0) {
     const headDiff = await boundedGit([...diffArgs, 'HEAD'], root, MAX_DIFF_BYTES);
     if (headDiff.kind !== 'exit' || headDiff.code !== 0) {
       throw new KernelError('adversarial_review_diff_unavailable', { detail: `git diff HEAD failed (${headDiff.kind})` });
     }
-    return headDiff.stdout.toString('utf8');
+    if (headDiff.stdout.length > 0) appendPart(headDiff.stdout.toString('utf8'));
+  } else {
+    const [stagedResult, unstagedResult] = await Promise.all([
+      boundedGit([...diffArgs, '--cached'], root, MAX_DIFF_BYTES),
+      boundedGit([...diffArgs], root, MAX_DIFF_BYTES),
+    ]);
+    if (stagedResult.kind !== 'exit' || stagedResult.code !== 0) {
+      throw new KernelError('adversarial_review_diff_unavailable', { detail: `staged git diff failed (${stagedResult.kind})` });
+    }
+    if (unstagedResult.kind !== 'exit' || unstagedResult.code !== 0) {
+      throw new KernelError('adversarial_review_diff_unavailable', { detail: `unstaged git diff failed (${unstagedResult.kind})` });
+    }
+    if (stagedResult.stdout.length > 0) appendPart(stagedResult.stdout.toString('utf8'));
+    if (unstagedResult.stdout.length > 0) appendPart(unstagedResult.stdout.toString('utf8'));
   }
-  const [stagedResult, unstagedResult] = await Promise.all([
-    boundedGit([...diffArgs, '--cached'], root, MAX_DIFF_BYTES),
-    boundedGit([...diffArgs], root, MAX_DIFF_BYTES),
-  ]);
-  if (stagedResult.kind !== 'exit' || stagedResult.code !== 0) {
-    throw new KernelError('adversarial_review_diff_unavailable', { detail: `staged git diff failed (${stagedResult.kind})` });
+  for (const entry of status.files) {
+    if (!entry.untracked) continue;
+    const resolvedPath = await resolveWithin(boundary, entry.path, { cwd: root });
+    const info = await lstat(resolvedPath);
+    if (!info.isFile()) {
+      throw new KernelError('adversarial_review_diff_unavailable', { detail: `untracked entry is not a regular file: ${entry.path}` });
+    }
+    const remaining = MAX_DIFF_BYTES - totalBytes;
+    const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
+    const handle = await openFile(resolvedPath, flags);
+    let fileBytes: Buffer;
+    try {
+      const fdInfo = await handle.stat();
+      if (!fdInfo.isFile()) {
+        throw new KernelError('adversarial_review_diff_unavailable', { detail: `untracked entry is not a regular file: ${entry.path}` });
+      }
+      const buffer = Buffer.allocUnsafe(remaining + 1);
+      const { bytesRead } = await handle.read(buffer, 0, remaining + 1, 0);
+      if (bytesRead > remaining) {
+        throw new KernelError('adversarial_review_diff_unavailable', { detail: `workspace diff including untracked file ${entry.path} exceeded ${MAX_DIFF_BYTES} bytes` });
+      }
+      fileBytes = buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+    if (!isUtf8(fileBytes)) {
+      appendPart(`diff --git a/${entry.path} b/${entry.path}\nnew file mode 100644\nBinary files /dev/null and b/${entry.path} differ\n`);
+      continue;
+    }
+    const content = fileBytes.toString('utf8');
+    const lines = content === '' ? [] : content.replace(/\r?\n$/u, '').split(/\r?\n/u);
+    const body = lines.map((line) => `+${line}`).join('\n');
+    const hunk = lines.length === 0
+      ? `diff --git a/${entry.path} b/${entry.path}\nnew file mode 100644\n`
+      : `diff --git a/${entry.path} b/${entry.path}\nnew file mode 100644\n--- /dev/null\n+++ b/${entry.path}\n@@ -0,0 +1,${lines.length} @@\n${body}\n`;
+    appendPart(hunk);
   }
-  if (unstagedResult.kind !== 'exit' || unstagedResult.code !== 0) {
-    throw new KernelError('adversarial_review_diff_unavailable', { detail: `unstaged git diff failed (${unstagedResult.kind})` });
-  }
-  const parts: string[] = [];
-  if (stagedResult.stdout.length > 0) parts.push(stagedResult.stdout.toString('utf8'));
-  if (unstagedResult.stdout.length > 0) parts.push(unstagedResult.stdout.toString('utf8'));
   return parts.join('\n');
 }

@@ -472,6 +472,7 @@ export function createLoop({
       let calls = 0;
       let toolCallCount = 0;
       let hadPermissionDenial = false;
+      let steerConsumedInRound = false;
       let userSeq: number | undefined;
       const finishTelemetry = (status: TurnStatus, code?: string) => {
         finishDurable(status, code);
@@ -661,7 +662,8 @@ export function createLoop({
           }
           if (decision.decision !== 'accept') throw new KernelError('extension_hook_result_invalid');
         }
-        if (runOptions.steering !== undefined && runOptions.steering.hasPending !== undefined && await runOptions.steering.hasPending()) {
+        if (steerConsumedInRound || (runOptions.steering !== undefined && runOptions.steering.hasPending !== undefined && await runOptions.steering.hasPending())) {
+          steerConsumedInRound = false;
           if (runOptions.evaluateGoalContinuation !== undefined) {
             await runOptions.evaluateGoalContinuation({
               signal: controller.signal,
@@ -670,10 +672,12 @@ export function createLoop({
               summary: summary(),
             });
           }
-          completionContext = '';
-          runOptions.onCompletionInvalidated?.();
-          runOptions.resumeSubruns?.();
-          return false;
+          if (runOptions.steering !== undefined && await runOptions.steering.hasPending?.()) {
+            completionContext = '';
+            runOptions.onCompletionInvalidated?.();
+            runOptions.resumeSubruns?.();
+            return false;
+          }
         }
         if (runOptions.evaluateGoalContinuation !== undefined) {
           const goalDecision = await runOptions.evaluateGoalContinuation({
@@ -1004,6 +1008,7 @@ export function createLoop({
                 const started = await runOptions.steering.startWork(() => startProvider(request, diagnostic, diagnosticRequestId));
                 if (started.started) providerEvents = started.value;
                 else {
+                  steerConsumedInRound = true;
                   completionContext = '';
                   runOptions.onCompletionInvalidated?.();
                   runOptions.resumeSubruns?.();
@@ -1177,6 +1182,7 @@ export function createLoop({
                 if (!started.started) {
                   await answerRemaining(restOf(groups, groupIndex), 'a steering input arrived before this tool group started');
                   await runOptions.steering.applyPending();
+                  steerConsumedInRound = true;
                   continue runLoop;
                 }
                 execution = await started.value;

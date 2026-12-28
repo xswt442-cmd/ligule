@@ -929,7 +929,10 @@ if (invalidLanguage) {
           request: async (method) => { throw new KernelError('protocol_method_unknown', { detail: method }); },
         };
         try {
-          await hostInstance.handle({ method: 'session.open', params: { sessionId } }, connection);
+          await hostInstance.handle({
+            method: 'session.open',
+            params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) },
+          }, connection);
           let result: unknown;
           if (subcommand === 'get' || subcommand === 'status') {
             result = await hostInstance.handle({ method: 'goal.get', params: { sessionId } }, connection);
