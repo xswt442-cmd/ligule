@@ -302,6 +302,14 @@ CLI 命令直接调用 Host。TUI 在内存连接上使用相同协议。桌面�
 - 共享 Desktop/Web `ClientTransport`（`desktop/frontend/src/transport/`）：将 Electron IPC 与浏览器 WebSocket 统一到同一协议接口并显式暴露能力位。重连时发送标准 `session.attach` 游标回放，断线期间的新请求立即失败。
 - 零依赖差分 TUI 渲染器（`tui/src/tui/renderer/`）：替换 React/Ink，实现按实例隔离的 Hooks 与 `CSI ? 2026` 原子帧提交。主屏采用相对移动保留滚动历史，并支持 Bracketed Paste、ANSI/CJK 分词换行与截断、`NO_COLOR` 及 `suspendTerminal()`。
 
+`v0.1.9` 在此基础上新增以下标注 `@experimental` 的自治协作与交付闭环能力：
+
+- 原生 Git Worktree 隔离（`core/src/worktree/`、`WORKTREE_SERVICE`、`core/src/capability/git-safety.ts`）：在 `dataRoot()/worktrees/` 下通过参数数组调用 `git` 创建隔离工作树与分支，复用可执行过滤器检查，拒绝非法分支名与未提交脏清理（显式 `force: true` 除外），并为 `subagent_start` / `subrun.start` 提供可选 `worktree: true`。
+- 共享任务 DAG 与消息板（`core/src/team/`、`core/src/tools/team.ts`）：SQLite 迁移 `v019_collaboration_and_goals` 一次新增 `worktrees`、`team_tasks`、`team_messages` 与 `goals` 四张表，`team_tasks` 通过正整数 `revision` 做 CAS 更新、事务内 DFS 环检测并计算 `ready` 与 `writeScopeWarnings`。`team_messages` 的发送者身份仅从运行时可信上下文推导并拒绝跨 `teamId` 访问，相关工具仅在 `[team].enabled = true` 时注册。
+- 同会话 Goal 持续推进（`core/src/goal/`）：持久化 `active`、`paused`、`blocked`、`complete` 状态与轮次上限（默认 `10`，上限 `50`）。在 Loop 自然结束点评估续轮，取消与用户 `steer` 优先于自治推进，并通过 `DurableEngine` 调度续轮，提供 `goal.set`、`goal.get`、`goal.pause`、`goal.resume`、`goal.clear` RPC 与 `/goal` TUI 命令解析。
+- 随包模板与零历史对抗审查（`core/prompts/grill.md`、`core/prompts/task-to-pr.md`、`core/src/host/adversarial-review.ts`）：增加最低优先级的 `shipped` 模板层随包提供 `/grill` 与 `/task-to-pr`。多轮对抗审查每轮构建零主程历史的独立请求，支持通过 `[model.routing].reviewer` 路由异构模型，透传已反驳问题 `dismissedFindings`，以 `purpose: 'reviewer'` 独立记账，并在零 `must_fix` 收敛或到达 `maxRounds` 时停止。
+- Forge 能力接缝（`core/src/forge/`、`core/src/tools/forge.ts`、`FORGE_SERVICE`）：提供 GitHub REST v3 与 GitLab REST v4 最小 Provider，强制唯一主机路由与远程 HTTPS（测试回环除外），Token 仅经请求头发送。回复评审线程前校验 `headSha`（不匹配返回 `forge_head_sha_stale`），非幂等写操作禁止自动重试并在失败时返回 `forge_write_uncertain`，写工具在 `ask` 策略下触发审批且不暴露自动合并接口。
+
 ## 相关文档
 
 [术语表](GLOSSARY.zh-CN.md)定义项目用语，[贡献指南](../../.github/CONTRIBUTING.md)与[测试说明](TESTING.zh-CN.md)列出开发命令和检查范围，[使用手册](../guide.zh-CN.md)说明 CLI、TUI 和 Desktop 的用户操作。
