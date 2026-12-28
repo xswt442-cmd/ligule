@@ -718,6 +718,17 @@ export const METHODS = Object.freeze({
     description: 'Delete the persisted goal for this session.',
     parameters: { type: 'object', properties: { sessionId: SESSION_ID }, required: ['sessionId'] },
   },
+  'review.adversarial': {
+    description: 'Run a zero-history fresh adversarial code review using the configured reviewer model role.',
+    parameters: { type: 'object', properties: {
+      sessionId: SESSION_ID,
+      objective: { type: 'string', minLength: 1, maxLength: 8192 },
+      diff: { type: 'string', minLength: 1, maxLength: 262144 },
+      testSummary: { type: 'string', maxLength: 32768 },
+      maxRounds: { type: 'integer', minimum: 1, maximum: 10 },
+      requireZeroShouldFix: { type: 'boolean' },
+    }, required: ['sessionId', 'objective', 'diff'] },
+  },
   'status.get': {
     description: 'Read the Host state for this session, including its live phase and model output budget when a run is active',
     parameters: { type: 'object', properties: { sessionId: SESSION_ID }, required: ['sessionId'] },

@@ -9,6 +9,7 @@ import type { DelegationGrant } from './agent-control.js';
 import type { HostGenerationOptions, HostProvider } from './provider.js';
 import { inactiveGrantOutcome, isGrantActive, selectReviewEvidence, staleReviewOutcome } from './review-evidence.js';
 import { createSessionReviewer, narrowReviewerSettings, reviewerRouteFields, reviewerSettings } from './reviewer.js';
+import { runAdversarialReview, type AdversarialReviewInput, type AdversarialReviewResult } from './adversarial-review.js';
 import type { HostSessionBase, ProjectEnvironment } from './types.js';
 
 export function trustedReviewerConfig({ config, layers }: Pick<ProjectEnvironment, 'config' | 'layers'>): ConfigSnapshot | undefined {
@@ -157,4 +158,34 @@ export function createSessionReview({
     return outcome;
   }
   return { reviewer, recordReview };
+}
+
+export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewInput, 'provider' | 'onUsage'> {
+  readonly id: string;
+  readonly session: SessionLog;
+  readonly state: Pick<HostSessionBase, 'generation'>;
+  readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
+  readonly logger?: Pick<LoggerBackend, 'log'>;
+}
+
+export async function runSessionAdversarialReview(
+  options: SessionAdversarialReviewOptions,
+): Promise<AdversarialReviewResult> {
+  const { id, session, state, resolveRoleProvider, logger, ...reviewInput } = options;
+  return await runAdversarialReview({
+    ...reviewInput,
+    provider: () => {
+      const generationModel = state.generation.model;
+      if (resolveRoleProvider !== undefined && generationModel !== undefined && hasRoleRoute(generationModel, 'reviewer')) {
+        return resolveRoleProvider('reviewer', undefined, generationModel);
+      }
+      return state.generation.provider;
+    },
+    onUsage(event) {
+      if (event === null) return;
+      void session.append(event).catch((error: unknown) => {
+        try { logger?.log?.('failed to record adversarial reviewer usage', { sessionId: id, session_error: String(error) }); } catch { /* logging must not break review result */ }
+      });
+    },
+  });
 }

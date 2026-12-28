@@ -619,6 +619,17 @@ export interface HostMethodMap {
     readonly params: { readonly sessionId: string };
     readonly result: { readonly cleared: boolean };
   };
+  readonly 'review.adversarial': {
+    readonly params: {
+      readonly sessionId: string;
+      readonly objective: string;
+      readonly diff: string;
+      readonly testSummary?: string;
+      readonly maxRounds?: number;
+      readonly requireZeroShouldFix?: boolean;
+    };
+    readonly result: Record<string, unknown>;
+  };
   readonly 'status.get': {
     readonly params: { readonly sessionId: string };
     readonly result: HostStatus;

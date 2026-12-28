@@ -145,7 +145,7 @@ import {
   type RuntimeModelProvider,
 } from '../runtime/index.js';
 import { providerFromConfig, modelSelectionOf, type HostGenerationOptions, type HostProvider } from './provider.js';
-import { createSessionReview, trustedReviewerConfig } from './session-review.js';
+import { createSessionReview, runSessionAdversarialReview, trustedReviewerConfig } from './session-review.js';
 import { approvalArgsDigest } from './approval.js';
 import { runAcceptanceScope, runLivenessOf } from './run-records.js';
 import { runResourcesOf } from './run-resources.js';
@@ -3808,6 +3808,34 @@ export function createHost({
           const state = open(sessionId);
           if (grant !== undefined) assertGrantSessionScope(grant, state);
           return { cleared: goalStore.clearGoal(sessionId) };
+        }
+        case 'review.adversarial': {
+          const state = open(sessionId);
+          if (grant !== undefined) assertGrantSessionScope(grant, state);
+          const objective = requiredString(message.params.objective, 'objective');
+          const diff = requiredString(message.params.diff, 'diff');
+          const testSummary = typeof message.params.testSummary === 'string' ? message.params.testSummary : undefined;
+          const maxRounds = typeof message.params.maxRounds === 'number' ? message.params.maxRounds : undefined;
+          const requireZeroShouldFix = message.params.requireZeroShouldFix === true;
+          return await runSessionAdversarialReview({
+            id: sessionId,
+            session: state.session,
+            state,
+            resolveRoleProvider: (role, gen, model) => {
+              const base = state.environment.config;
+              const nextCfg = model === undefined ? base : createConfig({
+                ...(state.environment.layers),
+                flag: { ...(isRecord(state.environment.layers.flag) ? state.environment.layers.flag : {}), model },
+              });
+              return resolveHostRoleProvider(nextCfg, role, gen);
+            },
+            logger,
+            objective,
+            initialDiff: diff,
+            ...(testSummary === undefined ? {} : { testSummary }),
+            ...(maxRounds === undefined ? {} : { maxRounds }),
+            requireZeroShouldFix,
+          });
         }
         case 'policy.set': {
           // 只修改会话级策略覆盖，不改写配置中的默认值。
