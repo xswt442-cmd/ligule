@@ -4,6 +4,7 @@
  *
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
+import { resolveCredential } from '../kernel/credentials.js';
 import { KernelError } from '../kernel/error.js';
 
 export type ForgeKind = 'github' | 'gitlab';
@@ -67,14 +68,23 @@ export interface ReplyToReviewThreadInput {
   readonly body: string;
 }
 
+export interface ResolveReviewThreadInput {
+  readonly ref: ChangeRequestRef;
+  readonly threadId: string;
+  readonly expectedHeadSha: string;
+  readonly resolved: boolean;
+}
+
 export interface ForgeProvider {
   readonly forge: ForgeKind;
   readonly host: string;
   getChangeRequest(ref: ChangeRequestRef): Promise<ChangeRequest>;
+  getChangeRequestDiff(ref: ChangeRequestRef): Promise<{ readonly headSha: string; readonly diff: string }>;
   listReviewThreads(ref: ChangeRequestRef): Promise<readonly ReviewThread[]>;
   createChangeRequest(input: CreateChangeRequestInput): Promise<ChangeRequest>;
   commentOnChangeRequest(input: CommentOnChangeRequestInput): Promise<{ readonly id: string; readonly url?: string }>;
   replyToReviewThread(input: ReplyToReviewThreadInput): Promise<{ readonly id: string; readonly headSha: string }>;
+  resolveReviewThread(input: ResolveReviewThreadInput): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
 }
 
 export interface ForgeService {
@@ -82,11 +92,21 @@ export interface ForgeService {
   listProviders(): readonly { readonly forge: ForgeKind; readonly host: string }[];
   resolveProvider(host: string): ForgeProvider;
   getChangeRequest(ref: ChangeRequestRef): Promise<ChangeRequest>;
+  getChangeRequestDiff(ref: ChangeRequestRef): Promise<{ readonly headSha: string; readonly diff: string }>;
   listReviewThreads(ref: ChangeRequestRef): Promise<readonly ReviewThread[]>;
   createChangeRequest(input: CreateChangeRequestInput): Promise<ChangeRequest>;
   commentOnChangeRequest(input: CommentOnChangeRequestInput): Promise<{ readonly id: string; readonly url?: string }>;
   replyToReviewThread(input: ReplyToReviewThreadInput): Promise<{ readonly id: string; readonly headSha: string }>;
+  resolveReviewThread(input: ResolveReviewThreadInput): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
 }
+
+const FORBIDDEN_TOKEN_QUERY_KEYS = new Set([
+  'access_token',
+  'private_token',
+  'token',
+  'api_key',
+  'apikey',
+]);
 
 export function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
@@ -100,17 +120,103 @@ export function assertSafeForgeUrl(rawUrl: string): URL {
   } catch (cause) {
     throw new KernelError('forge_url_invalid', { cause, detail: rawUrl });
   }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new KernelError('forge_url_userinfo_forbidden', {
+      detail: 'Forge URLs must not contain embedded userinfo credentials',
+    });
+  }
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))) {
     throw new KernelError('forge_https_required', {
       detail: `remote Forge endpoints must use HTTPS (received ${parsed.protocol}//${parsed.hostname})`,
     });
   }
-  if (parsed.searchParams.has('access_token') || parsed.searchParams.has('private_token') || parsed.searchParams.has('token')) {
-    throw new KernelError('forge_token_in_url_forbidden', {
-      detail: 'Forge authentication tokens must be sent in HTTP headers, never in URL query strings',
-    });
+  for (const key of parsed.searchParams.keys()) {
+    if (FORBIDDEN_TOKEN_QUERY_KEYS.has(key.toLowerCase())) {
+      throw new KernelError('forge_token_in_url_forbidden', {
+        detail: 'Forge authentication tokens must be sent in HTTP headers, never in URL query strings',
+      });
+    }
   }
   return parsed;
+}
+
+export async function resolveForgeToken(
+  tokenEnv: string,
+  customResolver?: () => string | undefined | Promise<string | undefined>,
+  forgeLabel = 'Forge',
+): Promise<string> {
+  const resolved = customResolver !== undefined
+    ? await customResolver()
+    : await resolveCredential(tokenEnv);
+  if (typeof resolved !== 'string' || resolved.trim() === '') {
+    throw new KernelError('forge_credential_missing', {
+      detail: `missing ${forgeLabel} Personal Access Token (reference: ${tokenEnv})`,
+    });
+  }
+  return resolved.trim();
+}
+
+export interface ForgeHttpRequestOptions {
+  readonly forgeLabel: string;
+  readonly url: string;
+  readonly method: 'GET' | 'POST' | 'PUT';
+  readonly headers: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  readonly body?: unknown;
+  readonly expectText?: boolean;
+}
+
+export async function forgeHttpRequest<T>(options: ForgeHttpRequestOptions): Promise<T> {
+  const safeUrl = assertSafeForgeUrl(options.url);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  timer.unref();
+  const isWrite = options.method !== 'GET';
+  try {
+    const response = await fetch(safeUrl, {
+      method: options.method,
+      redirect: 'manual',
+      headers: {
+        ...options.headers,
+        ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+      signal: controller.signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      throw new KernelError('forge_redirect_blocked', {
+        detail: `${options.forgeLabel} ${options.method} refused HTTP ${response.status} redirect to protect credentials and write idempotency`,
+      });
+    }
+    if (!response.ok) {
+      if (isWrite && response.status >= 500) {
+        throw new KernelError('forge_write_uncertain', {
+          detail: `${options.forgeLabel} write returned HTTP ${response.status}; verify remote state before retrying`,
+        });
+      }
+      throw new KernelError('forge_http_error', {
+        detail: `${options.forgeLabel} ${options.method} failed with HTTP ${response.status}`,
+      });
+    }
+    if (options.expectText === true) {
+      return (await response.text()) as T;
+    }
+    return (await response.json()) as T;
+  } catch (cause) {
+    if (cause instanceof KernelError) throw cause;
+    if (isWrite) {
+      throw new KernelError('forge_write_uncertain', {
+        cause,
+        detail: `${options.forgeLabel} write failed due to transport error or timeout; verify remote state before retrying`,
+      });
+    }
+    throw new KernelError('forge_request_failed', {
+      cause,
+      detail: `${options.forgeLabel} read request failed`,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function parseForgeUrl(
@@ -132,12 +238,7 @@ export function parseForgeUrl(
     return { repository: Object.freeze({ forge, host, owner, name }) };
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch (cause) {
-    throw new KernelError('forge_url_invalid', { cause, detail: trimmed });
-  }
+  const parsed = assertSafeForgeUrl(trimmed);
   const host = parsed.hostname.toLowerCase();
   const segments = parsed.pathname.split('/').filter(Boolean);
   if (segments.length < 2) {
@@ -207,9 +308,11 @@ export function createForgeService(initialProviders: readonly ForgeProvider[] = 
     },
     resolveProvider,
     getChangeRequest: (ref: ChangeRequestRef) => resolveProvider(ref.repository.host).getChangeRequest(ref),
+    getChangeRequestDiff: (ref: ChangeRequestRef) => resolveProvider(ref.repository.host).getChangeRequestDiff(ref),
     listReviewThreads: (ref: ChangeRequestRef) => resolveProvider(ref.repository.host).listReviewThreads(ref),
     createChangeRequest: (input: CreateChangeRequestInput) => resolveProvider(input.repository.host).createChangeRequest(input),
     commentOnChangeRequest: (input: CommentOnChangeRequestInput) => resolveProvider(input.ref.repository.host).commentOnChangeRequest(input),
     replyToReviewThread: (input: ReplyToReviewThreadInput) => resolveProvider(input.ref.repository.host).replyToReviewThread(input),
+    resolveReviewThread: (input: ResolveReviewThreadInput) => resolveProvider(input.ref.repository.host).resolveReviewThread(input),
   });
 }

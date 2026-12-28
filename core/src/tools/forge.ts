@@ -1,16 +1,26 @@
 /**
  * Model-facing Forge tools for reading and creating/commenting on PRs/MRs.
- * Write tools use `access: 'write'` so Kernel Policy/Approval gates every non-idempotent write.
- * Merge operations are intentionally not exposed.
+ * Every tool uses `access: 'network'` so `permission.network === 'disabled'` blocks outbound calls
+ * and Kernel Policy gates writes. Merge operations are intentionally not exposed.
  *
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
 import type { Plugin } from '../kernel/assembly.js';
+import { KernelError } from '../kernel/error.js';
 import type { Kernel } from '../kernel/kernel.js';
-import { parseForgeUrl, type ForgeService } from '../forge/types.js';
+import { assertSafeForgeUrl, parseForgeUrl, type ForgeService } from '../forge/types.js';
 
 export interface CreateForgeToolOptions {
   readonly forgeService: ForgeService;
+}
+
+function parseChangeRequestRef(rawUrl: string) {
+  assertSafeForgeUrl(rawUrl);
+  const parsed = parseForgeUrl(rawUrl);
+  if (parsed.number === undefined) {
+    throw new KernelError('forge_url_invalid', { detail: `URL does not identify a PR/MR number: ${rawUrl}` });
+  }
+  return { repository: parsed.repository, number: parsed.number };
 }
 
 export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel> {
@@ -22,7 +32,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
       const disposers = [
         kernel.register({
           name: 'forge_read_pr',
-          access: 'read',
+          access: 'network',
           execution: 'parallel',
           description: 'Read a GitHub PR or GitLab MR by its HTTPS URL.',
           parameters: {
@@ -34,19 +44,29 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
             required: ['url'],
           },
           async run(args: { url: string }) {
-            const parsed = parseForgeUrl(args.url);
-            if (parsed.number === undefined) {
-              throw new Error(`URL does not identify a PR/MR number: ${args.url}`);
-            }
-            return await forgeService.getChangeRequest({
-              repository: parsed.repository,
-              number: parsed.number,
-            });
+            return await forgeService.getChangeRequest(parseChangeRequestRef(args.url));
+          },
+        }),
+        kernel.register({
+          name: 'forge_read_pr_diff',
+          access: 'network',
+          execution: 'parallel',
+          description: 'Read the unified diff and current headSha of a GitHub PR or GitLab MR.',
+          parameters: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', minLength: 1, maxLength: 1024 },
+            },
+            additionalProperties: false,
+            required: ['url'],
+          },
+          async run(args: { url: string }) {
+            return await forgeService.getChangeRequestDiff(parseChangeRequestRef(args.url));
           },
         }),
         kernel.register({
           name: 'forge_list_review_threads',
-          access: 'read',
+          access: 'network',
           execution: 'parallel',
           description: 'List review threads and current headSha for a GitHub PR or GitLab MR.',
           parameters: {
@@ -58,19 +78,13 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
             required: ['url'],
           },
           async run(args: { url: string }) {
-            const parsed = parseForgeUrl(args.url);
-            if (parsed.number === undefined) {
-              throw new Error(`URL does not identify a PR/MR number: ${args.url}`);
-            }
-            const ref = { repository: parsed.repository, number: parsed.number };
-            const pr = await forgeService.getChangeRequest(ref);
-            const threads = await forgeService.listReviewThreads(ref);
-            return { headSha: pr.headSha, threads };
+            const threads = await forgeService.listReviewThreads(parseChangeRequestRef(args.url));
+            return { headSha: threads[0]?.headSha ?? null, threads };
           },
         }),
         kernel.register({
           name: 'forge_create_pr',
-          access: 'write',
+          access: 'network',
           description: 'Create a new PR/MR on GitHub or GitLab (requires approval; never auto-retries or merges).',
           parameters: {
             type: 'object',
@@ -91,6 +105,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
             headRef: string;
             baseRef: string;
           }) {
+            assertSafeForgeUrl(args.repositoryUrl);
             const parsed = parseForgeUrl(args.repositoryUrl);
             return await forgeService.createChangeRequest({
               repository: parsed.repository,
@@ -103,7 +118,7 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
         }),
         kernel.register({
           name: 'forge_comment_pr',
-          access: 'write',
+          access: 'network',
           description: 'Post a top-level comment on a GitHub PR or GitLab MR (requires approval; never auto-retries).',
           parameters: {
             type: 'object',
@@ -115,19 +130,15 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
             required: ['url', 'body'],
           },
           async run(args: { url: string; body: string }) {
-            const parsed = parseForgeUrl(args.url);
-            if (parsed.number === undefined) {
-              throw new Error(`URL does not identify a PR/MR number: ${args.url}`);
-            }
             return await forgeService.commentOnChangeRequest({
-              ref: { repository: parsed.repository, number: parsed.number },
+              ref: parseChangeRequestRef(args.url),
               body: args.body,
             });
           },
         }),
         kernel.register({
           name: 'forge_reply_review',
-          access: 'write',
+          access: 'network',
           description: 'Reply to a review thread after verifying expectedHeadSha (requires approval; never auto-retries).',
           parameters: {
             type: 'object',
@@ -141,15 +152,35 @@ export function createForgeTool(options: CreateForgeToolOptions): Plugin<Kernel>
             required: ['url', 'threadId', 'expectedHeadSha', 'body'],
           },
           async run(args: { url: string; threadId: string; expectedHeadSha: string; body: string }) {
-            const parsed = parseForgeUrl(args.url);
-            if (parsed.number === undefined) {
-              throw new Error(`URL does not identify a PR/MR number: ${args.url}`);
-            }
             return await forgeService.replyToReviewThread({
-              ref: { repository: parsed.repository, number: parsed.number },
+              ref: parseChangeRequestRef(args.url),
               threadId: args.threadId,
               expectedHeadSha: args.expectedHeadSha,
               body: args.body,
+            });
+          },
+        }),
+        kernel.register({
+          name: 'forge_resolve_review',
+          access: 'network',
+          description: 'Resolve or unresolve a review thread after verifying expectedHeadSha (requires approval; never auto-retries).',
+          parameters: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', minLength: 1, maxLength: 1024 },
+              threadId: { type: 'string', minLength: 1, maxLength: 256 },
+              expectedHeadSha: { type: 'string', minLength: 1, maxLength: 128 },
+              resolved: { type: 'boolean' },
+            },
+            additionalProperties: false,
+            required: ['url', 'threadId', 'expectedHeadSha', 'resolved'],
+          },
+          async run(args: { url: string; threadId: string; expectedHeadSha: string; resolved: boolean }) {
+            return await forgeService.resolveReviewThread({
+              ref: parseChangeRequestRef(args.url),
+              threadId: args.threadId,
+              expectedHeadSha: args.expectedHeadSha,
+              resolved: args.resolved,
             });
           },
         }),
