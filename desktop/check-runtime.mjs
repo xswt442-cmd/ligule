@@ -50,8 +50,9 @@ await assertCoreRuntimeMatches(join(root, 'core'), coreRoot);
 const hostEntry = join(coreRoot, 'dist', 'host', 'desktop-entry.js');
 const shippedMode = join(coreRoot, 'modes', 'minimal.toml');
 if (!existsSync(hostEntry) || !existsSync(shippedMode)
-  || !existsSync(join(coreRoot, 'README.md')) || !existsSync(join(coreRoot, 'LICENSE'))) {
-  throw new Error('the Desktop runtime is missing Core metadata, Host entry, or shipped modes');
+  || !existsSync(join(coreRoot, 'README.md')) || !existsSync(join(coreRoot, 'LICENSE'))
+  || ['grill.md', 'task-to-pr.md'].some(name => !existsSync(join(coreRoot, 'prompts', name)))) {
+  throw new Error('the Desktop runtime is missing Core metadata, Host entry, shipped modes, or built-in prompts');
 }
 if (['test', 'tests'].some(name => existsSync(join(coreRoot, name)))) throw new Error('the Desktop runtime must not include Core test fixtures');
 const library = await import(pathToFileURL(join(coreRoot, 'dist', 'index.js')).href);

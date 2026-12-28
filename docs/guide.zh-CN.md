@@ -21,6 +21,7 @@ Ligule 提供命令行、终端界面和桌面界面。三种入口使用同一�
 - [本地 MCP 与权限范围](#本地-mcp-与权限范围)
 - [托管浏览器](#托管浏览器)
 - [Web 访问与执行宿主](#web-访问与执行宿主)
+- [Worktree、Goal、对抗审查与 Forge](#worktreegoal对抗审查与-forge)
 - [常见问题](#常见问题)
 
 ## 开始第一次对话
@@ -486,6 +487,17 @@ maxCallsPerRun = 64
 - `ligule exec-host list`：列出已配置的执行宿主句柄与类型。
 - `ligule exec-host show <handle>`：查看指定宿主的元数据与能力声明。
 - `ligule exec-host check <handle>`：对指定宿主执行真实 `probe()` 探测（SSH 覆盖连接、平台、Node.js、Daemon、ripgrep 与启动 6 个阶段；Container 校验 Docker 可用性与镜像存在性）。
+
+## Worktree、Goal、对抗审查与 Forge
+
+以下可选协作与交付能力仅允许在可信用户配置层中开启（`project` 与 `local` 配置层禁止启用 `[team]`、`[forge]`、声明 `[forge.providers]` 或覆盖 `[worktree].rootDir`）：
+
+- **Git Worktree 隔离（`[worktree]`）**：启动子代理时传入 `worktree: true`，系统会在独立工作树（默认位于 `dataRoot()/worktrees/`）与分支中隔离读写与命令执行；项目信任校验仍继承自父工作区根目录。可通过 `worktree.list`、`worktree.status`、`worktree.remove` RPC 管理工作树，强制删除脏工作树必须同时传入 `force: true` 与 `approvedForce: true`（否则返回 `worktree_force_approval_required`）。
+- **团队任务 DAG 与消息板（`[team]`）**：在用户配置设置 `[team].enabled = true` 后注册 `team_task_*` 与 `team_message_*` 工具。任务支持正整数 `revision` CAS 更新、事务内环检测与 `writeScopeWarnings` 提示；消息发送者身份仅从运行时会话上下文推导（缺失时返回 `team_sender_identity_unavailable`）。
+- **持久 Goal 闭环**：使用 `ligule goal get|set <目标>|pause|resume|clear --session <id> [--max-rounds <n>] [--json]` 或 TUI `/goal [set <目标>|status|pause|resume|clear]` 管理同会话自治目标。活动目标可通过 `goal_complete` 工具或独占一行的 `GOAL_COMPLETE` 完成，响应取消与 `steer` 抢占，并在进程重启后通过 `goal_round` 持久任务自动暂停等待人工恢复。
+- **对抗审查**：使用 `ligule review --objective <文本> [--max-rounds <n>] [--diff-file <路径>] [--session <id>] [--json]` 或 `review.adversarial` RPC 发起审查。每轮构造零主程历史的独立请求并优先路由至 `[model.routing].reviewer`，支持受限的 `read_workspace_file` 读取 diff 外代码、执行前重验外控授权，并在 `maxRounds > 1` 时驱动主代理修复后重新采集工作区 `git diff` 收敛。
+- **Forge 集成（`[forge]`）**：在用户配置设置 `[forge].enabled = true` 并可选配置自托管 `[forge.providers]`（除回环外强制 HTTPS，禁止 userinfo），GitHub 评审线程统一使用 GraphQL Node ID（`PRRT_...`），且不提供自动合并接口。写工具（`forge_create_pr`、`forge_comment`、`forge_reply_thread`、`forge_resolve_thread`）在 `auto` 策略下仍逐次人工审批、在 `read-only` 档位预先拒绝（`permission_read_only`），并校验 `headSha`（`forge_head_sha_stale`）、阻止重定向（`forge_redirect_blocked`）且失败时不自动重试（`forge_write_uncertain`）。
+- **内置模板**：`shipped` 最低优先级模板层随包提供 `/grill` 与 `/task-to-pr`（`core/prompts/grill.md`、`core/prompts/task-to-pr.md`）。
 
 ## 常见问题
 

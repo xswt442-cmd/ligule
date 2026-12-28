@@ -21,6 +21,7 @@ ligule provides a command line, a terminal UI, and a desktop UI. All three use t
 - [Local MCP and permissions](#local-mcp-and-permissions)
 - [Managed browser](#managed-browser)
 - [Web access and execution hosts](#web-access-and-execution-hosts)
+- [Worktrees, goals, adversarial review, and Forge](#worktrees-goals-adversarial-review-and-forge)
 - [Common errors](#common-errors)
 
 ## Start your first conversation
@@ -482,6 +483,17 @@ Use `ligule exec-host` to inspect configured execution worlds (`local`, `ssh`, a
 - `ligule exec-host list`: list configured execution host handles and kinds.
 - `ligule exec-host show <handle>`: print capabilities and metadata for a host.
 - `ligule exec-host check <handle>`: run a live `probe()` against the host (SSH verifies connect, platform, Node.js, Daemon, ripgrep, and start stages; Container verifies Docker availability and the configured image).
+
+## Worktrees, goals, adversarial review, and Forge
+
+Configure optional collaboration and delivery features in trusted user configuration (`project` and `local` config layers cannot enable `[team]`, enable `[forge]`, declare `[forge.providers]`, or override `[worktree].rootDir`):
+
+- **Git worktrees (`[worktree]`)**: Pass `worktree: true` when starting a subagent to isolate its files and branch inside an independent worktree (defaulting under `dataRoot()/worktrees/`). Relative file and shell operations run inside the worktree while workspace trust verification inherits from the parent project root. Manage worktrees through `worktree.list`, `worktree.status`, and `worktree.remove` RPCs; removing a dirty worktree requires explicit `force: true` and `approvedForce: true` (`worktree_force_approval_required`).
+- **Team task DAG and messaging (`[team]`)**: Set `enabled = true` under `[team]` in user config to expose `team_task_*` and `team_message_*` tools. Tasks use positive-integer `revision` CAS checks, transaction-scoped cycle rejection, and `writeScopeWarnings`. Messages derive sender identity strictly from runtime session context (`team_sender_identity_unavailable` when absent).
+- **Persistent goals**: Manage same-session autonomous goal loops through `ligule goal get|set <objective>|pause|resume|clear --session <id> [--max-rounds <n>] [--json]` or TUI `/goal [set <objective>|status|pause|resume|clear]`. Active goals persist across turns, terminate via the `goal_complete` tool or a standalone `GOAL_COMPLETE` line, yield to cancellation and steer input, and pause automatically on process restart via durable `goal_round` reconciliation.
+- **Adversarial review**: Run `ligule review --objective <text> [--max-rounds <n>] [--diff-file <path>] [--session <id>] [--json]` or call `review.adversarial`. Each round starts with a zero-history prompt routed through `[model.routing].reviewer` when configured, supports bounded `read_workspace_file` calls outside the diff, re-verifies any active delegation grant, and supports multi-round convergence by running a main-agent fix turn and re-reading the workspace `git diff`.
+- **Forge integration (`[forge]`)**: Set `enabled = true` under `[forge]` in user config and configure optional self-hosted `[forge.providers]` (HTTPS required except loopback; userinfo forbidden). Read tools validate URLs and pin DNS answers; write tools (`forge_create_pr`, `forge_comment`, `forge_reply_thread`, `forge_resolve_thread`) always require per-call manual approval even under `auto` policy, are rejected up front in `read-only` profiles (`permission_read_only`), verify `headSha` freshness (`forge_head_sha_stale`), block redirects (`forge_redirect_blocked`), and never retry ambiguous writes (`forge_write_uncertain`). GitHub review threads use unified GraphQL node IDs (`PRRT_...`). Merge operations are intentionally excluded.
+- **Built-in prompts**: `/grill` and `/task-to-pr` ship in the lowest-priority `shipped` template layer (`core/prompts/grill.md`, `core/prompts/task-to-pr.md`).
 
 ## Common errors
 

@@ -385,6 +385,39 @@ export async function verifyDependencyFixtures({ repositoryRoot, config, tempRoo
       'web-no-client-or-electron-imports',
     );
 
+    // v0.1.9 layered boundary fixtures: capability -> worktree/team/goal/forge, worktree/team/goal/forge -> host/daemon/web
+    for (const domain of ['worktree', 'team', 'goal', 'forge']) {
+      await writeFixture(fixtureRoot, `core/src/${domain}/svc.ts`, 'export const svc = 1;\n');
+      await writeFixture(fixtureRoot, `core/src/capability/leak-${domain}.ts`, `import { svc } from '../${domain}/svc.js';\nexport const x = svc;\n`);
+      assertStatus(
+        dependencyCruiser(['--config', config, '--output-type', 'err', `core/src/capability/leak-${domain}.ts`], fixtureRoot),
+        1,
+        `capability_to_${domain}_negative_fixture`,
+        'capability-no-kernel-or-session-runtime-imports',
+      );
+      await writeFixture(fixtureRoot, `core/src/${domain}/leak-host.ts`, "import { createHost } from '../host/host.js';\nexport const h = createHost;\n");
+      assertStatus(
+        dependencyCruiser(['--config', config, '--output-type', 'err', `core/src/${domain}/leak-host.ts`], fixtureRoot),
+        2,
+        `${domain}_to_host_negative_fixture`,
+        `${domain}-no-host-daemon-web-imports`,
+      );
+      await writeFixture(fixtureRoot, `core/src/${domain}/leak-daemon.ts`, "import { srv } from '../daemon/srv.js';\nexport const s = srv;\n");
+      assertStatus(
+        dependencyCruiser(['--config', config, '--output-type', 'err', `core/src/${domain}/leak-daemon.ts`], fixtureRoot),
+        1,
+        `${domain}_to_daemon_negative_fixture`,
+        `${domain}-no-host-daemon-web-imports`,
+      );
+      await writeFixture(fixtureRoot, `core/src/${domain}/leak-web.ts`, "import { gw } from '../web/gw.js';\nexport const w = gw;\n");
+      assertStatus(
+        dependencyCruiser(['--config', config, '--output-type', 'err', `core/src/${domain}/leak-web.ts`], fixtureRoot),
+        1,
+        `${domain}_to_web_negative_fixture`,
+        `${domain}-no-host-daemon-web-imports`,
+      );
+    }
+
     process.stdout.write('dependency guard fixtures passed: Core -> TUI, Core/TUI/Desktop runtime npm-dev, renderer runtime Core imports via TypeScript AST (value, mixed, side-effect, dynamic, computed, relative core/src and core/dist), client deep core imports, internal host imports, domain imports of an assembly entry, wire imports of product assembly, runtime cycles and Core type cycles rejected; Electron host API, Core entry -> host, the @ligule/core entry, renderer type-only imports of @ligule/core, type-only npm-dev imports/references and non-Core type cycles allowed\n');
   } finally {
     const currentTempRoot = await realpath(tempRoot);

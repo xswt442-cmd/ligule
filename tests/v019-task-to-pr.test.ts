@@ -123,7 +123,7 @@ test('v0.1.9 end-to-end collaboration loop: worktree + task DAG + messages + goa
   process.env.E2E_REVIEWER_KEY = 'e2e-reviewer-secret';
 
   const mainModel = await startSseServer((_body, idx) => ({
-    text: idx === 0 ? 'implemented feature on isolated worktree' : 'tests verified GOAL_COMPLETE',
+    text: idx === 0 ? 'implemented feature on isolated worktree' : 'tests verified\nGOAL_COMPLETE',
     promptTokens: 50,
     completionTokens: 20,
   }));

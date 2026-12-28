@@ -106,6 +106,9 @@ if (!existsSync(join(bundledCoreDirectory, 'dist', 'kernel', 'agent-presets.js')
   || ['research', 'implement', 'verify'].some(name => !existsSync(join(bundledCoreDirectory, 'agents', `${name}.toml`)))) {
   throw new Error('the installed npm package is missing the bundled child agent presets or resolver');
 }
+if (['grill.md', 'task-to-pr.md'].some(name => !existsSync(join(bundledCoreDirectory, 'prompts', name)))) {
+  throw new Error('the installed npm package is missing bundled built-in prompts (grill.md, task-to-pr.md)');
+}
 const installedPackageRoot = realpathSync(installedPackageDirectory);
 const installedCoreRoot = realpathSync(bundledCoreDirectory);
 const relativeCore = relative(installedPackageRoot, installedCoreRoot);

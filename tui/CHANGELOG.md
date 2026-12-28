@@ -6,6 +6,38 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-28
+
+### 简体中文
+
+**新增（实验性）**
+
+- 新增原生 Git Worktree 隔离（`core/src/worktree/`、`WORKTREE_SERVICE`）与 `worktree.list`/`worktree.status`/`worktree.remove` RPC。子代理 `worktree: true` 将读写与命令边界隔离至独立工作树，项目信任校验继承父工作区根目录，强制清理脏工作树需显式审批（`worktree_force_approval_required`）。
+- 新增共享任务 DAG 与消息板（`core/src/team/`、`team_task_*` / `team_message_*` 工具），通过 SQLite 迁移 `v019_collaboration_and_goals` 提供 `revision` CAS、事务内环检测、`writeScopeWarnings` 与运行时绑定的发送者身份校验（`team_sender_identity_unavailable`）。
+- 新增同会话持久 Goal 闭环（`core/src/goal/`、`goal_complete` 工具、`goal.*` RPC、`ligule goal` 与 TUI `/goal`）。支持 Durable `goal_round` 任务记录与重启自动暂停对账（`reconcilePendingGoalRounds`），并在取消、`steer` 或权限拒绝时安全让出。
+- 新增零历史多轮对抗审查（`review.adversarial`、`ligule review`），优先经受保护角色提供方路由至 `[model.routing].reviewer`，支持 diff 外受限 `read_workspace_file` 读取、外控授权重验，并在 `maxRounds > 1` 时驱动主代理修复并刷新工作区 `git diff` 收敛。
+- 新增 Forge 集成（`core/src/forge/`、`core/src/tools/forge.ts`、`FORGE_SERVICE`），支持 GitHub（REST + GraphQL 统一 `PRRT_...` ReviewThread Node ID）与 GitLab REST v4。经 DNS 固定的 `requestNetworkTarget` 发送请求并强制远程 HTTPS，写工具在 `auto` 策略下仍逐次人工审批、在 `read-only` 权限档位预先拒绝，校验 `headSha` 新鲜度并禁止自动合并。
+- 新增随包 `shipped` 模板层（`core/prompts/grill.md`、`core/prompts/task-to-pr.md`），提供 `/grill` 与 `/task-to-pr`。
+
+**安全**
+
+- `project` 与 `local` 不可信配置层禁止开启 `[team].enabled`、`[forge].enabled`、声明 `[forge.providers]` 或覆盖 `[worktree].rootDir`。
+
+### English
+
+**Added (experimental)**
+
+- Added native Git Worktree isolation (`core/src/worktree/`, `WORKTREE_SERVICE`) and `worktree.list`/`worktree.status`/`worktree.remove` RPCs. Subagents with `worktree: true` run inside an isolated worktree while inheriting workspace trust checks from the parent project root; forced removal of dirty worktrees requires `approvedForce: true` (`worktree_force_approval_required`).
+- Added shared task DAG and agent message board (`core/src/team/`, `team_task_*` and `team_message_*` tools) backed by SQLite migration `v019_collaboration_and_goals` with positive-integer `revision` CAS checks, transaction-scoped cycle rejection, `writeScopeWarnings`, and runtime-bound sender identity (`team_sender_identity_unavailable`).
+- Added same-session persistent Goal loops (`core/src/goal/`, `goal_complete` tool, `goal.*` RPCs, `ligule goal`, and TUI `/goal`) with durable `goal_round` tasks, restart reconciliation (`reconcilePendingGoalRounds`), and safe pausing/blocking on cancellation, user steer input, or permission denial.
+- Added zero-history multi-round adversarial review (`review.adversarial`, `ligule review`) routed through the guarded role provider to `[model.routing].reviewer` when configured, with bounded `read_workspace_file` reads outside the diff, grant re-verification, and real main-agent fix turns with `readProjectWorkspaceDiff` refreshes when `maxRounds > 1`.
+- Added Forge integration (`core/src/forge/`, `core/src/tools/forge.ts`, `FORGE_SERVICE`) for GitHub (REST + GraphQL unified `PRRT_...` ReviewThread Node IDs) and GitLab REST v4 over DNS-pinned `requestNetworkTarget` with HTTPS enforcement, mandatory per-call approval on write tools even under `auto` policy, `read-only` preflight denial, `headSha` freshness checks, redirect blocking, zero automatic write retries, and no merge capability.
+- Added the `shipped` template layer bundling `/grill` and `/task-to-pr` (`core/prompts/grill.md`, `core/prompts/task-to-pr.md`).
+
+**Security**
+
+- Blocked untrusted `project` and `local` config layers from enabling `[team].enabled`, enabling `[forge].enabled`, declaring `[forge.providers]`, or overriding `[worktree].rootDir`.
+
 ## [0.1.8] - 2026-12-27
 
 ### 简体中文

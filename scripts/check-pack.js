@@ -84,6 +84,9 @@ try {
     || ['research', 'implement', 'verify'].some(name => !existsSync(join(bundledCore, 'agents', `${name}.toml`)))) {
     throw new Error(`${tarball} is missing the bundled child agent presets or resolver`);
   }
+  if (['grill.md', 'task-to-pr.md'].some(name => !existsSync(join(bundledCore, 'prompts', name)))) {
+    throw new Error(`${tarball} is missing bundled built-in prompts (grill.md, task-to-pr.md)`);
+  }
   if (!existsSync(join(bundledCore, 'dist', 'host', 'control.js'))) {
     throw new Error(`${tarball} is missing the Host control module required by the MCP server`);
   }
