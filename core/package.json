@@ -41,6 +41,10 @@
       "types": "./dist/im.d.ts",
       "import": "./dist/im.js"
     },
+    "./eval-gate.js": {
+      "types": "./dist/eval-gate.d.ts",
+      "import": "./dist/eval-gate.js"
+    },
     "./kernel/result.js": {
       "types": "./dist/kernel/result.d.ts",
       "import": "./dist/kernel/result.js"

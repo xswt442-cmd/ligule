@@ -1756,6 +1756,110 @@ if (invalidLanguage) {
     const fields = errorFields(error);
     printFailure(fields.code ?? 'cli_daemon_failed', fields.detail);
   }
+} else if (command === 'eval-gate') {
+  try {
+    const { readFile } = await import('node:fs/promises');
+    const {
+      activateInitialBaseline,
+      listAudit,
+      recordCandidate,
+      runPairedEvaluation,
+    } = await import('@ligule/core/eval-gate.js');
+    const storage = openHostRuntimeStorage({ resume: false });
+    try {
+      const sub = rest[0] ?? 'audit';
+      if (sub === 'record') {
+        let configPath: string | undefined;
+        let label: string | undefined;
+        let traceRef: string | undefined;
+        let evidenceRef: string | undefined;
+        for (let i = 1; i < rest.length; i += 1) {
+          const token = rest[i];
+          if (token === '--config') { configPath = rest[i + 1]; i += 1; }
+          else if (token === '--label') { label = rest[i + 1]; i += 1; }
+          else if (token === '--trace-ref') { traceRef = rest[i + 1]; i += 1; }
+          else if (token === '--evidence-ref') { evidenceRef = rest[i + 1]; i += 1; }
+          else throw new KernelError('cli_eval_gate_arg_invalid', { detail: String(token) });
+        }
+        if (!configPath && flags.length === 1) configPath = flags[0];
+        if (!configPath) throw new KernelError('cli_eval_gate_config_required');
+        const config = JSON.parse(await readFile(configPath, 'utf8')) as unknown;
+        const recorded = recordCandidate(storage.sqlite, {
+          config,
+          ...(label === undefined ? {} : { label }),
+          ...(traceRef === undefined ? {} : { traceRef }),
+          ...(evidenceRef === undefined ? {} : { evidenceRef }),
+        });
+        console.log(jsonFlag ? JSON.stringify({ ok: true, candidate: recorded }) : `${recorded.contentHash}\t${recorded.id}`);
+      } else if (sub === 'activate-initial') {
+        const candidateHash = rest[1];
+        let evidenceRef: string | undefined;
+        for (let i = 2; i < rest.length; i += 1) {
+          const token = rest[i];
+          if (token === '--evidence-ref') { evidenceRef = rest[i + 1]; i += 1; }
+          else throw new KernelError('cli_eval_gate_arg_invalid', { detail: String(token) });
+        }
+        if (!candidateHash) throw new KernelError('cli_eval_gate_hash_required');
+        const active = activateInitialBaseline(storage.sqlite, {
+          candidateHash,
+          ...(evidenceRef === undefined ? {} : { evidenceRef }),
+        });
+        console.log(jsonFlag ? JSON.stringify({ ok: true, active }) : `${active.slot}\t${active.candidateId}`);
+      } else if (sub === 'run') {
+        let candidateHash: string | undefined;
+        let baselineHash: string | undefined;
+        let measurementsPath: string | undefined;
+        let evidenceRef: string | undefined;
+        let minSamples = 1;
+        let minMeanDelta = 0;
+        let minWinRate = 0.5;
+        const seeds: number[] = [];
+        for (let i = 1; i < rest.length; i += 1) {
+          const token = rest[i];
+          if (token === '--candidate') { candidateHash = rest[i + 1]; i += 1; }
+          else if (token === '--baseline') { baselineHash = rest[i + 1]; i += 1; }
+          else if (token === '--seed') { seeds.push(Number(rest[i + 1])); i += 1; }
+          else if (token === '--measurements') { measurementsPath = rest[i + 1]; i += 1; }
+          else if (token === '--evidence-ref') { evidenceRef = rest[i + 1]; i += 1; }
+          else if (token === '--min-samples') { minSamples = Number(rest[i + 1]); i += 1; }
+          else if (token === '--min-mean-delta') { minMeanDelta = Number(rest[i + 1]); i += 1; }
+          else if (token === '--min-win-rate') { minWinRate = Number(rest[i + 1]); i += 1; }
+          else throw new KernelError('cli_eval_gate_arg_invalid', { detail: String(token) });
+        }
+        if (!candidateHash || !baselineHash || !measurementsPath || seeds.length === 0) {
+          throw new KernelError('cli_eval_gate_args_required');
+        }
+        const measurements = JSON.parse(await readFile(measurementsPath, 'utf8')) as Parameters<typeof runPairedEvaluation>[1]['measurements'];
+        const outcome = runPairedEvaluation(storage.sqlite, {
+          candidateHash,
+          baselineHash,
+          seeds,
+          measurements,
+          minSamples,
+          minMeanDelta,
+          minWinRate,
+          ...(evidenceRef === undefined ? {} : { evidenceRef }),
+        });
+        console.log(jsonFlag ? JSON.stringify({ ok: true, result: outcome }) : `${outcome.verdict}\t${outcome.runId}\t${outcome.reason}`);
+      } else if (sub === 'audit') {
+        const entries = listAudit(storage.sqlite);
+        if (jsonFlag) {
+          console.log(JSON.stringify({ ok: true, audit: entries }));
+        } else {
+          for (const entry of entries) {
+            console.log(`${entry.createdAt}\t${entry.action}\t${entry.fromCandidateId ?? '-'}\t${entry.toCandidateId ?? '-'}\t${entry.reason}`);
+          }
+        }
+      } else {
+        throw new KernelError('cli_eval_gate_subcommand_invalid', { detail: 'expected record|activate-initial|run|audit' });
+      }
+    } finally {
+      storage.close();
+    }
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_eval_gate_failed', fields.detail);
+  }
 } else if (command === 'im') {
   try {
     const sub = rest[0] ?? 'status';
@@ -1951,6 +2055,7 @@ if (invalidLanguage) {
   console.log(t('acp --project <绝对目录> [--grant <ID>] [--operator]：启动实验性本地 stdio ACP（Agent Client Protocol）服务端；默认拒绝需审批操作。', 'acp --project <absolute-directory> [--grant <ID>] [--operator]: start the experimental local stdio ACP (Agent Client Protocol) server; denies approval-required actions by default.'));
   console.log(t('schedule list|add|enable|disable|remove：管理持久化 Cron 定时例程（add 需要 --name、--cron、--grant、--prompt）。', 'schedule list|add|enable|disable|remove: manage persistent Cron automations (add requires --name, --cron, --grant, --prompt).'));
   console.log(t('im status：查看 IM 自动化服务适配器、白名单计数、待处理消息与回执状态摘要（不含凭据）。', 'im status: show IM automation adapters, allowlist counts, pending messages, and receipt summary (no credentials).'));
+  console.log(t('eval-gate record|activate-initial|run|audit：基于 SQLite 只增审计表的 Harness 自评回归门禁。', 'eval-gate record|activate-initial|run|audit: Harness evaluation regression gate backed by append-only SQLite audit tables.'));
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
   console.log(t('run/review --allow-full-access：本次运行明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
     'run/review --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
