@@ -11,6 +11,7 @@ import { createPromptAssembly } from '../dist/kernel/prompt.js';
 import { createSessionLog } from '../dist/session/session.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { withTuiHost } from './helpers/tui-host.ts';
 
 test('loop drives multiple autonomous goal rounds until GOAL_COMPLETE and persists state across reopen', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'ligule-goal-loop-'));
@@ -36,7 +37,7 @@ test('loop drives multiple autonomous goal rounds until GOAL_COMPLETE and persis
           yield { type: 'finish' as const, reason: 'stop' as const };
           return;
         }
-        yield { type: 'text' as const, text: 'verified everything GOAL_COMPLETE' };
+        yield { type: 'text' as const, text: 'verified everything\nGOAL_COMPLETE' };
         yield { type: 'finish' as const, reason: 'stop' as const };
       },
     };
@@ -148,5 +149,58 @@ test('loop stops autonomous goal continuation when goal is paused mid-run', asyn
   } finally {
     db.close();
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Host goal.* RPCs manage session goal lifecycle and goal_complete tool terminates active goal', { timeout: 25_000 }, async () => {
+  const db = openSqliteDatabase({ path: ':memory:' });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  const durable = createDurableEngine({ db });
+  try {
+    await withTuiHost(async ({ client, sessionId }) => {
+      const empty = await client.request('goal.get', { sessionId }) as { goal: unknown };
+      assert.equal(empty.goal, null);
+
+      const set = await client.request('goal.set', { sessionId, objective: 'finish release checks', maxGoalRounds: 4 }) as {
+        phase: string;
+        objective: string;
+        maxGoalRounds: number;
+      };
+      assert.equal(set.phase, 'active');
+      assert.equal(set.objective, 'finish release checks');
+      assert.equal(set.maxGoalRounds, 4);
+
+      const paused = await client.request('goal.pause', { sessionId }) as { phase: string };
+      assert.equal(paused.phase, 'paused');
+
+      const resumed = await client.request('goal.resume', { sessionId }) as { phase: string };
+      assert.equal(resumed.phase, 'active');
+
+      await client.request('run.start', { sessionId, input: 'complete the goal using goal_complete' });
+      const afterRun = await client.request('goal.get', { sessionId }) as { goal: { phase: string } | null };
+      assert.equal(afterRun.goal?.phase, 'complete');
+
+      const cleared = await client.request('goal.clear', { sessionId }) as { cleared: boolean };
+      assert.equal(cleared.cleared, true);
+      const afterClear = await client.request('goal.get', { sessionId }) as { goal: unknown };
+      assert.equal(afterClear.goal, null);
+    }, {
+      modeName: 'full',
+      permissionControl: true,
+      config: { policy: { mode: 'auto' } },
+      sqlite: db,
+      durable,
+      testDirectory: 'testplace/tmp',
+      providerReply: (body) => {
+        const hasToolResult = body.messages.some((message) => message.role === 'tool');
+        if (!hasToolResult) {
+          return { toolCalls: [{ tool: 'goal_complete', args: { summary: 'all checks passed' } }] };
+        }
+        return { text: 'done' };
+      },
+    });
+  } finally {
+    durable.close();
+    db.close();
   }
 });

@@ -9,7 +9,7 @@ import { render } from '../dist/tui/renderer/index.js';
 import { completeFrame } from './helpers/frames.ts';
 import { App } from '../dist/tui/app.js';
 import type { TuiClient } from '../dist/tui/app.js';
-import { UI_COMMANDS } from '../dist/tui/commands.js';
+import { candidatesOf, type TemplateCommand } from '../dist/tui/commands.js';
 import { readInput, rememberInput } from '../dist/tui/input-store.js';
 import type { SavedInput } from '../dist/tui/input-store.js';
 import type { Connection } from '@ligule/core/tui.js';
@@ -56,12 +56,16 @@ async function withApp(
 
 test('slash discovery scrolls the whole command list and completes without sending', async () => {
   await withTuiHost(async (context) => withApp(context, async ({ frame, stdin, wait }) => {
+    const status = await context.client.request('status.get', { sessionId: context.sessionId }) as { templates?: TemplateCommand[] };
+    const expected = candidatesOf('/', status.templates ?? []);
+    const total = expected.length;
+    const last = expected.at(-1)!;
     stdin.write('/');
-    await wait(() => frame().includes(`1/${UI_COMMANDS.length}`));
+    await wait(() => frame().includes(`1/${total}`));
     stdin.write('\x1b[A');
-    await wait(() => frame().includes(`${UI_COMMANDS.length}/${UI_COMMANDS.length}`) && frame().includes('/quit'));
+    await wait(() => frame().includes(`${total}/${total}`) && frame().includes(`/${last.name}`));
     stdin.write('\t');
-    await wait(() => frame().includes('› /quit'));
+    await wait(() => frame().includes(`› /${last.name}`));
     assert.equal(context.providerRequests.length, 0);
     assert.ok(frame().split('\n').length <= 24);
   }));

@@ -1167,25 +1167,44 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
         push({ kind: 'error', text: t('用法：/goal [set <目标>|status|pause|resume|clear]', 'Usage: /goal [set <objective>|status|pause|resume|clear]') });
         return;
       }
+      const targetSessionId = sessionId;
+      const formatGoal = (goal: Record<string, unknown>): string => {
+        const phase = String(goal.phase ?? 'unknown');
+        const objective = String(goal.objective ?? '');
+        const rounds = `${String(goal.roundsStarted ?? 0)}/${String(goal.maxGoalRounds ?? '?')}`;
+        const updatedAt = typeof goal.updatedAt === 'number'
+          ? new Date(goal.updatedAt).toISOString()
+          : typeof goal.updatedAt === 'string' ? goal.updatedAt : '';
+        return [
+          `${t('目标', 'Goal')}: ${objective}`,
+          `${t('状态', 'Phase')}: ${phase} | ${t('轮次', 'Rounds')}: ${rounds}${updatedAt === '' ? '' : ` | ${t('更新', 'Updated')}: ${updatedAt}`}`,
+        ].join('\n');
+      };
       void (async () => {
         try {
           if (parsed.action === 'status') {
-            const res = await client.request('goal.get', { sessionId }) as { goal: Record<string, unknown> | null };
-            push({ kind: 'info', text: res.goal === null ? t('当前会话没有目标。', 'No active goal for this session.') : JSON.stringify(res.goal) });
+            const res = await client.request('goal.get', { sessionId: targetSessionId }) as { goal: Record<string, unknown> | null };
+            if (targetSessionId !== sessionId) return;
+            push({ kind: 'info', text: res.goal === null ? t('当前会话没有目标。', 'No active goal for this session.') : formatGoal(res.goal) });
           } else if (parsed.action === 'set') {
-            const res = await client.request('goal.set', { sessionId, objective: parsed.objective });
-            push({ kind: 'info', text: `${t('已设置目标', 'Goal set')}: ${JSON.stringify(res)}` });
+            const res = await client.request('goal.set', { sessionId: targetSessionId, objective: parsed.objective }) as unknown as Record<string, unknown>;
+            if (targetSessionId !== sessionId) return;
+            push({ kind: 'info', text: `${t('已设置目标', 'Goal set')}\n${formatGoal(res)}` });
           } else if (parsed.action === 'pause') {
-            await client.request('goal.pause', { sessionId });
+            await client.request('goal.pause', { sessionId: targetSessionId });
+            if (targetSessionId !== sessionId) return;
             push({ kind: 'info', text: t('已暂停目标。', 'Goal paused.') });
           } else if (parsed.action === 'resume') {
-            await client.request('goal.resume', { sessionId });
+            await client.request('goal.resume', { sessionId: targetSessionId });
+            if (targetSessionId !== sessionId) return;
             push({ kind: 'info', text: t('已恢复目标。', 'Goal resumed.') });
           } else {
-            await client.request('goal.clear', { sessionId });
+            await client.request('goal.clear', { sessionId: targetSessionId });
+            if (targetSessionId !== sessionId) return;
             push({ kind: 'info', text: t('已清除目标。', 'Goal cleared.') });
           }
         } catch (error) {
+          if (targetSessionId !== sessionId) return;
           const failure = requestFailure(error, 'goal_command_failed');
           push({ kind: 'error', text: `${t('目标操作失败', 'Goal command failed')}: ${failure.code}` });
         }

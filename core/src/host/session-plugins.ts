@@ -22,6 +22,7 @@ import { createCodeModePlugin } from '../tools/code-mode.js';
 import { createLspPlugin } from '../tools/lsp.js';
 import { createTeamTools } from '../tools/team.js';
 import { createForgeTool } from '../tools/forge.js';
+import { createGoalCompletePlugin } from '../tools/goal.js';
 import { createToolSearchPlugin, type DeferredToolState } from '../tools/tool-search.js';
 import type { ForgeService } from '../forge/types.js';
 import type { TeamMessageBoard } from '../team/messages.js';
@@ -76,12 +77,14 @@ interface SessionPluginContext {
   readonly teamEnabled?: boolean;
   readonly forgeService?: ForgeService;
   readonly forgeEnabled?: boolean;
+  readonly hasActiveGoal?: () => boolean;
+  readonly onGoalAchieved?: (summary: string) => void;
   currentPermission?(): PermissionContext;
 }
 
 export function assembleSessionPlugins({
   kernel, base, mcp, customTool, subagents, session, id, directory, projectRoot,
-  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, teamTaskStore, teamMessageBoard, teamId, teamEnabled, forgeService, forgeEnabled, currentPermission,
+  media, managedProcesses, ask, requestView, supportsImages, authorizeScreenCapture, compaction, sqlite, cacheHealth, memoryConfig, codemodeConfig, lspService, lspConfig, deferredTools, deferThreshold, teamTaskStore, teamMessageBoard, teamId, teamEnabled, forgeService, forgeEnabled, hasActiveGoal, onGoalAchieved, currentPermission,
 }: SessionPluginContext) {
   const effectiveCodemodeConfig = codemodeConfig ?? codemodeConfigOf({});
   return loadAssembly(kernel, [
@@ -139,6 +142,9 @@ export function assembleSessionPlugins({
       : []),
     ...(forgeEnabled === true && forgeService !== undefined
       ? [createForgeTool({ forgeService })]
+      : []),
+    ...(hasActiveGoal !== undefined && onGoalAchieved !== undefined
+      ? [createGoalCompletePlugin({ hasActiveGoal, onGoalAchieved })]
       : []),
     subagents,
   ]);

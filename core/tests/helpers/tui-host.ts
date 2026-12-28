@@ -73,6 +73,8 @@ export type TuiHostOptions = {
   permission?: PermissionContext | ((paths: TuiHostSetupPaths) => PermissionContext | Promise<PermissionContext>);
   extensions?: HostOptions['extensions'];
   agentControl?: AgentControlOption | ((paths: TuiHostSetupPaths) => AgentControlOption | Promise<AgentControlOption>);
+  sqlite?: HostOptions['sqlite'];
+  durable?: HostOptions['durable'];
   modeName?: string;
   testDirectory?: string;
 };
@@ -133,6 +135,8 @@ export async function withTuiHost<TResult>(run: (context: TuiHostContext) => TRe
   permission,
   extensions,
   agentControl,
+  sqlite,
+  durable,
   modeName = 'minimal',
   testDirectory = 'testplace',
 }: TuiHostOptions = {}): Promise<TResult> {
@@ -268,6 +272,8 @@ export async function withTuiHost<TResult>(run: (context: TuiHostContext) => TRe
         ...(permissionContext === undefined ? {} : { permission: permissionContext }),
         ...(extensions === undefined ? {} : { extensions }),
         ...(agentControlOptions === undefined ? {} : { agentControl: agentControlOptions }),
+        ...(sqlite === undefined ? {} : { sqlite }),
+        ...(durable === undefined ? {} : { durable }),
         permissionControl,
         modeName, modePaths: modeDirectories(projectDirectory, modesDirectory, homeDirectory),
       });

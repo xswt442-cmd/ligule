@@ -1191,6 +1191,8 @@ test('the candidate list narrows on what is typed and appends host templates', o
   assert.deepEqual(candidatesOf('/policy\ta').map(command => command.name), ['policy always', 'policy ask', 'policy auto']);
   assert.deepEqual(candidatesOf('/queue drop 2'), []);
   assert.deepEqual(candidatesOf('/queue l').map(command => command.name), ['queue list']);
+  assert.deepEqual(candidatesOf('/goal p').map(command => command.name), ['goal pause']);
+  assert.deepEqual(candidatesOf('/goal s').map(command => command.name), ['goal set', 'goal status']);
   assert.deepEqual(candidatesOf('/git:release:prepare ', templates), []);
   assert.equal(candidatesOf('/', [{ command: 'help', description: 'shadowed' }]).filter(command => command.name === 'help').length, 1);
 });

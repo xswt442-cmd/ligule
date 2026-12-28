@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_GOAL_ROUNDS,
   evaluateGoalContinuation,
   MAX_ALLOWED_GOAL_ROUNDS,
+  reconcilePendingGoalRounds,
 } from '../dist/goal/index.js';
 import { createDurableEngine } from '../dist/durable/engine.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
@@ -113,11 +114,29 @@ test('evaluateGoalContinuation and applyGoalEvaluation schedule durable rounds a
     const steerEval = evaluateGoalContinuation({ goal: steerGoal, hasPendingSteer: true });
     assert.equal(steerEval.action, 'pause');
 
-    // Explicit completion marker transitions to complete
-    const completeEval = evaluateGoalContinuation({ goal: steerGoal, lastText: 'All done. GOAL_COMPLETE' });
+    // Inline prose mentioning GOAL_COMPLETE must NOT prematurely complete the goal
+    const inlineEval = evaluateGoalContinuation({ goal: steerGoal, lastText: 'All done. GOAL_COMPLETE' });
+    assert.equal(inlineEval.action, 'continue');
+
+    // Standalone-line completion marker transitions to complete
+    const completeEval = evaluateGoalContinuation({ goal: steerGoal, lastText: 'All done.\nGOAL_COMPLETE\n' });
     assert.equal(completeEval.action, 'complete');
     const doneGoal = applyGoalEvaluation({ goalStore: store, goal: steerGoal, evaluation: completeEval }).goal;
     assert.equal(doneGoal.phase, 'complete');
+
+    // reconcilePendingGoalRounds aborts in-flight durable goal_round tasks and pauses active goals
+    const restartGoal = store.setGoal({ sessionId: 's-restart', objective: 'survive restart', maxGoalRounds: 5 });
+    const round1 = applyGoalEvaluation({
+      goalStore: store,
+      goal: restartGoal,
+      evaluation: evaluateGoalContinuation({ goal: restartGoal, lastText: 'still working' }),
+      durable,
+    });
+    assert.ok(round1.durableTaskId);
+    const reconciled = reconcilePendingGoalRounds(durable, store, 's-restart');
+    assert.equal(reconciled, 1);
+    assert.equal(durable.get(round1.durableTaskId!)?.status, 'aborted');
+    assert.equal(store.getGoal('s-restart')?.phase, 'paused');
   } finally {
     db.close();
   }

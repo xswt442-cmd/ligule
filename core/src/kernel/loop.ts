@@ -178,9 +178,18 @@ export interface LoopRunOptions {
   readonly evaluateGoalContinuation?: (context: {
     readonly signal: AbortSignal;
     readonly hasPendingSteer: boolean;
+    readonly permissionDenied?: boolean;
+    readonly budgetExceeded?: boolean;
     readonly lastText: string;
     readonly summary: RunSummary;
   }) => Promise<{ readonly decision: 'accept' | 'continue'; readonly context?: string } | void>;
+  readonly onGoalInterrupted?: (context: {
+    readonly aborted: boolean;
+    readonly permissionDenied: boolean;
+    readonly budgetExceeded: boolean;
+    readonly lastText: string;
+    readonly errorCode?: string;
+  }) => Promise<void> | void;
   readonly onCompletionInvalidated?: () => void;
   readonly beginCompletionCandidate?: () => void;
   readonly resumeSubruns?: () => void;
@@ -457,6 +466,7 @@ export function createLoop({
       };
       let calls = 0;
       let toolCallCount = 0;
+      let hadPermissionDenial = false;
       let userSeq: number | undefined;
       const finishTelemetry = (status: TurnStatus, code?: string) => {
         finishDurable(status, code);
@@ -647,6 +657,14 @@ export function createLoop({
           if (decision.decision !== 'accept') throw new KernelError('extension_hook_result_invalid');
         }
         if (runOptions.steering !== undefined && !await runOptions.steering.finishIfIdle()) {
+          if (runOptions.evaluateGoalContinuation !== undefined) {
+            await runOptions.evaluateGoalContinuation({
+              signal: controller.signal,
+              hasPendingSteer: true,
+              lastText: summary().text,
+              summary: summary(),
+            });
+          }
           completionContext = '';
           runOptions.onCompletionInvalidated?.();
           runOptions.resumeSubruns?.();
@@ -656,6 +674,8 @@ export function createLoop({
           const goalDecision = await runOptions.evaluateGoalContinuation({
             signal: controller.signal,
             hasPendingSteer: false,
+            permissionDenied: hadPermissionDenial,
+            budgetExceeded: false,
             lastText: summary().text,
             summary: summary(),
           });
@@ -1170,6 +1190,9 @@ export function createLoop({
               reportActivity('tool');
               // Kernel 已将工具失败转换为稳定错误码并写入记录，因此循环可以将失败结果交给模型继续处理。
               // Kernel 内部故障和意外异常会中止本轮并向上抛出。
+              if (outcome.status === 'rejected' && outcome.reason instanceof KernelError && outcome.reason.code.startsWith('permission_')) {
+                hadPermissionDenial = true;
+              }
               if (outcome.status === 'rejected' && (!(outcome.reason instanceof KernelError) || outcome.reason instanceof KernelRuntimeError)) {
                 await answerRemaining([...group.calls.slice(started), ...restOf(groups, groupIndex + 1)], 'the run failed before this call started');
                 throw outcome.reason;
@@ -1194,6 +1217,23 @@ export function createLoop({
         }
         throw new KernelError('loop_iteration_limit');
       } catch (error) {
+        const errorCodeValue = failureCode(error);
+        const isCancelled = TURN_CANCEL_CODES.has(errorCodeValue);
+        const isBudget = errorCodeValue === 'task_budget_exceeded' || errorCodeValue === 'task_budget_paused';
+        const isPermission = hadPermissionDenial || errorCodeValue.startsWith('permission_');
+        if (runOptions.onGoalInterrupted !== undefined && (isCancelled || isBudget || isPermission)) {
+          try {
+            await runOptions.onGoalInterrupted({
+              aborted: isCancelled,
+              permissionDenied: isPermission,
+              budgetExceeded: isBudget,
+              lastText: summary().text,
+              errorCode: errorCodeValue,
+            });
+          } catch {
+            // Goal state update failure must not mask the primary run termination error.
+          }
+        }
         try { await draft?.flush(); }
         catch (writeError) { error = writeError; }
         const cleanupErrors: unknown[] = [];

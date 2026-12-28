@@ -12,6 +12,8 @@ export {
   applyGoalEvaluation,
   evaluateGoalContinuation,
   isGoalMarkedComplete,
+  reconcilePendingGoalRounds,
+  settleGoalRoundTask,
   type ApplyGoalEvaluationInput,
   type ApplyGoalEvaluationResult,
   type EvaluateGoalContinuationInput,

@@ -375,6 +375,7 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
   trust: ['revoke'],
   control: ['list', 'create', 'revoke', 'copy'],
   exec: ['status', 'wait', 'logs', 'cancel'],
+  goal: ['set', 'get', 'status', 'pause', 'resume', 'clear'],
   bind: ['reset', 'default'],
 };
 

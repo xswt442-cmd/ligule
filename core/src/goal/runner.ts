@@ -23,11 +23,11 @@ export interface EvaluateGoalContinuationInput {
   readonly lastText?: string;
 }
 
-const GOAL_COMPLETE_MARKER = 'GOAL_COMPLETE';
+const GOAL_COMPLETE_LINE_RE = /^\s*GOAL_COMPLETE\s*$/m;
 
 export function isGoalMarkedComplete(text: string | undefined): boolean {
   if (typeof text !== 'string') return false;
-  return text.includes(GOAL_COMPLETE_MARKER);
+  return GOAL_COMPLETE_LINE_RE.test(text);
 }
 
 export function evaluateGoalContinuation(input: EvaluateGoalContinuationInput): GoalEvaluation {
@@ -70,7 +70,7 @@ export function evaluateGoalContinuation(input: EvaluateGoalContinuationInput): 
   return Object.freeze({
     action: 'continue',
     nextRound,
-    prompt: `Continue working toward the active session goal (round ${nextRound}/${goal.maxGoalRounds}): ${goal.objective}\nWhen the goal is fully achieved and verified, include ${GOAL_COMPLETE_MARKER} in your final response.`,
+    prompt: `Continue working toward the active session goal (round ${nextRound}/${goal.maxGoalRounds}): ${goal.objective}\nWhen the goal is fully achieved and verified, call goal_complete with a concise summary (or reply with GOAL_COMPLETE on its own line).`,
   });
 }
 
@@ -140,8 +140,58 @@ export function applyGoalEvaluation(input: ApplyGoalEvaluationInput): ApplyGoalE
           ...(sessionDir === undefined ? {} : { sessionDir }),
         });
         durableTaskId = submitted.taskId;
+        durable.start(submitted.taskId);
       }
       return { goal: updated, ...(durableTaskId === undefined ? {} : { durableTaskId }) };
     }
   }
+}
+
+export function settleGoalRoundTask(
+  durable: DurableEngine | undefined,
+  taskId: string | undefined,
+  outcome: 'completed' | 'aborted' | 'failed',
+  detail?: string,
+): void {
+  if (durable === undefined || taskId === undefined) return;
+  try {
+    const task = durable.get(taskId);
+    if (task === undefined || task.status === 'completed' || task.status === 'failed' || task.status === 'aborted') {
+      return;
+    }
+    if (outcome === 'completed') durable.complete(taskId);
+    else if (outcome === 'aborted') durable.abort(taskId, detail);
+    else durable.fail(taskId, { detail: detail ?? 'goal round failed' });
+  } catch {
+    // Task may already have been transitioned by crash recovery.
+  }
+}
+
+/**
+ * Reconcile persisted `goal_round` durable tasks after a Host/Daemon restart so active
+ * goals interrupted mid-round pause cleanly instead of leaving orphaned running tasks.
+ */
+export function reconcilePendingGoalRounds(
+  durable: DurableEngine,
+  goalStore: GoalStore,
+  sessionId?: string,
+): number {
+  const tasks = durable.store.listByStatus(['pending', 'running', 'sleeping']).filter(
+    (task) => task.kind === 'goal_round' && (sessionId === undefined || task.ownerSessionId === sessionId),
+  );
+  let reconciled = 0;
+  for (const task of tasks) {
+    durable.abort(task.id, 'interrupted by process restart; goal paused for human resume');
+    const goal = goalStore.getGoal(task.ownerSessionId);
+    if (goal !== null && goal.phase === 'active') {
+      goalStore.updateGoal({
+        id: goal.id,
+        sessionId: goal.sessionId,
+        expectedRevision: goal.revision,
+        phase: 'paused',
+      });
+    }
+    reconciled += 1;
+  }
+  return reconciled;
 }
