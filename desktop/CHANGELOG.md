@@ -6,6 +6,34 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-28
+
+### 简体中文
+
+**新增（实验性）**
+
+- 随共享 Core 新增原生 Git Worktree 隔离（`WORKTREE_SERVICE`、`worktree.list`/`worktree.status`/`worktree.remove` RPC）。子代理 `worktree: true` 会隔离工作树并继承父根目录信任校验，强制清理脏工作树需显式审批。
+- 随共享 Core 新增共享任务 DAG 与消息板（`core/src/team/`、`team_task_*` / `team_message_*` 工具）。基于迁移 `v019_collaboration_and_goals` 提供 `revision` CAS、环检测、`writeScopeWarnings` 与发送者身份校验。
+- 随共享 Core 新增同会话持久 Goal 闭环（`core/src/goal/`、`goal_complete`、`goal.*` RPC），目标阶段更新与 Durable `goal_round` 结算原子提交。预算耗尽会被识别，权限拒绝绑定派发时的 `goalId`。
+- 随共享 Core 新增零历史对抗审查（`review.adversarial`）、Forge 集成（`FORGE_SERVICE`）及 `/grill`、`/task-to-pr` 模板。Forge 固定 DNS 请求目标并要求写工具逐次审批与 `headSha` 校验。
+
+**安全**
+
+- `project` 与 `local` 不可信配置层禁止开启 `[team].enabled`、`[forge].enabled`、声明 `[forge.providers]` 或覆盖 `[worktree].rootDir`。
+
+### English
+
+**Added (experimental)**
+
+- Added native Git worktree isolation (`WORKTREE_SERVICE`, `worktree.list`/`worktree.status`/`worktree.remove` RPCs) via shared Core, isolating subagent files and branches under a worktree while inheriting parent workspace trust and requiring explicit approval for dirty forced removal.
+- Added shared task DAG and message board (`core/src/team/`, `team_task_*` and `team_message_*` tools) backed by SQLite migration `v019_collaboration_and_goals` with positive-integer `revision` CAS checks, cycle detection, `writeScopeWarnings`, and runtime-bound sender identity.
+- Added same-session persistent Goal loops (`core/src/goal/`, `goal_complete`, `goal.*` RPCs) via shared Core with atomic single-transaction durable `goal_round` settlement, restart reconciliation, budget exhaustion detection, and dispatch-scoped permission denial tracking.
+- Added zero-history multi-round adversarial review (`review.adversarial`), Forge GitHub/GitLab integration (`FORGE_SERVICE` with DNS-pinned requests, mandatory write approval, `headSha` checks, and no merge capability), and shipped `/grill` and `/task-to-pr` templates via shared Core.
+
+**Security**
+
+- Blocked untrusted `project` and `local` config layers from enabling `[team].enabled`, enabling `[forge].enabled`, declaring `[forge.providers]`, or overriding `[worktree].rootDir`.
+
 ## [0.1.8] - 2026-12-27
 
 ### 简体中文
