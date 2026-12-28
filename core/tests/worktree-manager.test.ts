@@ -35,8 +35,8 @@ test('v019_collaboration_and_goals migration creates all four tables and is idem
   const db = openSqliteDatabase({ path: ':memory:' });
   try {
     const first = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
-    assert.equal(first.currentVersion, 5);
-    assert.deepEqual(first.appliedVersions, [1, 2, 3, 4, 5]);
+    assert.equal(first.currentVersion, CORE_SCHEMA_MIGRATIONS.length);
+    assert.deepEqual(first.appliedVersions, CORE_SCHEMA_MIGRATIONS.map((m) => m.version));
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC;")
       .all() as { name: string }[];
@@ -47,7 +47,7 @@ test('v019_collaboration_and_goals migration creates all four tables and is idem
     assert.ok(names.has('goals'));
 
     const second = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
-    assert.equal(second.currentVersion, 5);
+    assert.equal(second.currentVersion, CORE_SCHEMA_MIGRATIONS.length);
     assert.deepEqual(second.appliedVersions, []);
   } finally {
     db.close();
