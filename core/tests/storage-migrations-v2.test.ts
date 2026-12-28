@@ -46,7 +46,7 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     assert.ok(tombstoneCols.some((c) => c.name === 'forgotten_extraction_ids_json'));
 
     // Upgrade to v5.
-    const v5 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const v5 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS.slice(0, 5));
     assert.equal(v5.currentVersion, 5);
     assert.deepEqual(v5.appliedVersions, [5]);
     const tableNames = new Set(
@@ -54,6 +54,26 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     );
     for (const table of ['worktrees', 'team_tasks', 'team_messages', 'goals']) {
       assert.ok(tableNames.has(table), `missing table ${table}`);
+    }
+
+    // Upgrade to v6.
+    const v6 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    assert.equal(v6.currentVersion, 6);
+    assert.deepEqual(v6.appliedVersions, [6]);
+    const v6Tables = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table';").all() as { name: string }[]).map((r) => r.name),
+    );
+    for (const table of [
+      'automations',
+      'automation_deliveries',
+      'im_messages',
+      'im_receipts',
+      'harness_eval_candidates',
+      'harness_eval_runs',
+      'harness_eval_audit',
+      'harness_eval_active',
+    ]) {
+      assert.ok(v6Tables.has(table), `missing v6 table ${table}`);
     }
 
     // Existing v1 rows survive untouched.

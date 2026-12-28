@@ -269,6 +269,143 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
         ON goals (session_id, updated_at DESC);
     `,
   }),
+  Object.freeze({
+    version: 6,
+    name: 'v0110_automation_im_eval',
+    sql: `
+      CREATE TABLE IF NOT EXISTS automations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('cron', 'webhook')),
+        name TEXT NOT NULL,
+        workspace_identity TEXT NOT NULL,
+        schedule_expr TEXT,
+        grant_id TEXT NOT NULL,
+        prompt_template TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        last_status TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_automations_enabled_kind
+        ON automations (enabled, kind, next_run_at ASC);
+
+      CREATE TABLE IF NOT EXISTS automation_deliveries (
+        event_id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        session_id TEXT,
+        run_id TEXT,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_automation_deliveries_automation
+        ON automation_deliveries (automation_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS im_messages (
+        message_key TEXT PRIMARY KEY,
+        chat_key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        source_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        addressed INTEGER NOT NULL DEFAULT 0 CHECK (addressed IN (0, 1)),
+        dispatch_state TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_im_messages_chat_seq
+        ON im_messages (chat_key, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS im_receipts (
+        operation_id TEXT PRIMARY KEY,
+        chat_key TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('confirmed', 'failed', 'partial', 'uncertain')),
+        platform_ref TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_im_receipts_chat_updated
+        ON im_receipts (chat_key, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS harness_eval_candidates (
+        id TEXT PRIMARY KEY,
+        content_hash TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS harness_eval_runs (
+        id TEXT PRIMARY KEY,
+        candidate_id TEXT NOT NULL,
+        baseline_id TEXT,
+        seed_set_json TEXT NOT NULL,
+        sample_count INTEGER NOT NULL,
+        mean_delta REAL NOT NULL,
+        win_rate REAL NOT NULL,
+        health_ok INTEGER NOT NULL CHECK (health_ok IN (0, 1)),
+        verdict TEXT NOT NULL CHECK (verdict IN ('promoted', 'rejected', 'rolled_back')),
+        details_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS harness_eval_audit (
+        id TEXT PRIMARY KEY,
+        run_id TEXT,
+        action TEXT NOT NULL,
+        from_candidate_id TEXT,
+        to_candidate_id TEXT,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS harness_eval_active (
+        slot TEXT PRIMARY KEY,
+        candidate_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TRIGGER IF NOT EXISTS trg_harness_eval_candidates_no_update
+        BEFORE UPDATE ON harness_eval_candidates
+        BEGIN
+          SELECT RAISE(ABORT, 'harness_eval_candidates is append-only');
+        END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_harness_eval_candidates_no_delete
+        BEFORE DELETE ON harness_eval_candidates
+        BEGIN
+          SELECT RAISE(ABORT, 'harness_eval_candidates is append-only');
+        END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_harness_eval_runs_no_update
+        BEFORE UPDATE ON harness_eval_runs
+        BEGIN
+          SELECT RAISE(ABORT, 'harness_eval_runs is append-only');
+        END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_harness_eval_runs_no_delete
+        BEFORE DELETE ON harness_eval_runs
+        BEGIN
+          SELECT RAISE(ABORT, 'harness_eval_runs is append-only');
+        END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_harness_eval_audit_no_update
+        BEFORE UPDATE ON harness_eval_audit
+        BEGIN
+          SELECT RAISE(ABORT, 'harness_eval_audit is append-only');
+        END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_harness_eval_audit_no_delete
+        BEFORE DELETE ON harness_eval_audit
+        BEGIN
+          SELECT RAISE(ABORT, 'harness_eval_audit is append-only');
+        END;
+    `,
+  }),
 ]);
 
 function validateMigrations(migrations: readonly SqliteMigration[]): void {
