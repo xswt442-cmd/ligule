@@ -11,6 +11,7 @@ const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf
 
 const supported = [
   '.',
+  './acp.js',
   './daemon.js',
   './durable.js',
   './exec-host.js',
