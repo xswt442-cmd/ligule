@@ -16,6 +16,7 @@ const supported = [
   './daemon.js',
   './durable.js',
   './exec-host.js',
+  './im.js',
   './tui.js',
   './web.js',
   './wire.js',

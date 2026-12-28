@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
+import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { createImService } from '../dist/im.js';
+
+test('IM service enforces allowlist, inbound dedup, outbound idempotency, uncertain non-retry, SSRF blocking, and source=im boundary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ligule-im-service-'));
+  const db = openSqliteDatabase({ path: join(dir, 'state.sqlite') });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+
+  try {
+    const dispatched: { messageKey: string; source: string; grantId: string }[] = [];
+    const im = createImService({
+      db,
+      allowlist: {
+        allowedChatIds: ['chat-1'],
+        allowedSenderIds: ['user-1'],
+      },
+      onDispatch: (msg) => {
+        dispatched.push({ messageKey: msg.messageKey, source: msg.source, grantId: msg.grantId });
+      },
+    });
+
+    // 1. Non-allowlisted inbound rejected
+    const rejected = await im.ingestInbound({
+      messageKey: 'm-unauth',
+      chatKey: 'chat-stranger',
+      seq: 1,
+      sourceId: 'tg',
+      senderId: 'user-1',
+      addressed: true,
+      text: 'hi',
+      grantId: 'grant-1',
+    });
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.reason, 'not_allowlisted');
+    assert.equal(dispatched.length, 0);
+
+    // 2. Allowlisted inbound accepted with source='im'
+    const accepted = await im.ingestInbound({
+      messageKey: 'm-1',
+      chatKey: 'chat-1',
+      seq: 1,
+      sourceId: 'tg',
+      senderId: 'user-1',
+      addressed: true,
+      text: 'hello',
+      grantId: 'grant-1',
+    });
+    assert.equal(accepted.accepted, true);
+    assert.equal(accepted.source, 'im');
+    assert.deepEqual(dispatched, [{ messageKey: 'm-1', source: 'im', grantId: 'grant-1' }]);
+
+    // 3. Duplicate messageKey deduplicated
+    const dup = await im.ingestInbound({
+      messageKey: 'm-1',
+      chatKey: 'chat-1',
+      seq: 1,
+      sourceId: 'tg',
+      senderId: 'user-1',
+      addressed: true,
+      text: 'hello',
+      grantId: 'grant-1',
+    });
+    assert.equal(dup.accepted, false);
+    assert.equal(dup.deduplicated, true);
+    assert.equal(dispatched.length, 1);
+
+    // 4. Outbound idempotency and conflict detection
+    let sendCalls = 0;
+    im.registerAdapter({
+      id: 'mock-ok',
+      sendMessage: async () => {
+        sendCalls += 1;
+        return { platformRef: `ref-${sendCalls}` };
+      },
+    });
+    const firstReceipt = await im.sendOutbound('mock-ok', {
+      operationId: 'op-1',
+      chatKey: 'chat-1',
+      text: 'reply ok',
+    });
+    assert.equal(firstReceipt.status, 'confirmed');
+    assert.equal(firstReceipt.reused, false);
+    assert.equal(firstReceipt.platformRef, 'ref-1');
+    assert.equal(sendCalls, 1);
+
+    const replayReceipt = await im.sendOutbound('mock-ok', {
+      operationId: 'op-1',
+      chatKey: 'chat-1',
+      text: 'reply ok',
+    });
+    assert.equal(replayReceipt.status, 'confirmed');
+    assert.equal(replayReceipt.reused, true);
+    assert.equal(replayReceipt.platformRef, 'ref-1');
+    assert.equal(sendCalls, 1);
+
+    await assert.rejects(
+      () => im.sendOutbound('mock-ok', { operationId: 'op-1', chatKey: 'chat-1', text: 'different text' }),
+      (err: unknown) => (err as { code?: string }).code === 'im_operation_conflict',
+    );
+    assert.equal(sendCalls, 1);
+
+    // 5. Timeout / failure marks `uncertain` and NEVER auto-retries
+    let failingCalls = 0;
+    im.registerAdapter({
+      id: 'mock-fail',
+      sendMessage: async () => {
+        failingCalls += 1;
+        throw new Error('network_timeout');
+      },
+    });
+    const uncertainReceipt = await im.sendOutbound('mock-fail', {
+      operationId: 'op-fail',
+      chatKey: 'chat-1',
+      text: 'risky send',
+    });
+    assert.equal(uncertainReceipt.status, 'uncertain');
+    assert.equal(failingCalls, 1);
+
+    const uncertainReplay = await im.sendOutbound('mock-fail', {
+      operationId: 'op-fail',
+      chatKey: 'chat-1',
+      text: 'risky send',
+    });
+    assert.equal(uncertainReplay.status, 'uncertain');
+    assert.equal(uncertainReplay.reused, true);
+    assert.equal(failingCalls, 1);
+
+    // 6. SSRF rules block file: and loopback/private URLs
+    await assert.rejects(
+      () => im.fetchMedia('file:///etc/passwd'),
+      (err: unknown) => (err as { code?: string }).code === 'im_media_protocol_blocked',
+    );
+    await assert.rejects(
+      () => im.fetchMedia('http://127.0.0.1/secret'),
+      (err: unknown) => (err as { code?: string }).code === 'im_media_ssrf_blocked',
+    );
+    await assert.rejects(
+      () => im.fetchMedia('http://169.254.169.254/latest/meta-data'),
+      (err: unknown) => (err as { code?: string }).code === 'im_media_ssrf_blocked',
+    );
+
+    // 7. source='im' cannot remember approvals
+    assert.throws(
+      () => im.assertApprovalBoundary({ source: 'im', rememberScope: 'project' }),
+      (err: unknown) => (err as { code?: string }).code === 'policy_memory_trusted_user_required',
+    );
+
+    const st = im.status();
+    assert.equal(st.allowlistChats, 1);
+    assert.equal(st.allowlistSenders, 1);
+    assert.equal(st.receiptsByStatus.confirmed, 1);
+    assert.equal(st.receiptsByStatus.uncertain, 1);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

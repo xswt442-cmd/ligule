@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
+import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { createFeishuAdapter, createImService, createTelegramAdapter } from '../dist/im.js';
+
+test('Telegram and Feishu adapters send over loopback HTTP and verify signatures; non-loopback HTTP rejected', async () => {
+  assert.throws(
+    () => createTelegramAdapter({ tokenEnv: 'TG_TOK', apiBaseUrl: 'http://api.telegram.org' }),
+    (err: unknown) => (err as { code?: string }).code === 'im_adapter_insecure_url',
+  );
+  assert.throws(
+    () => createFeishuAdapter({ tokenEnv: 'FS_TOK', apiBaseUrl: 'http://open.feishu.cn' }),
+    (err: unknown) => (err as { code?: string }).code === 'im_adapter_insecure_url',
+  );
+
+  let telegramCalls = 0;
+  let feishuCalls = 0;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8'); });
+    req.on('end', () => {
+      if (req.url?.includes('/sendMessage')) {
+        telegramCalls += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 42 } }));
+        return;
+      }
+      if (req.url?.includes('/getUpdates')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: [{ update_id: 1 }] }));
+        return;
+      }
+      if (req.url?.includes('/open-apis/im/v1/messages')) {
+        feishuCalls += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { message_id: 'om_123' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  process.env.LIGULE_TEST_TG_TOKEN = 'tg-test-secret';
+  process.env.LIGULE_TEST_FS_TOKEN = 'fs-test-secret';
+  process.env.LIGULE_TEST_FS_ENC = 'fs-encrypt-key';
+
+  const dir = mkdtempSync(join(tmpdir(), 'ligule-im-adapters-'));
+  const db = openSqliteDatabase({ path: join(dir, 'state.sqlite') });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+
+  try {
+    const tg = createTelegramAdapter({
+      tokenEnv: 'LIGULE_TEST_TG_TOKEN',
+      apiBaseUrl: baseUrl,
+      allowInsecureLoopback: true,
+    });
+    const fsAdapter = createFeishuAdapter({
+      tokenEnv: 'LIGULE_TEST_FS_TOKEN',
+      encryptKeyEnv: 'LIGULE_TEST_FS_ENC',
+      apiBaseUrl: baseUrl,
+      allowInsecureLoopback: true,
+    });
+
+    const im = createImService({ db });
+    im.registerAdapter(tg);
+    im.registerAdapter(fsAdapter);
+
+    const tgReceipt = await im.sendOutbound('telegram', { operationId: 'tg-op-1', chatKey: '100', text: 'hello tg' });
+    assert.equal(tgReceipt.status, 'confirmed');
+    assert.equal(tgReceipt.platformRef, '42');
+    assert.equal(telegramCalls, 1);
+
+    const updates = await tg.pollUpdates();
+    assert.equal(updates.length, 1);
+
+    const fsReceipt = await im.sendOutbound('feishu', { operationId: 'fs-op-1', chatKey: 'oc_1', text: 'hello fs' });
+    assert.equal(fsReceipt.status, 'confirmed');
+    assert.equal(fsReceipt.platformRef, 'om_123');
+    assert.equal(feishuCalls, 1);
+
+    const rawBody = '{"event":"ok"}';
+    const goodSig = createHash('sha256').update('1700000000').update('n1').update('fs-encrypt-key').update(rawBody).digest('hex');
+    assert.equal(fsAdapter.verifyEventSignature('1700000000', 'n1', rawBody, goodSig), true);
+    assert.equal(fsAdapter.verifyEventSignature('1700000000', 'n1', rawBody, '0'.repeat(64)), false);
+  } finally {
+    server.close();
+    db.close();
+    delete process.env.LIGULE_TEST_TG_TOKEN;
+    delete process.env.LIGULE_TEST_FS_TOKEN;
+    delete process.env.LIGULE_TEST_FS_ENC;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
