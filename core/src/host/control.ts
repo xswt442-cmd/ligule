@@ -251,7 +251,7 @@ export function createControl(host: Host, projectRoot: string, options: ControlO
       requestId, sessionId, operationId: found.operationId, type, createdAt: Date.now(), details,
       ...(questionList === undefined ? {} : { questions: questionList }), resolve, reject,
     });
-    publish(found, 'interaction.required', { requestId, interactionType: type });
+    publish(found, 'interaction.required', { requestId, interactionType: type, details });
     return response;
   }
 

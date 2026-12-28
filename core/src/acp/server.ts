@@ -216,6 +216,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
     operationId: string,
     requestId: string,
     interactionType: InteractionType,
+    details?: unknown,
   ): Promise<unknown> {
     const rpcId = `acp-perm-${nextPermissionId++}`;
     return new Promise<unknown>((resolve, reject) => {
@@ -229,6 +230,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           operationId,
           requestId,
           interactionType,
+          ...(details === undefined ? {} : { details }),
         },
       });
     });
@@ -252,7 +254,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           ? event.interactionType
           : undefined;
         if (requestId === undefined || interactionType === undefined) return;
-        const forward = requestClientPermission(event.sessionId, event.operationId, requestId, interactionType)
+        const forward = requestClientPermission(event.sessionId, event.operationId, requestId, interactionType, event.details)
           .then((clientResult) => {
             try {
               if (!isRecord(clientResult)) {

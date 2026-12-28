@@ -20,7 +20,7 @@ import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
 import { createCronScheduler, createWebhookServer, type AutomationRecord, type WebhookServer } from '../automation/index.js';
 import { createFeishuAdapter, createImService, createTelegramAdapter, type ImAllowlist, type ImService } from '../im/index.js';
 import { IM_SERVICE } from '../runtime/seams.js';
-import { delegationPathOf, requireDelegationGrant } from '../host/agent-control.js';
+import { delegationPathOf, listDelegationGrants, requireDelegationGrant } from '../host/agent-control.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
 import { sessionDirectory } from '../session/list.js';
@@ -282,9 +282,70 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   const durable = options.durable ?? createDurableEngine({ db: sqlite, migrate: false });
   const sessionBridge = createSqliteSessionBridge({ db: sqlite, migrate: false });
   const replayBuffer = options.replayBuffer ?? createSessionReplayBuffer();
+  const dispatchToHost = async (input: {
+    readonly workspaceIdentity: string;
+    readonly grantId: string;
+    readonly prompt: string;
+  }): Promise<{ readonly status: 'succeeded' | 'failed'; readonly sessionId?: string; readonly runId?: string; readonly errorCode?: string }> => {
+    try {
+      const grant = await requireDelegationGrant(delegationPathOf(), input.grantId, input.workspaceIdentity);
+      const ws = await ensureWorkspace(grant.projectRoot);
+      if (ws.host === undefined) {
+        return { status: 'failed', errorCode: 'daemon_workspace_host_unavailable' };
+      }
+      const controlConnection = {
+        send() {},
+        close() {},
+        onRequest() {},
+        [HOST_CONNECTION_TRUST]: { permissionControl: false },
+      } as unknown as Parameters<Host['handle']>[1];
+      const created = await ws.host.handle({
+        method: 'session.create',
+        params: { projectRoot: ws.root },
+      }, controlConnection) as { sessionId?: string; id?: string };
+      const sessionId = typeof created.sessionId === 'string' ? created.sessionId : (typeof created.id === 'string' ? created.id : undefined);
+      if (!sessionId) {
+        return { status: 'failed', errorCode: 'automation_session_create_failed' };
+      }
+      const started = await ws.host.handle({
+        method: 'run.start',
+        params: { sessionId, input: input.prompt },
+      }, controlConnection) as { runId?: string };
+      return {
+        status: 'succeeded',
+        sessionId,
+        ...(typeof started.runId === 'string' ? { runId: started.runId } : {}),
+      };
+    } catch (error) {
+      const code = (error as { code?: string } | undefined)?.code;
+      return { status: 'failed', errorCode: typeof code === 'string' ? code : 'automation_dispatch_failed' };
+    }
+  };
   const imService = createImService({
     db: sqlite,
     ...(options.im?.allowlist === undefined ? {} : { allowlist: options.im.allowlist }),
+    validateGrant: async (grantId) => {
+      const store = await listDelegationGrants(delegationPathOf());
+      const found = store.grants.find((g) => g.id === grantId);
+      if (found === undefined || found.revokedAt !== null) {
+        throw new KernelError('agent_control_grant_invalid', { detail: grantId });
+      }
+      if (found.expiresAt !== null && Date.parse(found.expiresAt) <= Date.now()) {
+        throw new KernelError('agent_control_grant_expired', { detail: grantId });
+      }
+    },
+    onDispatch: async (message) => {
+      const store = await listDelegationGrants(delegationPathOf());
+      const grant = store.grants.find((g) => g.id === message.grantId);
+      if (grant === undefined) {
+        throw new KernelError('agent_control_grant_invalid', { detail: message.grantId });
+      }
+      await dispatchToHost({
+        workspaceIdentity: grant.projectRoot,
+        grantId: message.grantId,
+        prompt: `[source=im chat=${message.chatKey} sender=${message.senderId}]\n${message.text}`,
+      });
+    },
   });
   if (options.im?.telegramTokenEnv) {
     imService.registerAdapter(createTelegramAdapter({ tokenEnv: options.im.telegramTokenEnv }));
@@ -593,6 +654,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           return;
         case 'daemon.status':
           replyOk(status());
+          return;
+        case 'im.status':
+          replyOk(imService.status());
           return;
         case 'daemon.stop':
           if (client.tokenKind !== 'ui') {
@@ -1042,10 +1106,14 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     durable,
     validateGrant: validateAutomationGrant,
     onTrigger: async ({ automation }) => {
-      if (options.onAutomationTrigger === undefined) {
-        return { status: 'failed', errorCode: 'automation_handler_missing' };
+      if (options.onAutomationTrigger !== undefined) {
+        return await options.onAutomationTrigger(automation, { kind: 'cron' });
       }
-      return await options.onAutomationTrigger(automation, { kind: 'cron' });
+      return await dispatchToHost({
+        workspaceIdentity: automation.workspaceIdentity,
+        grantId: automation.grantId,
+        prompt: automation.promptTemplate,
+      });
     },
   });
   let webhookServer: WebhookServer | undefined;
@@ -1146,10 +1214,15 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           now: () => durable.clock.now(),
           validateGrant: validateAutomationGrant,
           onTrigger: async ({ automation, eventId, payload }) => {
-            if (options.onAutomationTrigger === undefined) {
-              return { status: 'failed' };
+            if (options.onAutomationTrigger !== undefined) {
+              return await options.onAutomationTrigger(automation, { kind: 'webhook', eventId, payload });
             }
-            return await options.onAutomationTrigger(automation, { kind: 'webhook', eventId, payload });
+            const prompt = payload === null ? automation.promptTemplate : `${automation.promptTemplate}\n${JSON.stringify(payload)}`;
+            return await dispatchToHost({
+              workspaceIdentity: automation.workspaceIdentity,
+              grantId: automation.grantId,
+              prompt,
+            });
           },
         });
       }

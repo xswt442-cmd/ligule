@@ -39,6 +39,7 @@ export type { ModelSelection, ModelService, ModelServiceModelSettings } from './
 export type { LoopResult } from './kernel/loop.js';
 export type { CredentialStatus } from './kernel/credentials.js';
 export { controlPresets } from './host/control-presets.js';
+export { delegationPathOf, requireDelegationGrant } from './host/agent-control.js';
 export { pushHistory, flushHistory, historyPathOf, loadHistory, rememberHistory } from './kernel/input-history.js';
 export { clipboardPayload, copyToClipboard, writeClipboard, type ClipboardResult } from './capability/clipboard.js';
 export { editInExternalEditor } from './capability/editor.js';

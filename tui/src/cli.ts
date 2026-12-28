@@ -1911,21 +1911,44 @@ if (invalidLanguage) {
     if (sub !== 'status') {
       throw new KernelError('cli_im_subcommand_invalid', { detail: 'expected: im status' });
     }
-    const { createImService } = await import('@ligule/core/im.js');
-    const storage = openHostRuntimeStorage({ resume: false });
-    try {
-      const im = createImService({ db: storage.sqlite });
-      const imStatus = im.status();
-      if (jsonFlag) {
-        console.log(JSON.stringify({ ok: true, status: imStatus }));
-      } else {
-        console.log(`adapters=${imStatus.adapters.join(',') || 'none'}`);
-        console.log(`allowlist_chats=${imStatus.allowlistChats} allowlist_senders=${imStatus.allowlistSenders}`);
-        console.log(`pending_messages=${imStatus.pendingMessages}`);
-        console.log(`receipts confirmed=${imStatus.receiptsByStatus.confirmed} failed=${imStatus.receiptsByStatus.failed} partial=${imStatus.receiptsByStatus.partial} uncertain=${imStatus.receiptsByStatus.uncertain}`);
+    const { readDaemonDescriptor, connectDaemonClient } = await import('@ligule/core/daemon.js');
+    let source: 'daemon' | 'sqlite' = 'sqlite';
+    let imStatus: {
+      adapters: readonly string[];
+      allowlistChats: number;
+      allowlistSenders: number;
+      pendingMessages: number;
+      receiptsByStatus: Record<string, number>;
+    } | undefined;
+    const desc = await readDaemonDescriptor().catch(() => undefined);
+    if (desc !== undefined) {
+      const client = await connectDaemonClient(desc, 'cli', { token: desc.controlToken }).catch(() => undefined);
+      if (client !== undefined) {
+        try {
+          imStatus = await client.request('im.status', {}) as typeof imStatus;
+          source = 'daemon';
+        } finally {
+          client.close();
+        }
       }
-    } finally {
-      storage.close();
+    }
+    if (imStatus === undefined) {
+      const { createImService } = await import('@ligule/core/im.js');
+      const storage = openHostRuntimeStorage({ resume: false });
+      try {
+        imStatus = createImService({ db: storage.sqlite }).status();
+      } finally {
+        storage.close();
+      }
+    }
+    if (jsonFlag) {
+      console.log(JSON.stringify({ ok: true, source, status: imStatus }));
+    } else {
+      console.log(`source=${source}`);
+      console.log(`adapters=${imStatus.adapters.join(',') || 'none'}`);
+      console.log(`allowlist_chats=${imStatus.allowlistChats} allowlist_senders=${imStatus.allowlistSenders}`);
+      console.log(`pending_messages=${imStatus.pendingMessages}`);
+      console.log(`receipts confirmed=${imStatus.receiptsByStatus.confirmed} failed=${imStatus.receiptsByStatus.failed} partial=${imStatus.receiptsByStatus.partial} uncertain=${imStatus.receiptsByStatus.uncertain}`);
     }
   } catch (error) {
     const fields = errorFields(error);
@@ -1968,6 +1991,12 @@ if (invalidLanguage) {
           throw new KernelError('cli_schedule_args_required', { detail: 'usage: schedule add --name <n> --cron "<expr>" --grant <id> --prompt "<text>" [--project <root>]' });
         }
         const workspace = projectFlag ?? process.cwd();
+        const { isTrusted } = await import('@ligule/core/kernel/workspace-trust.js');
+        if (!(await isTrusted(workspace))) {
+          throw new KernelError('control_project_untrusted', { detail: workspace });
+        }
+        const { delegationPathOf, requireDelegationGrant } = await import('@ligule/core/tui.js');
+        await requireDelegationGrant(delegationPathOf(), grantFlag, workspace);
         const created = addAutomation(storage.sqlite, {
           kind: 'cron',
           name,
