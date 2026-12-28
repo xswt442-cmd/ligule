@@ -165,6 +165,7 @@ export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewI
   readonly session: SessionLog;
   readonly state: Pick<HostSessionBase, 'generation'>;
   readonly grant?: DelegationGrant;
+  readonly refreshGrant?: () => Promise<DelegationGrant | undefined>;
   readonly resolveRoleProvider?: (role: ModelRole, generation?: HostGenerationOptions, model?: Record<string, unknown>) => HostProvider;
   readonly logger?: Pick<LoggerBackend, 'log'>;
 }
@@ -172,17 +173,23 @@ export interface SessionAdversarialReviewOptions extends Omit<AdversarialReviewI
 export async function runSessionAdversarialReview(
   options: SessionAdversarialReviewOptions,
 ): Promise<AdversarialReviewResult> {
-  const { id, session, state, grant, resolveRoleProvider, logger, ...reviewInput } = options;
-  if (grant !== undefined && !isGrantActive(grant)) {
-    throw new KernelError('delegation_grant_inactive', { detail: 'grant is no longer active for adversarial review' });
-  }
-  const genOptions: HostGenerationOptions | undefined = grant?.maxOutputTokens === undefined
+  const { id, session, state, grant, refreshGrant, resolveRoleProvider, logger, ...reviewInput } = options;
+  let activeGrant = grant;
+  const ensureGrantActive = async () => {
+    if (grant === undefined) return;
+    if (refreshGrant !== undefined) activeGrant = await refreshGrant();
+    if (activeGrant === undefined || !isGrantActive(activeGrant)) {
+      throw new KernelError('delegation_grant_inactive', { detail: 'grant is no longer active for adversarial review' });
+    }
+  };
+  await ensureGrantActive();
+  const genOptions: HostGenerationOptions | undefined = activeGrant?.maxOutputTokens === undefined
     ? undefined
-    : { outputTokensCeiling: grant.maxOutputTokens };
+    : { outputTokensCeiling: activeGrant.maxOutputTokens };
   return await runAdversarialReview({
     ...reviewInput,
     provider: () => {
-      if (grant !== undefined && !isGrantActive(grant)) {
+      if (grant !== undefined && (activeGrant === undefined || !isGrantActive(activeGrant))) {
         throw new KernelError('delegation_grant_inactive', { detail: 'grant became inactive during adversarial review' });
       }
       const generationModel = state.generation.model;
@@ -193,6 +200,12 @@ export async function runSessionAdversarialReview(
         ? state.generation.provider
         : state.generation.provider.withGeneration(genOptions);
     },
+    ...(reviewInput.resolveFindings === undefined ? {} : {
+      resolveFindings: async (findings, round) => {
+        await ensureGrantActive();
+        return await reviewInput.resolveFindings!(findings, round);
+      },
+    }),
     onUsage(event) {
       if (event === null) return;
       void session.append(event).catch((error: unknown) => {

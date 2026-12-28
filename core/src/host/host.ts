@@ -72,7 +72,7 @@ import { createSessionLifecycle } from './handlers/session-lifecycle.js';
 import { handleSubrunRequest } from './handlers/subrun.js';
 import { createWorkspacePrefsHandlers } from './handlers/workspace-prefs.js';
 import { listProjectDirectory, readProjectFile } from './project-files.js';
-import { projectGitDiffVersion, readProjectGitDiff } from './project-git.js';
+import { projectGitDiffVersion, readProjectGitDiff, readProjectWorkspaceDiff } from './project-git.js';
 import { loopLimitsOf, compactionAutoMergeOf, sessionLoopLimits, taskLimitsOf } from './runtime-limits.js';
 export { compactionLimitsOf } from './runtime-limits.js';
 import { TRUSTED_AGENT_CONTROL_ORIGIN } from './agent-control-runtime.js';
@@ -110,7 +110,7 @@ import { createSkillPlugin } from '../tools/skill.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
 import { createTeamMessageBoard, createTeamTaskStore } from '../team/index.js';
 import { createTeamTools } from '../tools/team.js';
-import { applyGoalEvaluation, createGoalStore, DEFAULT_MAX_GOAL_ROUNDS, evaluateGoalContinuation } from '../goal/index.js';
+import { applyGoalEvaluation, createGoalStore, DEFAULT_MAX_GOAL_ROUNDS, evaluateGoalContinuation, reconcilePendingGoalRounds, settleGoalRoundTask } from '../goal/index.js';
 import { createCustomToolsPlugin, discoverCustomTools } from '../tools/custom.js';
 import { mcpServerConfigs } from '../capability/mcp.js';
 import { createRunSteeringInbox } from '../kernel/run-steering.js';
@@ -147,6 +147,7 @@ import {
   type RuntimeModelProvider,
 } from '../runtime/index.js';
 import { providerFromConfig, modelSelectionOf, type HostGenerationOptions, type HostProvider } from './provider.js';
+import type { FindingResolution, ReviewFinding } from './adversarial-review.js';
 import { createSessionReview, runSessionAdversarialReview, trustedReviewerConfig } from './session-review.js';
 import { approvalArgsDigest } from './approval.js';
 import { runAcceptanceScope, runLivenessOf } from './run-records.js';
@@ -472,6 +473,11 @@ export function createHost({
   const teamTaskStore = sqlite === undefined ? undefined : createTeamTaskStore(sqlite);
   const teamMessageBoard = sqlite === undefined ? undefined : createTeamMessageBoard(sqlite);
   const goalStore = sqlite === undefined ? undefined : createGoalStore(sqlite);
+  const goalAchievedForRun = new Map<string, boolean>();
+  const activeGoalRoundTask = new Map<string, string>();
+  if (durable !== undefined && goalStore !== undefined) {
+    reconcilePendingGoalRounds(durable, goalStore);
+  }
   const lspOwnerId = randomUUID();
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
@@ -859,6 +865,7 @@ export function createHost({
   }
 
   const sessions = new Map<string, HostSessionState>();
+  const guardedRoleProviderBySession = new Map<string, (role: ModelRole, gen?: HostGenerationOptions, modelOverride?: Record<string, unknown>) => HostProvider>();
   const cacheHealthBySession = new WeakMap<object, () => import('../session/cache-ledger.js').CacheHealthSummary>();
   const subagentHistoryBySession = new Map<string, { hashes: string[]; headHash: string }>();
   const stableSubagentHistoryHash = (childId: string, messages: readonly unknown[]): { readonly headHash: string; readonly prefixHashes: string[] } => {
@@ -1469,6 +1476,7 @@ export function createHost({
         }
       }
       sessions.delete(state.id);
+      guardedRoleProviderBySession.delete(state.id);
       retirementProgress.delete(state.id);
       retiringSessions.delete(state.id);
       if (failures.length > 0) throw new AggregateError(failures, 'host_session_retire_failed');
@@ -2270,39 +2278,21 @@ export function createHost({
     const basePlugins = [...loaded, ...(search.plugin === undefined ? [] : [search.plugin])];
     // 提问属于父会话，因为派生执行没有客户端可以回答。
     // 提问和审批走不同流程；只有支持交互回答的客户端才注册提问工具。
-    const trustedTeamEnabled = (() => {
-      let enabled = false;
-      for (const layerName of ['user', 'flag'] as const) {
-        const layer = env.layers[layerName];
-        if (isRecord(layer) && isRecord(layer.team) && typeof layer.team.enabled === 'boolean') {
-          enabled = layer.team.enabled;
-        }
-      }
-      return enabled;
-    })();
-    const trustedForgeEnabled = (() => {
-      let enabled = false;
-      for (const layerName of ['user', 'flag'] as const) {
-        const layer = env.layers[layerName];
-        if (isRecord(layer) && isRecord(layer.forge) && typeof layer.forge.enabled === 'boolean') {
-          enabled = layer.forge.enabled;
-        }
-      }
-      return enabled;
-    })();
-    const teamToolsPlugin = trustedTeamEnabled && teamTaskStore !== undefined && teamMessageBoard !== undefined
-      ? createTeamTools({
+    const trustedTeamEnabled = isRecord(config.team) && config.team.enabled === true;
+    const trustedForgeEnabled = isRecord(config.forge) && config.forge.enabled === true;
+    const createTeamToolsForSession = teamTaskStore !== undefined && teamMessageBoard !== undefined
+      ? (ownerSessionId: string) => createTeamTools({
           taskStore: teamTaskStore,
           messageBoard: teamMessageBoard,
           teamId: id,
-          sessionId: id,
+          sessionId: ownerSessionId,
         })
       : undefined;
     const subagents = createSubagentPlugin({
       durable,
       lspService,
       worktreeService,
-      ...(teamToolsPlugin === undefined ? {} : { teamToolsPlugin }),
+      ...(trustedTeamEnabled && createTeamToolsForSession !== undefined ? { createTeamToolsForSession } : {}),
       config,
       fileWriteQueue,
       provider: live,
@@ -2473,6 +2463,10 @@ export function createHost({
       teamEnabled: trustedTeamEnabled,
       forgeService,
       forgeEnabled: trustedForgeEnabled,
+      ...(goalStore === undefined ? {} : {
+        hasActiveGoal: () => goalStore.getGoal(id)?.phase === 'active',
+        onGoalAchieved: () => { goalAchievedForRun.set(id, true); },
+      }),
       currentPermission: () => state.permission,
       cacheHealth: () => cacheHealthBySession.get(state)?.() ?? {
         totalRequests: 0,
@@ -2535,6 +2529,7 @@ export function createHost({
     if (initial?.persistLoopIterations === true && initial.loopIterations !== undefined) {
       await session.append({ kind: 'sessionLoopIterations', ignorable: true, iterations: initial.loopIterations });
     }
+    guardedRoleProviderBySession.set(id, guardedRoleProvider);
     const { rebuild: rebuildCompaction, loop: loopCompaction, cacheHealth } = createSessionCompaction({
       config: env.config, provider: live, state, session, directory, id, logger,
       createCompactionImpl: compactionService.createCompaction,
@@ -2721,11 +2716,58 @@ export function createHost({
             evaluateGoalContinuation: async (goalContext) => {
               const currentGoal = goalStore.getGoal(id);
               if (currentGoal === null || currentGoal.phase !== 'active') return;
+              const previousRoundTaskId = activeGoalRoundTask.get(id);
+              const achieved = goalAchievedForRun.get(id) === true;
               const evaluation = evaluateGoalContinuation({
                 goal: currentGoal,
                 aborted: goalContext.signal.aborted,
                 hasPendingSteer: goalContext.hasPendingSteer,
+                permissionDenied: goalContext.permissionDenied === true,
+                budgetExceeded: goalContext.budgetExceeded === true,
+                goalAchieved: achieved,
                 lastText: goalContext.lastText,
+              });
+              if (previousRoundTaskId !== undefined) {
+                settleGoalRoundTask(
+                  durable,
+                  previousRoundTaskId,
+                  evaluation.action === 'pause' ? 'aborted' : evaluation.action === 'block' ? 'failed' : 'completed',
+                );
+                activeGoalRoundTask.delete(id);
+              }
+              const applied = applyGoalEvaluation({
+                goalStore,
+                goal: currentGoal,
+                evaluation,
+                ...(durable === undefined ? {} : { durable }),
+                sessionDir: directory,
+              });
+              if (evaluation.action === 'continue') {
+                if (applied.durableTaskId !== undefined) activeGoalRoundTask.set(id, applied.durableTaskId);
+                return { decision: 'continue' as const, context: evaluation.prompt };
+              }
+              goalAchievedForRun.delete(id);
+              return { decision: 'accept' as const };
+            },
+            onGoalInterrupted: async (interrupted) => {
+              const currentGoal = goalStore.getGoal(id);
+              if (currentGoal === null || currentGoal.phase !== 'active') return;
+              const previousRoundTaskId = activeGoalRoundTask.get(id);
+              if (previousRoundTaskId !== undefined) {
+                settleGoalRoundTask(
+                  durable,
+                  previousRoundTaskId,
+                  interrupted.aborted ? 'aborted' : 'failed',
+                  interrupted.errorCode,
+                );
+                activeGoalRoundTask.delete(id);
+              }
+              const evaluation = evaluateGoalContinuation({
+                goal: currentGoal,
+                aborted: interrupted.aborted,
+                permissionDenied: interrupted.permissionDenied,
+                budgetExceeded: interrupted.budgetExceeded,
+                lastText: interrupted.lastText,
               });
               applyGoalEvaluation({
                 goalStore,
@@ -2734,10 +2776,7 @@ export function createHost({
                 ...(durable === undefined ? {} : { durable }),
                 sessionDir: directory,
               });
-              if (evaluation.action === 'continue') {
-                return { decision: 'continue' as const, context: evaluation.prompt };
-              }
-              return { decision: 'accept' as const };
+              goalAchievedForRun.delete(id);
             },
           }),
           onCompletionInvalidated: () => {
@@ -3802,6 +3841,27 @@ export function createHost({
             logger,
           });
         }
+        case 'worktree.list': {
+          const wsId = typeof message.params.workspaceIdentity === 'string' && message.params.workspaceIdentity.trim() !== ''
+            ? message.params.workspaceIdentity.trim()
+            : undefined;
+          return { worktrees: worktreeService.listWorktrees(wsId) };
+        }
+        case 'worktree.status': {
+          const id = requiredString(message.params.id, 'id');
+          return await worktreeService.getWorktreeStatus(id);
+        }
+        case 'worktree.remove': {
+          const id = requiredString(message.params.id, 'id');
+          const force = message.params.force === true;
+          const approvedForce = message.params.approvedForce === true;
+          if (force && !approvedForce) {
+            throw new KernelError('worktree_force_approval_required', {
+              detail: 'removing a worktree with force requires approvedForce: true',
+            });
+          }
+          return await worktreeService.removeWorktree(id, { force, approvedForce });
+        }
         case 'goal.set': {
           if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
           const state = open(sessionId);
@@ -3847,29 +3907,154 @@ export function createHost({
           const state = open(sessionId);
           if (grant !== undefined) assertGrantSessionScope(grant, state);
           const objective = requiredString(message.params.objective, 'objective');
-          const diff = requiredString(message.params.diff, 'diff');
-          const acceptanceCriteria = Array.isArray(message.params.acceptanceCriteria)
-            ? (message.params.acceptanceCriteria as string[]) : undefined;
-          const affectedFiles = Array.isArray(message.params.affectedFiles)
-            ? (message.params.affectedFiles as { path: string; excerpt: string }[]) : undefined;
-          const dismissedFindings = Array.isArray(message.params.dismissedFindings)
-            ? (message.params.dismissedFindings as { id: string; summary: string; reason: string; evidence?: string }[]) : undefined;
+          const reviewBoundary = boundaryOf(state.environment.config);
+          const diff = typeof message.params.diff === 'string' && message.params.diff.length > 0
+            ? message.params.diff
+            : await readProjectWorkspaceDiff(state.environment.projectRoot, reviewBoundary);
+          const acceptanceCriteria = message.params.acceptanceCriteria === undefined
+            ? undefined
+            : (() => {
+                if (!Array.isArray(message.params.acceptanceCriteria)) {
+                  throw new KernelError('protocol_params_invalid', { detail: 'acceptanceCriteria must be an array of strings' });
+                }
+                return message.params.acceptanceCriteria.map((item) => {
+                  if (typeof item !== 'string') throw new KernelError('protocol_params_invalid', { detail: 'acceptanceCriteria items must be strings' });
+                  return item;
+                });
+              })();
+          const affectedFiles = message.params.affectedFiles === undefined
+            ? undefined
+            : (() => {
+                if (!Array.isArray(message.params.affectedFiles)) {
+                  throw new KernelError('protocol_params_invalid', { detail: 'affectedFiles must be an array' });
+                }
+                return message.params.affectedFiles.map((item) => {
+                  if (!isRecord(item) || typeof item.path !== 'string' || item.path === '' || typeof item.excerpt !== 'string') {
+                    throw new KernelError('protocol_params_invalid', { detail: 'affectedFiles entries require non-empty path and excerpt strings' });
+                  }
+                  return { path: item.path, excerpt: item.excerpt };
+                });
+              })();
+          const dismissedFindings = message.params.dismissedFindings === undefined
+            ? undefined
+            : (() => {
+                if (!Array.isArray(message.params.dismissedFindings)) {
+                  throw new KernelError('protocol_params_invalid', { detail: 'dismissedFindings must be an array' });
+                }
+                return message.params.dismissedFindings.map((item) => {
+                  if (!isRecord(item) || typeof item.id !== 'string' || item.id === '' || typeof item.summary !== 'string' || typeof item.reason !== 'string'
+                    || (item.evidence !== undefined && typeof item.evidence !== 'string')) {
+                    throw new KernelError('protocol_params_invalid', { detail: 'dismissedFindings entries require id, summary, and reason strings' });
+                  }
+                  return {
+                    id: item.id,
+                    summary: item.summary,
+                    reason: item.reason,
+                    ...(item.evidence === undefined ? {} : { evidence: item.evidence }),
+                  };
+                });
+              })();
           const testSummary = typeof message.params.testSummary === 'string' ? message.params.testSummary : undefined;
           const maxRounds = typeof message.params.maxRounds === 'number' ? message.params.maxRounds : undefined;
           const requireZeroShouldFix = message.params.requireZeroShouldFix === true;
+          const resolveFindings = maxRounds !== undefined && maxRounds > 1
+            ? async (findings: readonly ReviewFinding[], round: number) => {
+                const actionable = findings.filter((item) => item.severity === 'must_fix' || (requireZeroShouldFix && item.severity === 'should_fix'));
+                const lines = actionable.map((item) => [
+                  `- [${item.severity}] ${item.id}: ${item.summary}`,
+                  ...(item.file === undefined ? [] : [`  File: ${item.file}${item.line === undefined ? '' : `:${item.line}`}`]),
+                  `  Problem: ${item.problem}`,
+                  `  Suggested fix: ${item.fix}`,
+                ].join('\n'));
+                const fixPrompt = [
+                  `Adversarial review round ${round} found actionable issues for objective: ${objective}`,
+                  'Fix each issue in the workspace, or reject it with concrete evidence if it is a false positive.',
+                  'At the end of your response, include a JSON block:',
+                  '```json',
+                  '{"resolutions":[{"id":"<finding-id>","action":"fixed"}]}',
+                  '```',
+                  'For rejected findings, set `"action":"rejected"` and include `"reason"` and optional `"evidence"`.',
+                  '',
+                  ...lines,
+                ].join('\n');
+                const runResult = await host.handle({
+                  method: 'run.start',
+                  params: { sessionId, input: fixPrompt },
+                }, connection) as { runId?: unknown };
+                const runId = typeof runResult?.runId === 'string' ? runResult.runId : undefined;
+                const events = await state.session.read();
+                let replyText = '';
+                for (let index = events.length - 1; index >= 0; index -= 1) {
+                  const event = events[index] as Record<string, unknown>;
+                  if (event.kind !== 'assistant') continue;
+                  if (runId !== undefined && event.runId !== undefined && event.runId !== runId) continue;
+                  if (typeof event.text === 'string' && event.text.trim() !== '') {
+                    replyText = event.text;
+                    break;
+                  }
+                }
+                const resolutions: FindingResolution[] = [];
+                const parsedById = new Map<string, FindingResolution>();
+                const jsonMatch = /```json\s*([\s\S]*?)\s*```/u.exec(replyText);
+                const candidate = jsonMatch !== null ? jsonMatch[1]! : replyText;
+                try {
+                  const parsed = JSON.parse(candidate) as unknown;
+                  if (isRecord(parsed) && Array.isArray(parsed.resolutions)) {
+                    for (const item of parsed.resolutions) {
+                      if (!isRecord(item) || typeof item.id !== 'string' || item.id === '') continue;
+                      if (item.action === 'fixed') {
+                        parsedById.set(item.id, { id: item.id, action: 'fixed' });
+                      } else if (item.action === 'rejected' && typeof item.reason === 'string' && item.reason.trim() !== '') {
+                        parsedById.set(item.id, {
+                          id: item.id,
+                          action: 'rejected',
+                          reason: item.reason.trim(),
+                          ...(typeof item.evidence === 'string' && item.evidence.trim() !== '' ? { evidence: item.evidence.trim() } : {}),
+                        });
+                      }
+                    }
+                  }
+                } catch {
+                  // When the model does not emit structured JSON, treat actionable findings as attempted fixes
+                  // and let the fresh reviewer verify against the updated git diff.
+                }
+                for (const item of actionable) {
+                  resolutions.push(parsedById.get(item.id) ?? { id: item.id, action: 'fixed' });
+                }
+                const nextDiff = await readProjectWorkspaceDiff(state.environment.projectRoot, reviewBoundary);
+                return { resolutions, nextDiff };
+              }
+            : undefined;
           return await runSessionAdversarialReview({
             id: sessionId,
             session: state.session,
             state,
-            ...(grant === undefined ? {} : { grant }),
+            ...(grant === undefined ? {} : {
+              grant,
+              refreshGrant: async () => {
+                const listed = await listDelegationGrants(grant.projectRoot);
+                return listed.grants.find((entry) => entry.id === grant.id);
+              },
+            }),
             resolveRoleProvider: (role, gen, model) => {
-              const base = state.environment.config;
-              const nextCfg = model === undefined ? base : createConfig({
-                ...(state.environment.layers),
-                flag: { ...(isRecord(state.environment.layers.flag) ? state.environment.layers.flag : {}), model },
-              });
-              return resolveHostRoleProvider(nextCfg, role, gen);
+              const guarded = guardedRoleProviderBySession.get(sessionId);
+              if (guarded === undefined) {
+                throw new KernelError('provider_credential_unbound', { detail: 'guarded role provider unavailable for session' });
+              }
+              return guarded(role, gen, model);
             },
+            readWorkspaceFile: async (relativePath: string) => {
+              const resolvedPath = await fsService.resolveWithin(reviewBoundary, relativePath, { cwd: reviewBoundary });
+              const raw = await readFile(resolvedPath, 'utf8');
+              const limit = 16 * 1024;
+              const truncated = Buffer.byteLength(raw, 'utf8') > limit;
+              return {
+                path: relativePath,
+                content: truncated ? Buffer.from(raw, 'utf8').subarray(0, limit).toString('utf8') : raw,
+                truncated,
+              };
+            },
+            ...(resolveFindings === undefined ? {} : { resolveFindings }),
             logger,
             objective,
             initialDiff: diff,

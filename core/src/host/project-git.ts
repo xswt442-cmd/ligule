@@ -214,3 +214,32 @@ export async function readProjectGitDiff(projectRoot: string, boundary: string, 
   if (staged.text === null && unstaged.text === null) return diffFailure('no_change', entry.path);
   return { state: 'ready', path: entry.path, staged: staged.text, unstaged: unstaged.text };
 }
+
+/**
+ * Collect a bounded unified git diff across the entire workspace (staged + unstaged against HEAD,
+ * or staged + unstaged separately when no HEAD exists yet).
+ */
+export async function readProjectWorkspaceDiff(projectRoot: string, boundary: string): Promise<string> {
+  const status = await readProjectGitStatus(projectRoot, boundary);
+  if (status.state !== 'ready') {
+    throw new KernelError('adversarial_review_diff_unavailable', { detail: `git status state: ${status.state}` });
+  }
+  const root = realpathSync(projectRoot);
+  const diffArgs = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--find-renames', '--unified=3'];
+  const headDiff = await boundedGit([...diffArgs, 'HEAD'], root, MAX_DIFF_BYTES);
+  if (headDiff.kind === 'exit' && headDiff.code === 0) {
+    return headDiff.stdout.toString('utf8');
+  }
+  const [stagedResult, unstagedResult] = await Promise.all([
+    boundedGit([...diffArgs, '--cached'], root, MAX_DIFF_BYTES),
+    boundedGit([...diffArgs], root, MAX_DIFF_BYTES),
+  ]);
+  const parts: string[] = [];
+  if (stagedResult.kind === 'exit' && stagedResult.code === 0 && stagedResult.stdout.length > 0) {
+    parts.push(stagedResult.stdout.toString('utf8'));
+  }
+  if (unstagedResult.kind === 'exit' && unstagedResult.code === 0 && unstagedResult.stdout.length > 0) {
+    parts.push(unstagedResult.stdout.toString('utf8'));
+  }
+  return parts.join('\n');
+}

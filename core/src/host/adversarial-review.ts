@@ -8,7 +8,7 @@
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
 import { KernelError } from '../kernel/error.js';
-import type { ModelProvider } from '../kernel/loop.js';
+import type { ModelMessage, ModelProvider, ModelTool } from '../kernel/loop.js';
 import { usageEvent } from '../session/usage.js';
 
 export type FindingSeverity = 'must_fix' | 'should_fix' | 'nit';
@@ -84,6 +84,9 @@ export interface AdversarialReviewInput {
    * Optional usage hook called once per reviewer round with `purpose: 'reviewer'`.
    */
   readonly onUsage?: (event: ReturnType<typeof usageEvent>) => void;
+  /** Optional bounded read-only workspace file loader exposed to the fresh reviewer. */
+  readonly readWorkspaceFile?: (relativePath: string) => Promise<{ readonly path: string; readonly content: string; readonly truncated: boolean }>;
+  readonly maxFileReadsPerRound?: number;
   /**
    * Invoked after a non-converged round so the main agent can fix issues or reject them with reasons.
    * When omitted, the loop stops after the first round and returns unresolved findings.
@@ -276,15 +279,24 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     });
 
     const provider = input.provider();
+    const reviewerTools: readonly ModelTool[] = input.readWorkspaceFile === undefined
+      ? []
+      : [{
+          name: 'read_workspace_file',
+          description: 'Read a bounded excerpt of a workspace file outside the diff to verify callers or invariants.',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string', minLength: 1, maxLength: 512 } },
+            required: ['path'],
+            additionalProperties: false,
+          },
+        }];
+    const maxFileReads = input.maxFileReadsPerRound ?? 8;
+    let fileReads = 0;
+    const conversation: ModelMessage[] = [{ role: 'user', text: user }];
     const events: unknown[] = [];
     const textParts: string[] = [];
     let finishReason: string | undefined;
-    // Zero-history isolation: always pass a single fresh user message.
-    const request = {
-      system,
-      tools: [],
-      messages: [{ role: 'user' as const, text: user }],
-    };
     const roundTimeoutMs = input.timeoutMs ?? 60_000;
     const roundController = new AbortController();
     const timer = setTimeout(() => roundController.abort(new KernelError('adversarial_review_timeout')), roundTimeoutMs);
@@ -292,29 +304,79 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     const onAbort = () => roundController.abort(input.signal?.reason);
     if (input.signal?.aborted) onAbort();
     else input.signal?.addEventListener('abort', onAbort, { once: true });
+    let lastRequest: { system: string; tools: readonly ModelTool[]; messages: typeof conversation } = {
+      system,
+      tools: reviewerTools,
+      messages: conversation,
+    };
     try {
-      for await (const event of provider.stream(request, { signal: roundController.signal })) {
-        events.push(event);
-        if (event.type === 'tool-call') {
-          throw new KernelError('adversarial_review_tool_call_forbidden', {
-            detail: `reviewer unexpectedly requested tool call "${event.name}"`,
+      for (let step = 0; step <= maxFileReads; step += 1) {
+        textParts.length = 0;
+        finishReason = undefined;
+        const stepToolCalls: { id: string; name: string; args: unknown }[] = [];
+        lastRequest = { system, tools: reviewerTools, messages: conversation };
+        for await (const event of provider.stream(lastRequest, { signal: roundController.signal })) {
+          events.push(event);
+          if (event.type === 'tool-call') {
+            if (input.readWorkspaceFile === undefined || event.name !== 'read_workspace_file') {
+              throw new KernelError('adversarial_review_tool_call_forbidden', {
+                detail: `reviewer unexpectedly requested tool call "${event.name}"`,
+              });
+            }
+            stepToolCalls.push({ id: event.id, name: event.name, args: event.args });
+            continue;
+          }
+          if (event.type === 'text') textParts.push(event.text);
+          if (event.type === 'finish') finishReason = event.reason;
+        }
+        if (finishReason === undefined) {
+          throw new KernelError('adversarial_review_incomplete', { detail: 'reviewer stream ended without a finish event' });
+        }
+        if (finishReason === 'length' || finishReason === 'max_tokens') {
+          throw new KernelError('adversarial_review_incomplete', { detail: `reviewer output truncated (${finishReason})` });
+        }
+        if (stepToolCalls.length === 0) break;
+        if (step === maxFileReads) {
+          throw new KernelError('adversarial_review_file_read_limit', {
+            detail: `reviewer exceeded max read_workspace_file calls (${maxFileReads})`,
           });
         }
-        if (event.type === 'text') textParts.push(event.text);
-        if (event.type === 'finish') finishReason = event.reason;
+        conversation.push({ role: 'assistant', text: textParts.join(''), toolCalls: stepToolCalls });
+        for (const call of stepToolCalls) {
+          fileReads += 1;
+          const filePath = typeof (call.args as Record<string, unknown> | null)?.path === 'string'
+            ? (call.args as Record<string, unknown>).path as string
+            : '';
+          try {
+            if (fileReads > maxFileReads) {
+              throw new KernelError('adversarial_review_file_read_limit', { detail: `exceeded ${maxFileReads} reads` });
+            }
+            const loaded = await input.readWorkspaceFile!(filePath);
+            conversation.push({
+              role: 'tool',
+              id: call.id,
+              tool: call.name,
+              content: loaded.truncated ? `${loaded.content}\n[truncated]` : loaded.content,
+              failed: false,
+            });
+          } catch (error) {
+            conversation.push({
+              role: 'tool',
+              id: call.id,
+              tool: call.name,
+              content: error instanceof Error ? error.message : String(error),
+              failed: true,
+              code: error instanceof KernelError ? error.code : 'file_read_failed',
+            });
+          }
+        }
       }
     } finally {
       clearTimeout(timer);
       input.signal?.removeEventListener('abort', onAbort);
     }
-    if (finishReason === undefined) {
-      throw new KernelError('adversarial_review_incomplete', { detail: 'reviewer stream ended without a finish event' });
-    }
-    if (finishReason === 'length' || finishReason === 'max_tokens') {
-      throw new KernelError('adversarial_review_incomplete', { detail: `reviewer output truncated (${finishReason})` });
-    }
     if (input.onUsage !== undefined) {
-      const event = usageEvent(request, events, 'reviewer', { unknownWhenUnreported: true });
+      const event = usageEvent(lastRequest, events, 'reviewer', { unknownWhenUnreported: true });
       if (event !== null) input.onUsage(event);
     }
 

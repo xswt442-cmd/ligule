@@ -880,6 +880,178 @@ if (invalidLanguage) {
       printFailure(fields.code ?? 'cli_policy_failed', fields.detail);
     }
   }
+} else if (command === 'goal') {
+  const [subcommand, ...goalArgs] = rest;
+  const readFlagValue = (args: readonly string[], name: string): string | undefined => {
+    const index = args.indexOf(name);
+    if (index === -1) return undefined;
+    const value = args[index + 1];
+    return value === undefined || value.startsWith('--') ? undefined : value;
+  };
+  const sessionId = readFlagValue(goalArgs, '--session');
+  const maxRoundsRaw = readFlagValue(goalArgs, '--max-rounds');
+  if (subcommand === undefined || !['get', 'status', 'set', 'pause', 'resume', 'clear'].includes(subcommand)) {
+    printFailure('cli_goal_subcommand_invalid', t('用法：ligule goal get|set <目标>|pause|resume|clear --session <id> [--max-rounds <n>] [--json]', 'Usage: ligule goal get|set <objective>|pause|resume|clear --session <id> [--max-rounds <n>] [--json]'));
+  } else if (sessionId === undefined || sessionId.trim() === '') {
+    printFailure('cli_goal_needs_session', t('goal 需要 --session <id>', 'goal requires --session <id>'));
+  } else {
+    let objectiveParts: string[] = [];
+    for (let i = 0; i < goalArgs.length; i += 1) {
+      const token = goalArgs[i]!;
+      if (token === '--session' || token === '--max-rounds') {
+        i += 1;
+        continue;
+      }
+      objectiveParts.push(token);
+    }
+    const objective = objectiveParts.join(' ').trim();
+    const maxGoalRounds = maxRoundsRaw === undefined ? undefined : Number(maxRoundsRaw);
+    if (subcommand === 'set' && objective === '') {
+      printFailure('cli_goal_needs_objective', t('goal set 需要目标描述', 'goal set requires an objective'));
+    } else if (maxGoalRounds !== undefined && (!Number.isInteger(maxGoalRounds) || maxGoalRounds < 1)) {
+      printFailure('cli_goal_max_rounds_invalid', t('--max-rounds 必须是正整数', '--max-rounds must be a positive integer'));
+    } else {
+      try {
+        const { config, extensions, layers } = await configSnapshot();
+        const storage = openHostRuntimeStorage();
+        const hostInstance = createHost({
+          config,
+          configLayers: layers,
+          extensions,
+          provider: hostProviderFromConfig(config),
+          sqlite: storage.sqlite,
+          durable: storage.durable,
+        });
+        const connection: Pick<Connection, 'notify' | 'request'> = {
+          notify: () => {},
+          request: async (method) => { throw new KernelError('protocol_method_unknown', { detail: method }); },
+        };
+        try {
+          await hostInstance.handle({ method: 'session.open', params: { sessionId } }, connection);
+          let result: unknown;
+          if (subcommand === 'get' || subcommand === 'status') {
+            result = await hostInstance.handle({ method: 'goal.get', params: { sessionId } }, connection);
+          } else if (subcommand === 'set') {
+            result = await hostInstance.handle({
+              method: 'goal.set',
+              params: { sessionId, objective, ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }) },
+            }, connection);
+          } else if (subcommand === 'pause') {
+            result = await hostInstance.handle({ method: 'goal.pause', params: { sessionId } }, connection);
+          } else if (subcommand === 'resume') {
+            result = await hostInstance.handle({ method: 'goal.resume', params: { sessionId } }, connection);
+          } else {
+            result = await hostInstance.handle({ method: 'goal.clear', params: { sessionId } }, connection);
+          }
+          if (jsonFlag) {
+            console.log(JSON.stringify(result));
+          } else if (subcommand === 'get' || subcommand === 'status') {
+            const goal = (result as { goal?: Record<string, unknown> | null }).goal;
+            if (goal === null || goal === undefined) {
+              console.log(t(`会话 ${sessionId} 没有活动目标`, `No active goal for session ${sessionId}`));
+            } else {
+              console.log(`${t('目标', 'Goal')}: ${String(goal.objective ?? '')}`);
+              console.log(`${t('状态', 'Phase')}: ${String(goal.phase ?? 'unknown')} | ${t('轮次', 'Rounds')}: ${String(goal.roundsStarted ?? 0)}/${String(goal.maxGoalRounds ?? '?')}`);
+            }
+          } else if (subcommand === 'clear') {
+            console.log(t(`已清除会话 ${sessionId} 的目标`, `Cleared goal for session ${sessionId}`));
+          } else {
+            const goal = result as Record<string, unknown>;
+            console.log(`${t('目标', 'Goal')}: ${String(goal.objective ?? '')}`);
+            console.log(`${t('状态', 'Phase')}: ${String(goal.phase ?? 'unknown')} | ${t('轮次', 'Rounds')}: ${String(goal.roundsStarted ?? 0)}/${String(goal.maxGoalRounds ?? '?')}`);
+          }
+        } finally {
+          await hostInstance.release();
+          storage.close();
+        }
+      } catch (error) {
+        const fields = errorFields(error);
+        printFailure(fields.code ?? 'cli_goal_failed', fields.detail);
+      }
+    }
+  }
+} else if (command === 'review') {
+  const readFlagValue = (args: readonly string[], name: string): string | undefined => {
+    const index = args.indexOf(name);
+    if (index === -1) return undefined;
+    const value = args[index + 1];
+    return value === undefined || value.startsWith('--') ? undefined : value;
+  };
+  const objective = readFlagValue(rest, '--objective');
+  const maxRoundsRaw = readFlagValue(rest, '--max-rounds');
+  const diffFile = readFlagValue(rest, '--diff-file');
+  const requestedSessionId = readFlagValue(rest, '--session');
+  const maxRounds = maxRoundsRaw === undefined ? undefined : Number(maxRoundsRaw);
+  if (objective === undefined || objective.trim() === '') {
+    printFailure('cli_review_needs_objective', t('用法：ligule review --objective <文本> [--max-rounds <n>] [--diff-file <路径>] [--session <id>] [--json]', 'Usage: ligule review --objective <text> [--max-rounds <n>] [--diff-file <path>] [--session <id>] [--json]'));
+  } else if (maxRounds !== undefined && (!Number.isInteger(maxRounds) || maxRounds < 1)) {
+    printFailure('cli_review_max_rounds_invalid', t('--max-rounds 必须是正整数', '--max-rounds must be a positive integer'));
+  } else {
+    try {
+      const { config, extensions, layers } = await configSnapshot();
+      const reviewRoot = projectFlag ?? process.cwd();
+      const diff = diffFile === undefined ? undefined : readFileSync(resolve(reviewRoot, diffFile), 'utf8');
+      const storage = openHostRuntimeStorage();
+      const hostInstance = createHost({
+        config,
+        configLayers: layers,
+        extensions,
+        provider: hostProviderFromConfig(config),
+        sqlite: storage.sqlite,
+        durable: storage.durable,
+      });
+      const connection: Pick<Connection, 'notify' | 'request'> = {
+        notify: () => {},
+        request: async (method) => { throw new KernelError('protocol_method_unknown', { detail: method }); },
+      };
+      try {
+        let sessionId = requestedSessionId;
+        if (sessionId === undefined) {
+          const created = responseRecord(await hostInstance.handle({ method: 'session.create', params: {} }, connection));
+          sessionId = responseString(created, 'sessionId');
+        } else {
+          await hostInstance.handle({ method: 'session.open', params: { sessionId } }, connection);
+        }
+        const result = await hostInstance.handle({
+          method: 'review.adversarial',
+          params: {
+            sessionId,
+            objective,
+            ...(diff === undefined ? {} : { diff }),
+            ...(maxRounds === undefined ? {} : { maxRounds }),
+          },
+        }, connection) as {
+          converged: boolean;
+          roundsCompleted: number;
+          maxRounds: number;
+          unresolvedFindings: readonly { id: string; severity: string; file?: string; line?: number; summary: string }[];
+          dismissedFindings: readonly { id: string; reason: string }[];
+        };
+        if (jsonFlag) {
+          console.log(JSON.stringify(result));
+        } else {
+          console.log(`${t('审查结果', 'Review verdict')}: ${result.converged ? t('已收敛', 'converged') : t('未收敛', 'unresolved')} (${result.roundsCompleted}/${result.maxRounds})`);
+          if (result.unresolvedFindings.length === 0) {
+            console.log(t('无未解决问题。', 'No unresolved findings.'));
+          } else {
+            for (const item of result.unresolvedFindings) {
+              const loc = item.file === undefined ? '' : ` (${item.file}${item.line === undefined ? '' : `:${item.line}`})`;
+              console.log(`- [${item.severity}] ${item.id}${loc}: ${item.summary}`);
+            }
+          }
+          if (result.dismissedFindings.length > 0) {
+            console.log(t(`已驳回：${result.dismissedFindings.length} 项`, `Dismissed: ${result.dismissedFindings.length}`));
+          }
+        }
+      } finally {
+        await hostInstance.release();
+        storage.close();
+      }
+    } catch (error) {
+      const fields = errorFields(error);
+      printFailure(fields.code ?? 'cli_review_failed', fields.detail);
+    }
+  }
 } else if (command === 'web') {
   try {
     const {
@@ -1616,7 +1788,7 @@ if (invalidLanguage) {
     try { setLocale((await configSnapshot()).config); } catch { setLocale(undefined); }
   }
   console.log(t(`ligule ${pkg.version} - 开发版本，请勿用于正式环境。`, `ligule ${pkg.version} - development build; do not use in production.`));
-  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、web [--port <n>] [--host 127.0.0.1] [--static-dir <dir>] [--daemon] [--no-open]、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, web [--port <n>] [--host 127.0.0.1] [--static-dir <dir>] [--daemon] [--no-open], daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
+  console.log(t('命令：tools、skills、extensions、sessions、workspaces、storage inspect|cleanup、policy <session-id>、goal get|set|pause|resume|clear --session <id>、review --objective <text> [--max-rounds <n>] [--diff-file <path>] [--session <id>]、memory list|consolidate|forget <scope>/<slug>、exec-host list|check <handle>、web [--port <n>] [--host 127.0.0.1] [--static-dir <dir>] [--daemon] [--no-open]、daemon start|status|stop、run <text>、resume <id> <text>、call <tool> [json-args]、tui、host、--version', 'Commands: tools, skills, extensions, sessions, workspaces, storage inspect|cleanup, policy <session-id>, goal get|set|pause|resume|clear --session <id>, review --objective <text> [--max-rounds <n>] [--diff-file <path>] [--session <id>], memory list|consolidate|forget <scope>/<slug>, exec-host list|check <handle>, web [--port <n>] [--host 127.0.0.1] [--static-dir <dir>] [--daemon] [--no-open], daemon start|status|stop, run <text>, resume <id> <text>, call <tool> [json-args], tui, host, --version'));
   console.log(t('直接运行 ligule 打开终端界面；tui 子命令仍可使用。', 'Run ligule without a command to open the terminal UI; the tui subcommand remains available.'));
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
