@@ -1,0 +1,147 @@
+/**
+ * Goal continuation evaluator and DurableEngine scheduler.
+ *
+ * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
+ */
+import type { DurableEngine } from '../durable/engine.js';
+import type { GoalRecord, GoalStore } from './store.js';
+
+export type GoalEvaluation =
+  | { readonly action: 'none' }
+  | { readonly action: 'pause'; readonly reason: string }
+  | { readonly action: 'block'; readonly blockedCode: string; readonly blockedMessage: string }
+  | { readonly action: 'complete' }
+  | { readonly action: 'continue'; readonly nextRound: number; readonly prompt: string };
+
+export interface EvaluateGoalContinuationInput {
+  readonly goal: GoalRecord | null;
+  readonly aborted?: boolean;
+  readonly permissionDenied?: boolean;
+  readonly budgetExceeded?: boolean;
+  readonly goalAchieved?: boolean;
+  readonly hasPendingSteer?: boolean;
+  readonly lastText?: string;
+}
+
+const GOAL_COMPLETE_MARKER = 'GOAL_COMPLETE';
+
+export function isGoalMarkedComplete(text: string | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  return text.includes(GOAL_COMPLETE_MARKER);
+}
+
+export function evaluateGoalContinuation(input: EvaluateGoalContinuationInput): GoalEvaluation {
+  const { goal } = input;
+  if (goal === null || goal.phase !== 'active') {
+    return Object.freeze({ action: 'none' });
+  }
+  // Human instructions and cancellation always take priority over autonomous continuation.
+  if (input.aborted === true) {
+    return Object.freeze({ action: 'pause', reason: 'run cancelled by user or signal' });
+  }
+  if (input.hasPendingSteer === true) {
+    return Object.freeze({ action: 'pause', reason: 'paused to prioritize pending user steer input' });
+  }
+  if (input.permissionDenied === true) {
+    return Object.freeze({
+      action: 'block',
+      blockedCode: 'permission-denied',
+      blockedMessage: 'Autonomous goal stopped after permission or approval denial.',
+    });
+  }
+  if (input.budgetExceeded === true) {
+    return Object.freeze({
+      action: 'block',
+      blockedCode: 'budget-exceeded',
+      blockedMessage: 'Autonomous goal stopped because the task budget was exceeded.',
+    });
+  }
+  if (input.goalAchieved === true || isGoalMarkedComplete(input.lastText)) {
+    return Object.freeze({ action: 'complete' });
+  }
+  if (goal.roundsStarted >= goal.maxGoalRounds) {
+    return Object.freeze({
+      action: 'block',
+      blockedCode: 'max_rounds_reached',
+      blockedMessage: `Reached maxGoalRounds limit (${goal.maxGoalRounds}).`,
+    });
+  }
+  const nextRound = goal.roundsStarted + 1;
+  return Object.freeze({
+    action: 'continue',
+    nextRound,
+    prompt: `Continue working toward the active session goal (round ${nextRound}/${goal.maxGoalRounds}): ${goal.objective}\nWhen the goal is fully achieved and verified, include ${GOAL_COMPLETE_MARKER} in your final response.`,
+  });
+}
+
+export interface ApplyGoalEvaluationInput {
+  readonly goalStore: GoalStore;
+  readonly goal: GoalRecord;
+  readonly evaluation: GoalEvaluation;
+  readonly durable?: DurableEngine;
+  readonly sessionDir?: string;
+}
+
+export interface ApplyGoalEvaluationResult {
+  readonly goal: GoalRecord;
+  readonly durableTaskId?: string;
+}
+
+export function applyGoalEvaluation(input: ApplyGoalEvaluationInput): ApplyGoalEvaluationResult {
+  const { goalStore, goal, evaluation, durable, sessionDir } = input;
+  switch (evaluation.action) {
+    case 'none':
+      return { goal };
+    case 'pause':
+      return {
+        goal: goalStore.updateGoal({
+          id: goal.id,
+          sessionId: goal.sessionId,
+          expectedRevision: goal.revision,
+          phase: 'paused',
+        }),
+      };
+    case 'block':
+      return {
+        goal: goalStore.updateGoal({
+          id: goal.id,
+          sessionId: goal.sessionId,
+          expectedRevision: goal.revision,
+          phase: 'blocked',
+          blockedCode: evaluation.blockedCode,
+          blockedMessage: evaluation.blockedMessage,
+        }),
+      };
+    case 'complete':
+      return {
+        goal: goalStore.updateGoal({
+          id: goal.id,
+          sessionId: goal.sessionId,
+          expectedRevision: goal.revision,
+          phase: 'complete',
+        }),
+      };
+    case 'continue': {
+      const updated = goalStore.incrementRound(goal.id, goal.sessionId, goal.revision);
+      let durableTaskId: string | undefined;
+      if (durable !== undefined) {
+        const submitted = durable.submit({
+          requestId: `goal:${goal.id}:round:${updated.roundsStarted}`,
+          sessionId: goal.sessionId,
+          kind: 'goal_round',
+          phase: 'scheduled',
+          sideEffectClass: 'idempotent',
+          checkpoint: {
+            goalId: goal.id,
+            round: updated.roundsStarted,
+            maxGoalRounds: updated.maxGoalRounds,
+            objective: goal.objective,
+          },
+          ...(sessionDir === undefined ? {} : { sessionDir }),
+        });
+        durableTaskId = submitted.taskId;
+      }
+      return { goal: updated, ...(durableTaskId === undefined ? {} : { durableTaskId }) };
+    }
+  }
+}
