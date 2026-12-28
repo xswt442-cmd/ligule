@@ -175,6 +175,12 @@ export interface LoopRunOptions {
   readonly user?: Record<string, unknown>;
   readonly prepareRequest?: (context: ExtensionRequestPreparationInput) => Promise<ExtensionRequestPreparationResult | void>;
   readonly completeRun?: (context: LoopCompletionCheck) => Promise<ExtensionCompletionDecision | void>;
+  readonly evaluateGoalContinuation?: (context: {
+    readonly signal: AbortSignal;
+    readonly hasPendingSteer: boolean;
+    readonly lastText: string;
+    readonly summary: RunSummary;
+  }) => Promise<{ readonly decision: 'accept' | 'continue'; readonly context?: string } | void>;
   readonly onCompletionInvalidated?: () => void;
   readonly beginCompletionCandidate?: () => void;
   readonly resumeSubruns?: () => void;
@@ -645,6 +651,24 @@ export function createLoop({
           runOptions.onCompletionInvalidated?.();
           runOptions.resumeSubruns?.();
           return false;
+        }
+        if (runOptions.evaluateGoalContinuation !== undefined) {
+          const goalDecision = await runOptions.evaluateGoalContinuation({
+            signal: controller.signal,
+            hasPendingSteer: false,
+            lastText: summary().text,
+            summary: summary(),
+          });
+          if (controller.signal.aborted) throw cancelled();
+          if (goalDecision?.decision === 'continue') {
+            if (typeof goalDecision.context !== 'string' || goalDecision.context.trim() === '') {
+              throw new KernelError('goal_continuation_context_invalid');
+            }
+            completionContext = goalDecision.context;
+            runOptions.onCompletionInvalidated?.();
+            runOptions.resumeSubruns?.();
+            return false;
+          }
         }
         await runOptions.finishSubruns?.();
         if (controller.signal.aborted) throw cancelled();

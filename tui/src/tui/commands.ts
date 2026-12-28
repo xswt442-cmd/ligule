@@ -51,6 +51,7 @@ export const UI_COMMANDS = Object.freeze([
   { name: 'show', usage: '/show [序号]', text: '查看完整记录；不带序号收起', hint: '[序号]', whenRunning: true },
   { name: 'sub', usage: '/sub [序号]', text: '查看子任务记录；不带序号收起', hint: '[序号]', whenRunning: true },
   { name: 'subrun', usage: '/subrun [list|status|wait|message|cancel] <序号或 ID>', text: '查看并控制异步子任务', hint: '[动作]', whenRunning: true },
+  { name: 'goal', usage: '/goal [set <目标>|status|pause|resume|clear]', text: '管理当前会话的持久自治目标', hint: '[动作]', whenRunning: true },
   { name: 'preset', usage: '/preset <list|preview <id>|start <id> <任务>>', text: '查看并启动子任务预设', hint: '<动作>', whenRunning: true },
   { name: 'exec', usage: '/exec <status|wait|logs|cancel> <executionId> [毫秒或游标]', text: '查看或控制当前会话的有限命令', hint: '<动作>', whenRunning: true },
   { name: 'tool', usage: '/tool <callId> [游标]', text: '查看一次工具调用的结果和有限输出页', hint: '<callId>', whenRunning: true },
@@ -93,6 +94,7 @@ const ENGLISH_COMMANDS: Record<CommandName, readonly [string, string, string]> =
   show: ['/show [seq]', 'View an event; omit seq to close', '[seq]'],
   sub: ['/sub [seq]', 'View a subtask; omit seq to close', '[seq]'],
   subrun: ['/subrun [list|status|wait|message|cancel] <seq or ID>', 'Inspect and control asynchronous subtasks', '[action]'],
+  goal: ['/goal [set <objective>|status|pause|resume|clear]', 'Manage the persistent autonomous goal for this session', '[action]'],
   preset: ['/preset <list|preview <id>|start <id> <task>>', 'Inspect and start child task presets', '<action>'],
   exec: ['/exec <status|wait|logs|cancel> <executionId> [ms or cursor]', 'Inspect or control finite commands in this session', '<action>'],
   tool: ['/tool <callId> [cursor]', 'Inspect one tool call and a bounded output page', '<callId>'],
@@ -534,4 +536,20 @@ export function answerOf(question: AskQuestion, text: string): AskAnswer | null 
     && (question.multiSelect || tokens.length === 1);
   if (!within) return { id: question.id, selected: [], custom: trimmed };
   return { id: question.id, selected: [...new Set(tokens.map((one) => question.options[Number(one) - 1].label))] };
+}
+
+export type GoalCommand =
+  | { readonly action: 'status' | 'pause' | 'resume' | 'clear' }
+  | { readonly action: 'set'; readonly objective: string }
+  | { readonly code: 'tui_goal_command_invalid' };
+
+export function parseGoalCommand(argument: string): GoalCommand {
+  const trimmed = argument.trim();
+  if (trimmed === '' || trimmed === 'status') return { action: 'status' };
+  if (trimmed === 'pause' || trimmed === 'resume' || trimmed === 'clear') return { action: trimmed };
+  const setMatch = /^set\s+(.+)$/su.exec(trimmed);
+  if (setMatch !== null && setMatch[1]!.trim() !== '') {
+    return { action: 'set', objective: setMatch[1]!.trim() };
+  }
+  return { code: 'tui_goal_command_invalid' };
 }

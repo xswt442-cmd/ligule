@@ -599,6 +599,26 @@ export interface HostMethodMap {
     readonly params: { readonly sessionId: string; readonly parentRunId?: string; readonly subrunId: string; readonly runId?: string };
     readonly result: { readonly subrunId: string; readonly runId: string; readonly cancelRequested: boolean; readonly state: string };
   };
+  readonly 'goal.set': {
+    readonly params: { readonly sessionId: string; readonly objective: string; readonly maxGoalRounds?: number };
+    readonly result: Record<string, unknown>;
+  };
+  readonly 'goal.get': {
+    readonly params: { readonly sessionId: string };
+    readonly result: { readonly goal: Record<string, unknown> | null };
+  };
+  readonly 'goal.pause': {
+    readonly params: { readonly sessionId: string; readonly expectedRevision?: number };
+    readonly result: Record<string, unknown>;
+  };
+  readonly 'goal.resume': {
+    readonly params: { readonly sessionId: string; readonly expectedRevision?: number };
+    readonly result: Record<string, unknown>;
+  };
+  readonly 'goal.clear': {
+    readonly params: { readonly sessionId: string };
+    readonly result: { readonly cleared: boolean };
+  };
   readonly 'status.get': {
     readonly params: { readonly sessionId: string };
     readonly result: HostStatus;

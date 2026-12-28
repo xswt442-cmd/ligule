@@ -109,6 +109,7 @@ import { checkedImageReferences } from '../media.js';
 import { createSkillPlugin } from '../tools/skill.js';
 import { createSubagentPlugin } from '../tools/subagent.js';
 import { createTeamMessageBoard, createTeamTaskStore } from '../team/index.js';
+import { applyGoalEvaluation, createGoalStore, DEFAULT_MAX_GOAL_ROUNDS, evaluateGoalContinuation } from '../goal/index.js';
 import { createCustomToolsPlugin, discoverCustomTools } from '../tools/custom.js';
 import { mcpServerConfigs } from '../capability/mcp.js';
 import { createRunSteeringInbox } from '../kernel/run-steering.js';
@@ -467,6 +468,7 @@ export function createHost({
   const worktreeService = runtime.resolve(WORKTREE_SERVICE);
   const teamTaskStore = sqlite === undefined ? undefined : createTeamTaskStore(sqlite);
   const teamMessageBoard = sqlite === undefined ? undefined : createTeamMessageBoard(sqlite);
+  const goalStore = sqlite === undefined ? undefined : createGoalStore(sqlite);
   const lspOwnerId = randomUUID();
   const resolveHostProvider = (cfg: Parameters<typeof providerFromConfig>[0], gen?: HostGenerationOptions): HostProvider =>
     modelService.resolveProvider(cfg, gen as RuntimeGenerationOptions) as HostProvider;
@@ -2681,6 +2683,29 @@ export function createHost({
               return decision;
             },
           }),
+          ...(goalStore === undefined ? {} : {
+            evaluateGoalContinuation: async (goalContext) => {
+              const currentGoal = goalStore.getGoal(id);
+              if (currentGoal === null || currentGoal.phase !== 'active') return;
+              const evaluation = evaluateGoalContinuation({
+                goal: currentGoal,
+                aborted: goalContext.signal.aborted,
+                hasPendingSteer: goalContext.hasPendingSteer,
+                lastText: goalContext.lastText,
+              });
+              applyGoalEvaluation({
+                goalStore,
+                goal: currentGoal,
+                evaluation,
+                ...(durable === undefined ? {} : { durable }),
+                sessionDir: directory,
+              });
+              if (evaluation.action === 'continue') {
+                return { decision: 'continue' as const, context: evaluation.prompt };
+              }
+              return { decision: 'accept' as const };
+            },
+          }),
           onCompletionInvalidated: () => {
             structuredSubmitted = false;
             structured = undefined;
@@ -3742,6 +3767,47 @@ export function createHost({
             source: runOriginOf(undefined, 'human', mayRecordHumanRun(effectiveTrust, bridge)),
             logger,
           });
+        }
+        case 'goal.set': {
+          if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
+          const state = open(sessionId);
+          if (grant !== undefined) assertGrantSessionScope(grant, state);
+          const objective = requiredString(message.params.objective, 'objective');
+          const requestedRounds = typeof message.params.maxGoalRounds === 'number' ? message.params.maxGoalRounds : undefined;
+          const maxGoalRounds = grant !== undefined && requestedRounds !== undefined
+            ? Math.min(requestedRounds, DEFAULT_MAX_GOAL_ROUNDS)
+            : requestedRounds;
+          return goalStore.setGoal({
+            sessionId,
+            objective,
+            ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }),
+          });
+        }
+        case 'goal.get': {
+          if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
+          const state = open(sessionId);
+          if (grant !== undefined) assertGrantSessionScope(grant, state);
+          return { goal: goalStore.getGoal(sessionId) };
+        }
+        case 'goal.pause': {
+          if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
+          const state = open(sessionId);
+          if (grant !== undefined) assertGrantSessionScope(grant, state);
+          const expectedRevision = typeof message.params.expectedRevision === 'number' ? message.params.expectedRevision : undefined;
+          return goalStore.pauseGoal(sessionId, expectedRevision);
+        }
+        case 'goal.resume': {
+          if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
+          const state = open(sessionId);
+          if (grant !== undefined) assertGrantSessionScope(grant, state);
+          const expectedRevision = typeof message.params.expectedRevision === 'number' ? message.params.expectedRevision : undefined;
+          return goalStore.resumeGoal(sessionId, expectedRevision);
+        }
+        case 'goal.clear': {
+          if (goalStore === undefined) throw new KernelError('goal_storage_unavailable', { detail: 'SQLite storage is required for goals' });
+          const state = open(sessionId);
+          if (grant !== undefined) assertGrantSessionScope(grant, state);
+          return { cleared: goalStore.clearGoal(sessionId) };
         }
         case 'policy.set': {
           // 只修改会话级策略覆盖，不改写配置中的默认值。

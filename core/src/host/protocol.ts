@@ -688,6 +688,36 @@ export const METHODS = Object.freeze({
       sessionId: SESSION_ID, parentRunId: SESSION_ID, subrunId: SESSION_ID, runId: SESSION_ID,
     }, required: ['sessionId', 'parentRunId', 'subrunId', 'runId'] },
   },
+  'goal.set': {
+    description: 'Set or replace the persistent same-session autonomous goal with a bounded maxGoalRounds ceiling.',
+    parameters: { type: 'object', properties: {
+      sessionId: SESSION_ID,
+      objective: { type: 'string', minLength: 1, maxLength: 8192 },
+      maxGoalRounds: { type: 'integer', minimum: 1, maximum: 50 },
+    }, required: ['sessionId', 'objective'] },
+  },
+  'goal.get': {
+    description: 'Read the active or persisted goal state for this session.',
+    parameters: { type: 'object', properties: { sessionId: SESSION_ID }, required: ['sessionId'] },
+  },
+  'goal.pause': {
+    description: 'Pause autonomous continuation for this session goal.',
+    parameters: { type: 'object', properties: {
+      sessionId: SESSION_ID,
+      expectedRevision: { type: 'integer', minimum: 1 },
+    }, required: ['sessionId'] },
+  },
+  'goal.resume': {
+    description: 'Resume a paused or blocked session goal.',
+    parameters: { type: 'object', properties: {
+      sessionId: SESSION_ID,
+      expectedRevision: { type: 'integer', minimum: 1 },
+    }, required: ['sessionId'] },
+  },
+  'goal.clear': {
+    description: 'Delete the persisted goal for this session.',
+    parameters: { type: 'object', properties: { sessionId: SESSION_ID }, required: ['sessionId'] },
+  },
   'status.get': {
     description: 'Read the Host state for this session, including its live phase and model output budget when a run is active',
     parameters: { type: 'object', properties: { sessionId: SESSION_ID }, required: ['sessionId'] },
