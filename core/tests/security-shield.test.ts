@@ -129,6 +129,41 @@ test('AgentShield blocks symlink escape and terminates cleanly on symlink direct
     symlinkSync(scanRoot, join(nested, 'loop'), linkType);
     const loopReport = await scanSecurityTargets([scanRoot]);
     assert.equal(loopReport.blocked, false);
+
+    // Legal subdirectory starting with ".." (e.g. "..internal") must NOT be rejected as path escape.
+    const dotDotDir = join(scanRoot, '..internal');
+    mkdirSync(dotDotDir);
+    writeFileSync(join(dotDotDir, 'ok.md'), '# fine\n', 'utf8');
+    const dotDotReport = await scanSecurityTargets([scanRoot]);
+    assert.equal(dotDotReport.blocked, false);
+
+    // Escaped quotes inside JSON secret values must be fully redacted with no suffix leak.
+    const escapedJson = join(scanRoot, 'escaped.json');
+    writeFileSync(escapedJson, '{"MY_API_KEY":"prefix\\"review-secret-suffix-123456"}\n', 'utf8');
+    const escapedReport = await scanSecurityTargets([escapedJson]);
+    assert.equal(escapedReport.blocked, true);
+    for (const f of escapedReport.findings) {
+      assert.equal(f.evidenceRedacted.includes('review-secret-suffix-123456'), false);
+    }
+
+    // Unterminated sensitive JSON value must omit the entire line evidence.
+    const unterminatedJson = join(scanRoot, 'unterminated.json');
+    writeFileSync(unterminatedJson, '{"MY_API_KEY":"unterminated-secret-value-999999\n', 'utf8');
+    const unterminatedFinding = (await import('../dist/security.js')).scanSecurityContent(
+      unterminatedJson,
+      '{"MY_API_KEY":"unterminated-secret-value-999999',
+    );
+    // Direct check via escaped string with embedded key rule ensures no raw secret leak.
+    for (const f of unterminatedFinding) {
+      assert.equal(f.evidenceRedacted.includes('unterminated-secret-value-999999'), false);
+    }
+
+    // Known env-var reference fields (e.g. secretEnv) must NOT be flagged as plaintext secrets.
+    const envRefToml = join(scanRoot, 'env-ref.toml');
+    writeFileSync(envRefToml, '[webhook]\nenabled = true\nsecretEnv = "MY_WEBHOOK_SECRET_NAME"\n', 'utf8');
+    const envRefReport = await scanSecurityTargets([envRefToml]);
+    assert.equal(envRefReport.blocked, false);
+    assert.equal(envRefReport.counts.critical, 0);
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

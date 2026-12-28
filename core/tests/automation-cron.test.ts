@@ -103,7 +103,7 @@ test('durable cron wakes on fake clock, recovers across DB reopen, coalesces mis
       status: 'succeeded',
     });
 
-    scheduler1.close();
+    await scheduler1.close();
     durable1.close();
     db1.close();
     closers.length = 0;
@@ -157,11 +157,79 @@ test('durable cron wakes on fake clock, recovers across DB reopen, coalesces mis
         return { status: 'succeeded' };
       },
     });
-    closers.push(() => scheduler3.close());
+    closers.push(() => { void scheduler3.close(); });
     clock2.advanceTo(Date.UTC(2026, 0, 1, 12, 25, 0));
     await scheduler3.runDue();
     assert.equal(badCalled, false);
     assert.equal(getAutomation(db2, badAuto.id)?.lastStatus, 'failed');
+
+    // Phase 4: pre-claimed window ('dispatched') is marked 'unknown' on recovery and NEVER double-dispatched.
+    const crashAuto = addAutomation(db2, {
+      kind: 'cron',
+      name: 'crash-recovery',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-valid',
+      promptTemplate: 'should not double fire',
+      now: Date.UTC(2026, 0, 1, 12, 25, 0),
+    });
+    const crashWindow = crashAuto.nextRunAt!;
+    db2.prepare(
+      "INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at) VALUES (?, ?, NULL, NULL, 'dispatched', ?);",
+    ).run(`cron:${crashAuto.id}:${crashWindow}`, crashAuto.id, crashWindow);
+    let crashCalled = false;
+    const scheduler4 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: () => {},
+      onTrigger: ({ automation }) => {
+        if (automation.id === crashAuto.id) crashCalled = true;
+        return { status: 'succeeded' };
+      },
+    });
+    closers.push(() => { void scheduler4.close(); });
+    clock2.advanceTo(crashWindow);
+    await scheduler4.runDue();
+    assert.equal(crashCalled, false);
+    const recovered = db2.prepare(
+      'SELECT status FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
+    ).get(crashAuto.id, `cron:${crashAuto.id}:${crashWindow}`) as { status: string } | undefined;
+    assert.equal(recovered?.status, 'unknown');
+
+    // Phase 5: long callback advances nextRunAt past finishedAt, and close() waits for in-flight callback.
+    const longAuto = addAutomation(db2, {
+      kind: 'cron',
+      name: 'long-callback',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-valid',
+      promptTemplate: 'slow run',
+      now: Date.UTC(2026, 0, 1, 12, 30, 0),
+    });
+    let releaseLong!: () => void;
+    let longStarted = false;
+    let closeReturnedBeforeFinish = false;
+    const scheduler5 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: () => {},
+      onTrigger: async ({ automation }) => {
+        if (automation.id !== longAuto.id) return { status: 'succeeded' };
+        longStarted = true;
+        await new Promise<void>((resolve) => { releaseLong = resolve; });
+        clock2.advanceTo(Date.UTC(2026, 0, 1, 12, 46, 0));
+        return { status: 'succeeded' };
+      },
+    });
+    clock2.advanceTo(longAuto.nextRunAt!);
+    const runPromise = scheduler5.runDue();
+    while (!longStarted) await new Promise((resolve) => setTimeout(resolve, 5));
+    const closePromise = scheduler5.close().then(() => { closeReturnedBeforeFinish = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(closeReturnedBeforeFinish, false);
+    releaseLong();
+    await Promise.all([runPromise, closePromise]);
+    assert.equal(getAutomation(db2, longAuto.id)?.nextRunAt, Date.UTC(2026, 0, 1, 12, 50, 0));
   } finally {
     for (const close of closers.reverse()) {
       close();

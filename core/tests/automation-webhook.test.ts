@@ -138,7 +138,45 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
     });
     assert.equal(rCrossEndpoint.status, 401);
 
-    // 5. Duplicate eventId -> 200 deduplicated: true, still only 1 trigger
+    // 4d. Same eventId signed independently for wh-2 MUST execute separately (composite dedup key).
+    const sigWh2 = signWebhookPayload('super-secret-webhook-key', currentNow, body, auto2.id, 'evt-1');
+    const rWh2 = await fetch(`${webhook.url}/webhooks/${auto2.id}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': sigWh2,
+      },
+      body,
+    });
+    assert.equal(rWh2.status, 200);
+    const wh2Json = await rWh2.json() as { ok: boolean; deduplicated: boolean };
+    assert.equal(wh2Json.ok, true);
+    assert.equal(wh2Json.deduplicated, false);
+    assert.deepEqual(triggers, ['evt-1', 'evt-1']);
+
+    // 4e. Failed delivery duplicate returns HTTP 409 instead of misleading 200 OK.
+    const failedBody = JSON.stringify({ eventId: 'evt-failed-prior' });
+    db.prepare(
+      "INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at) VALUES (?, ?, NULL, NULL, 'failed', ?);",
+    ).run('evt-failed-prior', auto.id, currentNow);
+    const sigFailed = signWebhookPayload('super-secret-webhook-key', currentNow, failedBody, auto.id, 'evt-failed-prior');
+    const rFailedDup = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': sigFailed,
+      },
+      body: failedBody,
+    });
+    assert.equal(rFailedDup.status, 409);
+    const failedDupJson = await rFailedDup.json() as { ok: boolean; deduplicated: boolean; status: string };
+    assert.equal(failedDupJson.ok, false);
+    assert.equal(failedDupJson.deduplicated, true);
+    assert.equal(failedDupJson.status, 'failed');
+
+    // 5. Duplicate eventId -> 200 deduplicated: true, still only 2 triggers (1 for wh-1, 1 for wh-2)
     const rDup = await fetch(url, {
       method: 'POST',
       headers: {
@@ -151,7 +189,7 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
     assert.equal(rDup.status, 200);
     const dupJson = await rDup.json() as { ok: boolean; deduplicated: boolean };
     assert.equal(dupJson.deduplicated, true);
-    assert.deepEqual(triggers, ['evt-1']);
+    assert.deepEqual(triggers, ['evt-1', 'evt-1']);
 
     // 6. Revoked grant -> 403 fail-closed
     grantValid = false;
@@ -166,7 +204,7 @@ test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and
       body: body2,
     });
     assert.equal(rRevoked.status, 403);
-    assert.deepEqual(triggers, ['evt-1']);
+    assert.deepEqual(triggers, ['evt-1', 'evt-1']);
   } finally {
     await webhook.close();
     db.close();

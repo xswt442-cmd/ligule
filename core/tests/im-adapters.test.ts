@@ -120,6 +120,8 @@ test('Telegram answerCallbackQuery rejects ok:false and Feishu exchanges and cac
   let tokenExchanges = 0;
   let feishuSends = 0;
   const authHeaders: string[] = [];
+  const requestedUrls: string[] = [];
+  let failAuthOnce = false;
 
   const server = createServer((req, res) => {
     req.resume();
@@ -131,12 +133,19 @@ test('Telegram answerCallbackQuery rejects ok:false and Feishu exchanges and cac
       }
       if (req.url?.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
         tokenExchanges += 1;
+        if (failAuthOnce) {
+          failAuthOnce = false;
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 503 }));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ code: 0, tenant_access_token: `cached-tok-${tokenExchanges}`, expire: 3600 }));
         return;
       }
       if (req.url?.includes('/open-apis/im/v1/messages')) {
         feishuSends += 1;
+        requestedUrls.push(req.url);
         authHeaders.push(String(req.headers.authorization ?? ''));
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ code: 0, data: { message_id: `om_${feishuSends}` } }));
@@ -173,11 +182,41 @@ test('Telegram answerCallbackQuery rejects ok:false and Feishu exchanges and cac
       allowInsecureLoopback: true,
     });
     const r1 = await fsAdapter.sendMessage({ operationId: 'op-a', chatKey: 'oc_1', text: 'first' });
-    const r2 = await fsAdapter.sendMessage({ operationId: 'op-b', chatKey: 'oc_1', text: 'second' });
+    const r2 = await fsAdapter.sendMessage({ operationId: 'op-b', chatKey: 'oc_1', text: 'second', replyToMessageKey: 'om_orig' });
+    const r3 = await fsAdapter.sendCard({ operationId: 'op-c', chatKey: 'oc_1', replyToMessageKey: 'om_orig_card' }, { header: { title: { content: 'Reply' } } });
     assert.equal(r1.platformRef, 'om_1');
     assert.equal(r2.platformRef, 'om_2');
+    assert.equal(r3.platformRef, 'om_3');
     assert.equal(tokenExchanges, 1);
-    assert.deepEqual(authHeaders, ['Bearer cached-tok-1', 'Bearer cached-tok-1']);
+    assert.deepEqual(authHeaders, ['Bearer cached-tok-1', 'Bearer cached-tok-1', 'Bearer cached-tok-1']);
+    assert.ok(requestedUrls[1]?.includes('/messages/om_orig/reply'));
+    assert.ok(requestedUrls[2]?.includes('/messages/om_orig_card/reply'));
+
+    // Pre-send Feishu auth 503 clears uncertain receipt so retry with same operationId succeeds.
+    const authDir = mkdtempSync(join(tmpdir(), 'ligule-im-feishu-auth-'));
+    const authDb = openSqliteDatabase({ path: join(authDir, 'state.sqlite') });
+    applyMigrations(authDb, CORE_SCHEMA_MIGRATIONS);
+    try {
+      const freshFs = createFeishuAdapter({
+        appIdEnv: 'LIGULE_TEST_FS_APP_ID',
+        appSecretEnv: 'LIGULE_TEST_FS_APP_SECRET',
+        apiBaseUrl: baseUrl,
+        allowInsecureLoopback: true,
+      });
+      const authIm = createImService({ db: authDb });
+      authIm.registerAdapter(freshFs);
+      failAuthOnce = true;
+      await assert.rejects(
+        () => authIm.sendOutbound('feishu', { operationId: 'op-auth-retry', chatKey: 'oc_1', text: 'retryable' }),
+        (err: unknown) => (err as { code?: string }).code === 'im_feishu_auth_failed',
+      );
+      const retryReceipt = await authIm.sendOutbound('feishu', { operationId: 'op-auth-retry', chatKey: 'oc_1', text: 'retryable' });
+      assert.equal(retryReceipt.status, 'confirmed');
+      assert.equal(retryReceipt.reused, false);
+    } finally {
+      authDb.close();
+      rmSync(authDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   } finally {
     server.close();
     delete process.env.LIGULE_TEST_TG_TOK2;

@@ -222,7 +222,18 @@ test('requestNetworkBinaryTarget preserves non-UTF-8 binary media bytes and IM k
       /host_dispatch_boom/,
     );
     const row = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-fail-dispatch') as { dispatch_state: string } | undefined;
-    assert.equal(row?.dispatch_state, 'pending');
+    assert.equal(row?.dispatch_state, 'dispatch_failed');
+
+    // Cross-adapter operationId reuse must conflict instead of returning another adapter's confirmed receipt.
+    im.registerAdapter({ id: 'adapter-a', sendMessage: async () => ({ platformRef: 'ref-a' }) });
+    im.registerAdapter({ id: 'adapter-b', sendMessage: async () => ({ platformRef: 'ref-b' }) });
+    const recA = await im.sendOutbound('adapter-a', { operationId: 'shared-op', chatKey: 'c-1', text: 'hi' });
+    assert.equal(recA.status, 'confirmed');
+    assert.equal(recA.platformRef, 'ref-a');
+    await assert.rejects(
+      () => im.sendOutbound('adapter-b', { operationId: 'shared-op', chatKey: 'c-1', text: 'hi' }),
+      (err: unknown) => (err as { code?: string }).code === 'im_operation_conflict',
+    );
   } finally {
     mediaServer.close();
     db.close();
