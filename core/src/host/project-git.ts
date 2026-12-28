@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { constants, realpathSync } from 'node:fs';
-import { lstat, open as openFile } from 'node:fs/promises';
-import { resolveWithin } from '../capability/paths.js';
+import { lstat, open as openFile, readlink, realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { isWithin, resolveWithin } from '../capability/paths.js';
 import { KernelError } from '../kernel/error.js';
 import {
   effectiveGitConfigNames,
@@ -262,21 +263,37 @@ export async function readProjectWorkspaceDiff(projectRoot: string, boundary: st
     if (stagedResult.stdout.length > 0) appendPart(stagedResult.stdout.toString('utf8'));
     if (unstagedResult.stdout.length > 0) appendPart(unstagedResult.stdout.toString('utf8'));
   }
+  const realBoundary = await realpath(boundary);
   for (const entry of status.files) {
     if (!entry.untracked) continue;
-    const resolvedPath = await resolveWithin(boundary, entry.path, { cwd: root });
-    const info = await lstat(resolvedPath);
-    if (!info.isFile()) {
+    const rawEntryPath = resolve(root, entry.path);
+    if (!isWithin(realBoundary, rawEntryPath)) {
+      throw new KernelError('adversarial_review_diff_unavailable', { detail: `untracked entry escapes boundary: ${entry.path}` });
+    }
+    const rawInfo = await lstat(rawEntryPath);
+    if (rawInfo.isSymbolicLink()) {
+      const linkTarget = await readlink(rawEntryPath);
+      appendPart(`diff --git a/${entry.path} b/${entry.path}\nnew file mode 120000\n--- /dev/null\n+++ b/${entry.path}\n@@ -0,0 +1 @@\n+${linkTarget}\n`);
+      continue;
+    }
+    if (!rawInfo.isFile()) {
       throw new KernelError('adversarial_review_diff_unavailable', { detail: `untracked entry is not a regular file: ${entry.path}` });
     }
+    const resolvedPath = await resolveWithin(realBoundary, entry.path, { cwd: root });
     const remaining = MAX_DIFF_BYTES - totalBytes;
-    const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
+    const flags = constants.O_RDONLY
+      | (process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW ?? 0))
+      | (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
     const handle = await openFile(resolvedPath, flags);
     let fileBytes: Buffer;
     try {
       const fdInfo = await handle.stat();
-      if (!fdInfo.isFile()) {
-        throw new KernelError('adversarial_review_diff_unavailable', { detail: `untracked entry is not a regular file: ${entry.path}` });
+      const linkInfo = await lstat(resolvedPath);
+      const currentReal = await realpath(resolvedPath);
+      if (linkInfo.isSymbolicLink() || !fdInfo.isFile() || !linkInfo.isFile()
+        || !isWithin(realBoundary, currentReal) || currentReal !== resolvedPath
+        || fdInfo.dev !== linkInfo.dev || fdInfo.ino !== linkInfo.ino) {
+        throw new KernelError('adversarial_review_diff_unavailable', { detail: `untracked entry changed or is not a regular file: ${entry.path}` });
       }
       const buffer = Buffer.allocUnsafe(remaining + 1);
       const { bytesRead } = await handle.read(buffer, 0, remaining + 1, 0);

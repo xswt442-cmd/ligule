@@ -563,8 +563,8 @@ if (invalidLanguage) {
   printFailure('cli_grant_requires_mcp_server', t('--grant 只能与 mcp-server 一起使用', '--grant is only valid with mcp-server'));
 } else if (screenCaptureFlag && command !== undefined && !['run', 'resume', 'tui'].includes(command)) {
   printFailure('cli_screen_capture_flag_not_allowed', t('--allow-screen-capture 仅用于 run、resume 或 tui；MCP 截图须由可信界面明确创建授权。', '--allow-screen-capture is only valid for run, resume or tui; MCP screen capture requires a grant explicitly created in a trusted interface.'));
-} else if (fullAccessFlag && command !== 'run') {
-  printFailure('cli_full_access_flag_not_allowed', t('--allow-full-access 只能与 run 一起使用', '--allow-full-access is only valid with run'));
+} else if (fullAccessFlag && command !== 'run' && command !== 'review') {
+  printFailure('cli_full_access_flag_not_allowed', t('--allow-full-access 只能与 run 或 review 一起使用', '--allow-full-access is only valid with run or review'));
 } else if (operatorFlag && command !== 'mcp-server') {
   printFailure('cli_operator_requires_mcp_server', t('--operator 只能与 mcp-server 一起使用', '--operator is only valid with mcp-server'));
 } else if (command === '--version' || command === '-v') {
@@ -997,6 +997,8 @@ if (invalidLanguage) {
       const { config, extensions, layers } = await configSnapshot(reviewRoot);
       const diff = diffFile === undefined ? undefined : readFileSync(resolve(reviewRoot, diffFile), 'utf8');
       const storage = openHostRuntimeStorage();
+      const permission = fullAccessFlag ? await fullAccessPermission(config) : undefined;
+      let approvals: ReturnType<typeof terminalApprovals> | undefined;
       const hostInstance = createHost({
         config,
         configLayers: layers,
@@ -1004,11 +1006,20 @@ if (invalidLanguage) {
         provider: hostProviderFromConfig(config),
         sqlite: storage.sqlite,
         durable: storage.durable,
+        ...(permission === undefined ? {} : { permission }),
         ...resolveMode(config, reviewRoot),
       });
       const connection: Pick<Connection, 'notify' | 'request'> = {
         notify: () => {},
-        request: async (method) => { throw new KernelError('protocol_method_unknown', { detail: method }); },
+        request: async (method, params) => {
+          if (method !== 'approval.request') throw new KernelError('protocol_method_unknown', { detail: method });
+          approvals ??= terminalApprovals();
+          const fields = isRecord(params) ? params : {};
+          const described = typeof fields.command === 'string' ? fields.command : JSON.stringify(fields.args);
+          const tool = typeof fields.tool === 'string' ? fields.tool : 'tool';
+          const answer = await approvals.ask(t(`允许 ${tool} ${described}？[y/N] `, `Allow ${tool} ${described}? [y/N] `));
+          return { decision: String(answer).trim().toLowerCase() === 'y' ? 'allow' : 'deny' };
+        },
       };
       try {
         let sessionId = requestedSessionId;
@@ -1053,6 +1064,7 @@ if (invalidLanguage) {
           }
         }
       } finally {
+        approvals?.close();
         await hostInstance.release();
         storage.close();
       }

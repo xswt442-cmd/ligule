@@ -180,6 +180,7 @@ export interface LoopRunOptions {
   readonly user?: Record<string, unknown>;
   readonly prepareRequest?: (context: ExtensionRequestPreparationInput) => Promise<ExtensionRequestPreparationResult | void>;
   readonly completeRun?: (context: LoopCompletionCheck) => Promise<ExtensionCompletionDecision | void>;
+  readonly onGoalPermissionDenied?: (code: string) => void;
   readonly evaluateGoalContinuation?: (context: {
     readonly signal: AbortSignal;
     readonly hasPendingSteer: boolean;
@@ -1183,6 +1184,9 @@ export function createLoop({
                   await answerRemaining(restOf(groups, groupIndex), 'a steering input arrived before this tool group started');
                   await runOptions.steering.applyPending();
                   steerConsumedInRound = true;
+                  completionContext = '';
+                  runOptions.onCompletionInvalidated?.();
+                  runOptions.resumeSubruns?.();
                   continue runLoop;
                 }
                 execution = await started.value;
@@ -1217,6 +1221,7 @@ export function createLoop({
               // Kernel 内部故障和意外异常会中止本轮并向上抛出。
               if (outcome.status === 'rejected' && outcome.reason instanceof KernelError && isPermissionDenialCode(outcome.reason.code)) {
                 hadPermissionDenial = true;
+                runOptions.onGoalPermissionDenied?.(outcome.reason.code);
               }
               if (outcome.status === 'rejected' && (!(outcome.reason instanceof KernelError) || outcome.reason instanceof KernelRuntimeError)) {
                 await answerRemaining([...group.calls.slice(started), ...restOf(groups, groupIndex + 1)], 'the run failed before this call started');
