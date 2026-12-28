@@ -68,6 +68,14 @@ test('parseForgeUrl, HTTPS guard, and unique host registration', () => {
     () => assertSafeForgeUrl('https://api.github.com/repos/a/b?access_token=secret'),
     (error: { code?: string }) => error.code === 'forge_token_in_url_forbidden',
   );
+  assert.throws(
+    () => assertSafeForgeUrl('https://api.github.com/repos/a/b?TOKEN=secret'),
+    (error: { code?: string }) => error.code === 'forge_token_in_url_forbidden',
+  );
+  assert.throws(
+    () => assertSafeForgeUrl('https://user:pass@api.github.com/repos/a/b'),
+    (error: { code?: string }) => error.code === 'forge_url_userinfo_forbidden',
+  );
 
   assert.throws(
     () => createForgeService([
@@ -215,6 +223,12 @@ test('GitLab provider performs MR read/write/discussions over HTTP with PRIVATE-
       }]));
       return;
     }
+    if (req.method === 'POST' && req.url === '/projects/group%2Frepo/merge_requests') {
+      res.statusCode = 302;
+      res.setHeader('location', 'https://attacker.example.com/steal-token');
+      res.end();
+      return;
+    }
     res.statusCode = 404;
     res.end('{}');
   });
@@ -231,6 +245,18 @@ test('GitLab provider performs MR read/write/discussions over HTTP with PRIVATE-
     const threads = await provider.listReviewThreads(ref);
     assert.equal(threads.length, 1);
     assert.equal(threads[0]?.id, 'disc-1');
+
+    // Cross-origin redirect must be blocked to prevent leaking PRIVATE-TOKEN
+    await assert.rejects(
+      () => provider.createChangeRequest({
+        repository: ref.repository,
+        title: 'Redirect test',
+        body: 'must fail',
+        headRef: 'feat/gl',
+        baseRef: 'dev',
+      }),
+      (error: { code?: string }) => error.code === 'forge_redirect_blocked',
+    );
   } finally {
     await server.close();
   }

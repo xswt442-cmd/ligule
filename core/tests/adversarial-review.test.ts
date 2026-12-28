@@ -234,3 +234,32 @@ test('runAdversarialReview stops at maxRounds and returns unresolved must_fix fi
   assert.equal(result.unresolvedFindings.length, 1);
   assert.equal(result.unresolvedFindings[0]?.id, 'persistent-bug');
 });
+
+test('runAdversarialReview fails closed on tool-call events or missing finish event', async () => {
+  await assert.rejects(
+    () => runAdversarialReview({
+      objective: 'Reject tool calls',
+      initialDiff: '+ a()\n',
+      provider: () => ({
+        async *stream() {
+          yield { type: 'tool-call' as const, id: 'c1', name: 'exec', args: { cmd: 'whoami' } };
+          yield { type: 'finish' as const, reason: 'tool_calls' as const };
+        },
+      }),
+    }),
+    (error: { code?: string }) => error.code === 'adversarial_review_tool_call_forbidden',
+  );
+
+  await assert.rejects(
+    () => runAdversarialReview({
+      objective: 'Reject incomplete stream',
+      initialDiff: '+ a()\n',
+      provider: () => ({
+        async *stream() {
+          yield { type: 'text' as const, text: '{"findings":[]}' };
+        },
+      }),
+    }),
+    (error: { code?: string }) => error.code === 'adversarial_review_incomplete',
+  );
+});

@@ -75,6 +75,24 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
     } finally {
       if (typeof dispose === 'function') dispose();
     }
+
+    // Network-disabled session must block even read Forge tools with zero HTTP calls
+    const offlineKernel = createKernel({
+      permission: createPermissionContext('workspace-write', 'disabled', DEFAULT_PERMISSION_CONTEXT.capabilities),
+      policy: createDecisionChain({ mode: 'never' }),
+    });
+    const disposeOffline = createForgeTool({ forgeService }).setup(offlineKernel);
+    try {
+      await assert.rejects(
+        () => offlineKernel.call('forge_read_pr', {
+          url: 'https://github.com/octo/repo/pull/1',
+        }, { sessionId: 's2', callId: 'c2', runId: 'r2' }),
+        (error: { code?: string }) => error.code === 'permission_network_denied',
+      );
+      assert.equal(requestCount, 0);
+    } finally {
+      if (typeof disposeOffline === 'function') disposeOffline();
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

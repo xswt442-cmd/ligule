@@ -93,15 +93,20 @@ test('evaluateGoalContinuation and applyGoalEvaluation schedule durable rounds a
     goal = applyGoalEvaluation({ goalStore: store, goal, evaluation: eval2, durable }).goal;
     assert.equal(goal.roundsStarted, 2);
 
-    // Round 3 hits max_rounds_reached -> blocked
+    // Round 3 hits max-rounds-reached -> blocked
     const eval3 = evaluateGoalContinuation({ goal, lastText: 'still going' });
     assert.equal(eval3.action, 'block');
     if (eval3.action === 'block') {
-      assert.equal(eval3.blockedCode, 'max_rounds_reached');
+      assert.equal(eval3.blockedCode, 'max-rounds-reached');
     }
     goal = applyGoalEvaluation({ goalStore: store, goal, evaluation: eval3, durable }).goal;
     assert.equal(goal.phase, 'blocked');
-    assert.equal(goal.blockedCode, 'max_rounds_reached');
+    assert.equal(goal.blockedCode, 'max-rounds-reached');
+
+    // Replacing a goal mints a fresh ID so DurableEngine requestIds never collide
+    const replaced = store.setGoal({ sessionId: 's2', objective: 'brand new objective', maxGoalRounds: 3 });
+    assert.notEqual(replaced.id, goal.id);
+    assert.equal(replaced.roundsStarted, 0);
 
     // Pending steer pauses autonomous continuation
     const steerGoal = store.setGoal({ sessionId: 's3', objective: 'task with steer', maxGoalRounds: 5 });

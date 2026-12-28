@@ -9,7 +9,6 @@ import { createConfig } from '../dist/kernel/config.js';
 import { createDecisionChain } from '../dist/kernel/policy.js';
 import { createPermissionContext, DEFAULT_PERMISSION_CONTEXT } from '../dist/kernel/permission.js';
 import { createKernel } from '../dist/kernel/kernel.js';
-import { createLoop } from '../dist/kernel/loop.js';
 import { createPromptAssembly } from '../dist/kernel/prompt.js';
 import { createSessionLog } from '../dist/session/session.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
@@ -129,6 +128,14 @@ test('WORKTREE_SERVICE is registered in default runtime services', () => {
   }
 });
 
+test('createWorktreeService fails closed without SQLite storage', () => {
+  const service = createWorktreeService();
+  assert.throws(
+    () => service.listWorktrees(),
+    (error: { code?: string }) => error.code === 'worktree_storage_unavailable',
+  );
+});
+
 test('subagent_start with worktree: true isolates child writes in its own branch and worktree', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'ligule-subagent-wt-'));
   const sessionDir = join(tempRoot, 'sessions');
@@ -224,9 +231,6 @@ test('subagent_start with worktree: true isolates child writes in its own branch
 
       assert.equal(readFileSync(join(repoRoot, 'shared.txt'), 'utf8'), 'base content\n');
       assert.equal(readFileSync(join(ref.worktreePath!, 'shared.txt'), 'utf8'), 'written inside worktree\n');
-
-      // Ensure loop import stays used if needed by runtime contract
-      assert.equal(typeof createLoop, 'function');
     } finally {
       disposeSubagents();
       disposeWrite();
