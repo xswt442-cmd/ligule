@@ -702,6 +702,18 @@ export function createControl(host: Host, projectRoot: string, options: ControlO
     return { requestId, sessionId, operationId: found.operationId, type, answered: checked.length, source, resolved: true };
   }
 
+  function cancelInteraction(sessionId: string, requestId: string, reasonCode = 'control_interaction_cancelled'): boolean {
+    const interaction = interactions.get(requestId);
+    if (interaction === undefined || interaction.sessionId !== sessionId) return false;
+    interactions.delete(requestId);
+    const found = operations.get(interaction.operationId);
+    if (found !== undefined) {
+      publish(found, 'interaction.cancelled', { requestId, interactionType: interaction.type, code: reasonCode });
+    }
+    interaction.reject(new KernelError(reasonCode));
+    return true;
+  }
+
   async function configure(sessionId: string, changes?: McpSessionChanges) {
     ready();
     owned(sessionId);
@@ -873,6 +885,7 @@ export function createControl(host: Host, projectRoot: string, options: ControlO
     close: (sessionId: string) => closeSession(sessionId),
     configure,
     replyInteraction,
+    cancelInteraction,
     send,
     async list(root: string, limit: number) {
       ready();

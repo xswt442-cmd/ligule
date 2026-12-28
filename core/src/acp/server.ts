@@ -248,7 +248,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
                 if (interactionType === 'approval') {
                   control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision: 'deny' });
                 } else {
-                  control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'question', answers: [] });
+                  control.cancelInteraction(event.sessionId, requestId, 'acp_question_rejected');
                 }
                 return;
               }
@@ -264,6 +264,9 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
                 });
               }
             } catch (error) {
+              if (interactionType === 'question') {
+                control.cancelInteraction(event.sessionId, requestId, controlErrorCode(error));
+              }
               errorOutput.write(`acp_interaction_reply_failed: ${controlErrorCode(error)}\n`);
             }
           }, () => {
@@ -271,7 +274,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
               if (interactionType === 'approval') {
                 control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision: 'deny' });
               } else {
-                control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'question', answers: [] });
+                control.cancelInteraction(event.sessionId, requestId, 'acp_question_rejected');
               }
             } catch (error) {
               errorOutput.write(`acp_interaction_deny_failed: ${controlErrorCode(error)}\n`);
@@ -286,7 +289,9 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
   let grantWatch: NodeJS.Timeout | undefined;
   if (agentControl !== undefined) {
     const checkGrant = () => {
+      if (closed) return;
       grantWatch = setTimeout(() => {
+        if (closed) return;
         void agentControl.validate().then(checkGrant, async (error: unknown) => {
           grantWatch = undefined;
           try { await control.invalidate(controlErrorCode(error)); }
