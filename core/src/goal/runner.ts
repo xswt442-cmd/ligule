@@ -80,6 +80,11 @@ export interface ApplyGoalEvaluationInput {
   readonly evaluation: GoalEvaluation;
   readonly durable?: DurableEngine;
   readonly sessionDir?: string;
+  readonly previousRound?: {
+    readonly taskId: string;
+    readonly outcome: 'completed' | 'aborted' | 'failed';
+    readonly detail?: string;
+  };
 }
 
 export interface ApplyGoalEvaluationResult {
@@ -88,63 +93,79 @@ export interface ApplyGoalEvaluationResult {
 }
 
 export function applyGoalEvaluation(input: ApplyGoalEvaluationInput): ApplyGoalEvaluationResult {
-  const { goalStore, goal, evaluation, durable, sessionDir } = input;
-  switch (evaluation.action) {
-    case 'none':
-      return { goal };
-    case 'pause':
-      return {
-        goal: goalStore.updateGoal({
-          id: goal.id,
-          sessionId: goal.sessionId,
-          expectedRevision: goal.revision,
-          phase: 'paused',
-        }),
-      };
-    case 'block':
-      return {
-        goal: goalStore.updateGoal({
-          id: goal.id,
-          sessionId: goal.sessionId,
-          expectedRevision: goal.revision,
-          phase: 'blocked',
-          blockedCode: evaluation.blockedCode,
-          blockedMessage: evaluation.blockedMessage,
-        }),
-      };
-    case 'complete':
-      return {
-        goal: goalStore.updateGoal({
-          id: goal.id,
-          sessionId: goal.sessionId,
-          expectedRevision: goal.revision,
-          phase: 'complete',
-        }),
-      };
-    case 'continue': {
-      const updated = goalStore.incrementRound(goal.id, goal.sessionId, goal.revision);
-      let durableTaskId: string | undefined;
-      if (durable !== undefined) {
-        const submitted = durable.submit({
-          requestId: `goal:${goal.id}:round:${updated.roundsStarted}`,
-          sessionId: goal.sessionId,
-          kind: 'goal_round',
-          phase: 'scheduled',
-          sideEffectClass: 'idempotent',
-          checkpoint: {
-            goalId: goal.id,
-            round: updated.roundsStarted,
-            maxGoalRounds: updated.maxGoalRounds,
-            objective: goal.objective,
-          },
-          ...(sessionDir === undefined ? {} : { sessionDir }),
-        });
-        durableTaskId = submitted.taskId;
-        durable.start(submitted.taskId);
+  const { goalStore, goal, evaluation, durable, sessionDir, previousRound } = input;
+  const runMutation = (): ApplyGoalEvaluationResult => {
+    let result: ApplyGoalEvaluationResult;
+    switch (evaluation.action) {
+      case 'none':
+        result = { goal };
+        break;
+      case 'pause':
+        result = {
+          goal: goalStore.updateGoal({
+            id: goal.id,
+            sessionId: goal.sessionId,
+            expectedRevision: goal.revision,
+            phase: 'paused',
+          }),
+        };
+        break;
+      case 'block':
+        result = {
+          goal: goalStore.updateGoal({
+            id: goal.id,
+            sessionId: goal.sessionId,
+            expectedRevision: goal.revision,
+            phase: 'blocked',
+            blockedCode: evaluation.blockedCode,
+            blockedMessage: evaluation.blockedMessage,
+          }),
+        };
+        break;
+      case 'complete':
+        result = {
+          goal: goalStore.updateGoal({
+            id: goal.id,
+            sessionId: goal.sessionId,
+            expectedRevision: goal.revision,
+            phase: 'complete',
+          }),
+        };
+        break;
+      case 'continue': {
+        const updated = goalStore.incrementRound(goal.id, goal.sessionId, goal.revision);
+        let durableTaskId: string | undefined;
+        if (durable !== undefined) {
+          const submitted = durable.submit({
+            requestId: `goal:${goal.id}:round:${updated.roundsStarted}`,
+            sessionId: goal.sessionId,
+            kind: 'goal_round',
+            phase: 'scheduled',
+            sideEffectClass: 'idempotent',
+            checkpoint: {
+              goalId: goal.id,
+              round: updated.roundsStarted,
+              maxGoalRounds: updated.maxGoalRounds,
+              objective: goal.objective,
+            },
+            ...(sessionDir === undefined ? {} : { sessionDir }),
+          });
+          durableTaskId = submitted.taskId;
+          durable.start(submitted.taskId);
+        }
+        result = { goal: updated, ...(durableTaskId === undefined ? {} : { durableTaskId }) };
+        break;
       }
-      return { goal: updated, ...(durableTaskId === undefined ? {} : { durableTaskId }) };
     }
+    if (previousRound !== undefined) {
+      settleGoalRoundTask(durable, previousRound.taskId, previousRound.outcome, previousRound.detail);
+    }
+    return result;
+  };
+  if (durable !== undefined) {
+    return durable.store.db.transaction(() => runMutation());
   }
+  return runMutation();
 }
 
 export function settleGoalRoundTask(

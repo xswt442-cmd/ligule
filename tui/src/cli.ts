@@ -376,39 +376,88 @@ function printNotification(message: Record<string, unknown>): void {
 function terminalApprovals(): { ask(question: string): Promise<string | undefined>; close(): void } {
   const reader = createInterface({ input: process.stdin, output: process.stderr });
   const queued: string[] = [];
+  const waiters: Array<(line: string | undefined) => void> = [];
   let ended = false;
-  let waiter: ((line: string | undefined) => void) | undefined;
-  const answer = (line: string | undefined): void => {
-    if (waiter === undefined) {
-      if (line !== undefined) queued.push(line);
-      return;
-    }
-    const settle = waiter;
-    waiter = undefined;
-    settle(line);
-  };
-  reader.on('line', (line: string) => answer(line));
+  let askChain: Promise<void> = Promise.resolve();
+  reader.on('line', (line: string) => {
+    const waiter = waiters.shift();
+    if (waiter !== undefined) waiter(line);
+    else queued.push(line);
+  });
   reader.on('close', () => {
     ended = true;
-    answer(undefined);
+    while (waiters.length > 0) {
+      waiters.shift()!(undefined);
+    }
   });
   return {
     // 返回 undefined 表示用户未作答，调用方会按拒绝处理。
-    async ask(question: string): Promise<string | undefined> {
-      process.stderr.write(question);
-      let line: string | undefined;
-      if (queued.length > 0) line = queued.shift();
-      else if (ended) line = undefined;
-      else line = await new Promise<string | undefined>((resolve) => {
-        waiter = resolve;
-      });
-      // 终端会回显用户输入的换行；管道输入不会回显，因此需要在这里补一个换行。
-      if (!process.stdin.isTTY) process.stderr.write(`${line ?? ''}\n`);
-      return line;
+    ask(question: string): Promise<string | undefined> {
+      const run = async (): Promise<string | undefined> => {
+        process.stderr.write(question);
+        let line: string | undefined;
+        if (queued.length > 0) line = queued.shift();
+        else if (ended) line = undefined;
+        else line = await new Promise<string | undefined>((resolve) => {
+          waiters.push(resolve);
+        });
+        // 终端会回显用户输入的换行；管道输入不会回显，因此需要在这里补一个换行。
+        if (!process.stdin.isTTY) process.stderr.write(`${line ?? ''}\n`);
+        return line;
+      };
+      const result = askChain.then(run, run);
+      askChain = result.then(() => undefined, () => undefined);
+      return result;
     },
     close() {
       reader.close();
     },
+  };
+}
+
+function createApprovalRequestHandler(
+  getHost: () => ReturnType<typeof createHost>,
+  getConnection: () => Pick<Connection, 'notify' | 'request'>,
+  getApprovals: () => ReturnType<typeof terminalApprovals>,
+): Connection['request'] {
+  let chain: Promise<void> = Promise.resolve();
+  return async (method, params) => {
+    if (method !== 'approval.request') throw new KernelError('protocol_method_unknown', { detail: method });
+    const run = async (): Promise<Record<string, unknown>> => {
+      const approvals = getApprovals();
+      const activeHost = getHost();
+      const connection = getConnection();
+      const fields = isRecord(params) ? params : {};
+      const described = typeof fields.command === 'string' ? fields.command : JSON.stringify(fields.args);
+      // 同时展示命令使用的语法和可执行文件，帮助用户判断命令会如何运行。
+      const backend = typeof fields.shell !== 'string' ? '' : ` (${fields.shell}: ${typeof fields.executable === 'string' ? fields.executable : ''})`;
+      const tool = typeof fields.tool === 'string' ? fields.tool : 'tool';
+      const size = typeof fields.contentBytes === 'number' && typeof fields.contentSha256 === 'string'
+        ? ` · ${fields.contentBytes} bytes · SHA-256 ${fields.contentSha256}`
+        : typeof fields.argumentBytes === 'number' && typeof fields.argumentSha256 === 'string'
+          ? ` · arguments ${fields.argumentBytes} bytes · SHA-256 ${fields.argumentSha256}`
+          : '';
+      let answer = await approvals.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N；d 查看完整内容] `, `Allow ${tool} ${described}${backend}${size}? [y/N; d to view full details] `));
+      while (String(answer).trim().toLowerCase() === 'd') {
+        const detailsRef = typeof fields.detailsRef === 'string' ? fields.detailsRef : '';
+        try {
+          const details = await activeHost.handle({ method: 'approval.details', params: { sessionId: fields.sessionId, requestId: detailsRef } }, connection);
+          if (isRecord(details) && isRecord(details.args)) process.stderr.write(`${JSON.stringify(details.args, null, 2)}\n`);
+          else process.stderr.write(t('无法读取待审批内容。\n', 'Pending details are unavailable.\n'));
+        } catch (error) {
+          const code = error instanceof KernelError ? error.code : 'approval_details_failed';
+          process.stderr.write(`${t('无法读取待审批内容：', 'Could not read pending details: ')}${code}\n`);
+        }
+        answer = await approvals.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N] `, `Allow ${tool} ${described}${backend}${size}? [y/N] `));
+      }
+      if (answer === undefined) {
+        return { decision: 'unavailable', code: 'ask_unavailable', reason: 'terminal input closed before a decision' };
+      }
+      return { decision: /^y(es)?$/i.test(answer.trim()) ? 'allow' : 'deny' };
+    };
+    const result = chain.then(run, run);
+    chain = result.then(() => undefined, () => undefined);
+    return result;
   };
 }
 
@@ -434,36 +483,7 @@ async function runOneRound(
   const connection: Pick<Connection, 'notify' | 'request'> = {
     notify: machineRunOutput ? () => {} : printNotification,
     // 该终端输入通道只处理允许或拒绝审批。普通命令行没有可回答模型提问的交互界面。
-    request: async (method, params) => {
-      if (method !== 'approval.request') throw new KernelError('protocol_method_unknown', { detail: method });
-      const fields = isRecord(params) ? params : {};
-      const described = typeof fields.command === 'string' ? fields.command : JSON.stringify(fields.args);
-      // 同时展示命令使用的语法和可执行文件，帮助用户判断命令会如何运行。
-      const backend = typeof fields.shell !== 'string' ? '' : ` (${fields.shell}: ${typeof fields.executable === 'string' ? fields.executable : ''})`;
-      const tool = typeof fields.tool === 'string' ? fields.tool : 'tool';
-      const size = typeof fields.contentBytes === 'number' && typeof fields.contentSha256 === 'string'
-        ? ` · ${fields.contentBytes} bytes · SHA-256 ${fields.contentSha256}`
-        : typeof fields.argumentBytes === 'number' && typeof fields.argumentSha256 === 'string'
-          ? ` · arguments ${fields.argumentBytes} bytes · SHA-256 ${fields.argumentSha256}`
-          : '';
-      let answer = await approvals!.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N；d 查看完整内容] `, `Allow ${tool} ${described}${backend}${size}? [y/N; d to view full details] `));
-      while (String(answer).trim().toLowerCase() === 'd') {
-        const detailsRef = typeof fields.detailsRef === 'string' ? fields.detailsRef : '';
-        try {
-          const details = await activeHost.handle({ method: 'approval.details', params: { sessionId: fields.sessionId, requestId: detailsRef } }, connection);
-          if (isRecord(details) && isRecord(details.args)) process.stderr.write(`${JSON.stringify(details.args, null, 2)}\n`);
-          else process.stderr.write(t('无法读取待审批内容。\n', 'Pending details are unavailable.\n'));
-        } catch (error) {
-          const code = error instanceof KernelError ? error.code : 'approval_details_failed';
-          process.stderr.write(`${t('无法读取待审批内容：', 'Could not read pending details: ')}${code}\n`);
-        }
-        answer = await approvals!.ask(t(`允许 ${tool} ${described}${backend}${size}？[y/N] `, `Allow ${tool} ${described}${backend}${size}? [y/N] `));
-      }
-      if (answer === undefined) {
-        return { decision: 'unavailable', code: 'ask_unavailable', reason: 'terminal input closed before a decision' };
-      }
-      return { decision: /^y(es)?$/i.test(answer.trim()) ? 'allow' : 'deny' };
-    },
+    request: createApprovalRequestHandler(() => activeHost, () => connection, () => approvals!),
   };
     // 指定会话编号时只能恢复已有记录；记录不存在就返回错误，不创建空会话。
     // `--mode` 有值时传给 Host；否则由 Host 从记录恢复模式并校验其摘要。
@@ -1006,20 +1026,20 @@ if (invalidLanguage) {
         provider: hostProviderFromConfig(config),
         sqlite: storage.sqlite,
         durable: storage.durable,
+        permissionControl: fullAccessFlag,
         ...(permission === undefined ? {} : { permission }),
         ...resolveMode(config, reviewRoot),
       });
       const connection: Pick<Connection, 'notify' | 'request'> = {
         notify: () => {},
-        request: async (method, params) => {
-          if (method !== 'approval.request') throw new KernelError('protocol_method_unknown', { detail: method });
-          approvals ??= terminalApprovals();
-          const fields = isRecord(params) ? params : {};
-          const described = typeof fields.command === 'string' ? fields.command : JSON.stringify(fields.args);
-          const tool = typeof fields.tool === 'string' ? fields.tool : 'tool';
-          const answer = await approvals.ask(t(`允许 ${tool} ${described}？[y/N] `, `Allow ${tool} ${described}? [y/N] `));
-          return { decision: String(answer).trim().toLowerCase() === 'y' ? 'allow' : 'deny' };
-        },
+        request: createApprovalRequestHandler(
+          () => hostInstance,
+          () => connection,
+          () => {
+            approvals ??= terminalApprovals();
+            return approvals;
+          },
+        ),
       };
       try {
         let sessionId = requestedSessionId;
@@ -1031,6 +1051,18 @@ if (invalidLanguage) {
             method: 'session.open',
             params: { sessionId, ...(modeFlag === undefined ? {} : { mode: modeFlag }) },
           }, connection);
+          if (fullAccessFlag) {
+            await hostInstance.handle({
+              method: 'permission.set',
+              params: {
+                sessionId,
+                permissionProfile: 'full-access',
+                permissionNetwork: 'unrestricted',
+                confirmFullAccess: true,
+                confirmNetwork: true,
+              },
+            }, connection);
+          }
         }
         const result = await hostInstance.handle({
           method: 'review.adversarial',
@@ -1814,8 +1846,8 @@ if (invalidLanguage) {
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
-  console.log(t('run --allow-full-access：本次 run 明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
-    'run --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
+  console.log(t('run/review --allow-full-access：本次运行明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
+    'run/review --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
   console.log(t('选项：--config <key.path=value>（可重复）、--mode <name>、--project <绝对目录>、--grant <ID>、--operator、--daemon、--detach、--json、--lang <zh|en|auto>', 'Options: --config <key.path=value> (repeatable), --mode <name>, --project <absolute-directory>, --grant <ID>, --operator, --daemon, --detach, --json, --lang <zh|en|auto>'));
   console.log(t('--json 与 run 一起使用时输出机器可读终态，不包含回答正文；失败以非零状态退出。', '--json with run prints a machine-readable terminal result without response text; failures exit non-zero.'));
   console.log(t('run、tui 和 host 从配置读取 model.api、model.baseURL 与 model.model；密钥由 model.apiKeyEnv 指定，未设置时读取 LIGULE_API_KEY。', 'run, tui and host read model.api, model.baseURL and model.model from config; the key uses model.apiKeyEnv, or LIGULE_API_KEY when unset.'));

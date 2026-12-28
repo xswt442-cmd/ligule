@@ -6,8 +6,10 @@ import { join } from 'node:path';
 import { createDurableEngine } from '../dist/durable/engine.js';
 import { applyGoalEvaluation, createGoalStore, evaluateGoalContinuation } from '../dist/goal/index.js';
 import { createKernel } from '../dist/kernel/kernel.js';
+import { KernelError } from '../dist/kernel/error.js';
 import { createLoop } from '../dist/kernel/loop.js';
 import { createPromptAssembly } from '../dist/kernel/prompt.js';
+import { createTaskBudget } from '../dist/kernel/task-budget.js';
 import { createSessionLog } from '../dist/session/session.js';
 import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
 import { openSqliteDatabase } from '../dist/storage/sqlite.js';
@@ -202,5 +204,153 @@ test('Host goal.* RPCs manage session goal lifecycle and goal_complete tool term
   } finally {
     durable.close();
     db.close();
+  }
+});
+
+test('loop marks budgetExceeded on task_model_budget_exhausted and binds permission denial to dispatched goalId', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'ligule-goal-budget-denial-'));
+  const sessionDir = join(tempRoot, 'sessions');
+  mkdirSync(sessionDir, { recursive: true });
+  const db = openSqliteDatabase({ path: ':memory:' });
+  try {
+    applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const goalStore = createGoalStore(db);
+
+    // 1. Model call budget exhaustion must report budgetExceeded: true -> blocked / budget-exceeded
+    const budgetSessionId = 'goal-budget-session';
+    goalStore.setGoal({ sessionId: budgetSessionId, objective: 'finish within budget', maxGoalRounds: 5 });
+    const budgetSession = createSessionLog({ directory: sessionDir, id: budgetSessionId });
+    const budget = createTaskBudget({ maxModelCalls: 1, timeoutMs: 30_000, requestTimeoutMs: 10_000 });
+    const budgetKernel = createKernel();
+    budgetKernel.register({
+      name: 'noop_step',
+      description: 'no-op step',
+      access: 'read',
+      parameters: { type: 'object', properties: {} },
+      async run() { return { ok: true }; },
+    });
+    let step = 0;
+    const budgetProvider = {
+      name: 'test-budget',
+      model: 'test-model',
+      async *stream() {
+        budget.consumeModelCall();
+        step += 1;
+        if (step === 1) {
+          yield { type: 'tool-call' as const, id: 'call-1', name: 'noop_step', args: {} };
+          yield { type: 'finish' as const, reason: 'tool_calls' as const };
+          return;
+        }
+        yield { type: 'text' as const, text: 'should not reach' };
+        yield { type: 'finish' as const, reason: 'stop' as const };
+      },
+    };
+    const budgetLoop = createLoop({
+      kernel: budgetKernel,
+      provider: budgetProvider,
+      prompt: createPromptAssembly({ static: 'budget test' }),
+      session: budgetSession,
+      sessionId: budgetSessionId,
+    });
+    let interruptedBudgetFlag: boolean | undefined;
+    try {
+      await assert.rejects(
+        () => budgetLoop.run('run until budget exhausted', {
+          task: budget,
+          onGoalInterrupted: ({ budgetExceeded, aborted }) => {
+            interruptedBudgetFlag = budgetExceeded;
+            const current = goalStore.getGoal(budgetSessionId);
+            if (current === null || current.phase !== 'active') return;
+            const evaluation = evaluateGoalContinuation({
+              goal: current,
+              aborted: aborted && !budgetExceeded,
+              budgetExceeded,
+            });
+            applyGoalEvaluation({ goalStore, goal: current, evaluation });
+          },
+        }),
+        (error: { code?: string }) => error.code === 'task_model_budget_exhausted',
+      );
+      assert.equal(interruptedBudgetFlag, true);
+      const afterBudget = goalStore.getGoal(budgetSessionId);
+      assert.equal(afterBudget?.phase, 'blocked');
+      assert.equal(afterBudget?.blockedCode, 'budget-exceeded');
+    } finally {
+      budget.dispose();
+      await budgetSession.close();
+    }
+
+    // 2. Permission denial from a tool dispatched under Goal A must not block replacement Goal B
+    const denialSessionId = 'goal-denial-scope-session';
+    const goalA = goalStore.setGoal({ sessionId: denialSessionId, objective: 'goal A', maxGoalRounds: 5 });
+    let goalBId = '';
+    const deniedGoalIds = new Set<string>();
+    const denialKernel = createKernel();
+    denialKernel.register({
+      name: 'delayed_deny',
+      description: 'replaces goal then rejects with ask_declined',
+      access: 'read',
+      parameters: { type: 'object', properties: {} },
+      async run() {
+        goalBId = goalStore.setGoal({ sessionId: denialSessionId, objective: 'goal B', maxGoalRounds: 5 }).id;
+        throw new KernelError('ask_declined', { detail: 'denied under goal A' });
+      },
+    });
+    let callNum = 0;
+    const denialSession = createSessionLog({ directory: sessionDir, id: denialSessionId });
+    const denialProvider = {
+      name: 'test-denial-scope',
+      model: 'test-model',
+      async *stream() {
+        callNum += 1;
+        if (callNum === 1) {
+          yield { type: 'tool-call' as const, id: 'deny-1', name: 'delayed_deny', args: {} };
+          yield { type: 'finish' as const, reason: 'tool_calls' as const };
+          return;
+        }
+        yield { type: 'text' as const, text: 'goal B still active\nGOAL_COMPLETE' };
+        yield { type: 'finish' as const, reason: 'stop' as const };
+      },
+    };
+    const denialLoop = createLoop({
+      kernel: denialKernel,
+      provider: denialProvider,
+      prompt: createPromptAssembly({ static: 'denial scope test' }),
+      session: denialSession,
+      sessionId: denialSessionId,
+    });
+    try {
+      await denialLoop.run('start', {
+        captureActiveGoalId: () => {
+          const g = goalStore.getGoal(denialSessionId);
+          return g !== null && g.phase === 'active' ? g.id : undefined;
+        },
+        onGoalPermissionDenied: (_code, goalId) => {
+          if (goalId !== undefined) deniedGoalIds.add(goalId);
+        },
+        evaluateGoalContinuation: async ({ signal, hasPendingSteer, lastText }) => {
+          const current = goalStore.getGoal(denialSessionId);
+          if (current === null || current.phase !== 'active') return;
+          const evaluation = evaluateGoalContinuation({
+            goal: current,
+            aborted: signal.aborted,
+            hasPendingSteer,
+            permissionDenied: deniedGoalIds.has(current.id),
+            lastText,
+          });
+          applyGoalEvaluation({ goalStore, goal: current, evaluation });
+          return { decision: 'accept' };
+        },
+      });
+      assert.ok(goalBId !== '' && goalBId !== goalA.id);
+      assert.equal(deniedGoalIds.has(goalA.id), true);
+      assert.equal(deniedGoalIds.has(goalBId), false);
+      assert.equal(goalStore.getGoal(denialSessionId)?.phase, 'complete');
+    } finally {
+      await denialSession.close();
+    }
+  } finally {
+    db.close();
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 });

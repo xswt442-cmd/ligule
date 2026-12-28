@@ -143,3 +143,48 @@ test('evaluateGoalContinuation and applyGoalEvaluation schedule durable rounds a
     db.close();
   }
 });
+
+test('applyGoalEvaluation settles previousRound atomically with goal updates and rolls back on CAS conflict', () => {
+  const db = createMigratedDb();
+  try {
+    const durable = createDurableEngine({ db });
+    const store = createGoalStore(db);
+    const goal = store.setGoal({ sessionId: 's-atomic', objective: 'atomic settlement', maxGoalRounds: 3 });
+
+    const r1 = applyGoalEvaluation({
+      goalStore: store,
+      goal,
+      evaluation: evaluateGoalContinuation({ goal, lastText: 'round 1' }),
+      durable,
+    });
+    assert.ok(r1.durableTaskId);
+    assert.equal(durable.get(r1.durableTaskId!)?.status, 'running');
+
+    // Stale revision throws goal_conflict and rolls back previousRound settlement in the same transaction.
+    assert.throws(
+      () => applyGoalEvaluation({
+        goalStore: store,
+        goal, // stale revision 1; actual is 2
+        evaluation: { action: 'complete' },
+        durable,
+        previousRound: { taskId: r1.durableTaskId!, outcome: 'completed' },
+      }),
+      (error: { code?: string }) => error.code === 'goal_conflict',
+    );
+    assert.equal(durable.get(r1.durableTaskId!)?.status, 'running');
+    assert.equal(store.getGoal('s-atomic')?.phase, 'active');
+
+    // Fresh revision commits both goal completion and durable task settlement together.
+    const committed = applyGoalEvaluation({
+      goalStore: store,
+      goal: r1.goal,
+      evaluation: { action: 'complete' },
+      durable,
+      previousRound: { taskId: r1.durableTaskId!, outcome: 'completed' },
+    });
+    assert.equal(committed.goal.phase, 'complete');
+    assert.equal(durable.get(r1.durableTaskId!)?.status, 'completed');
+  } finally {
+    db.close();
+  }
+});

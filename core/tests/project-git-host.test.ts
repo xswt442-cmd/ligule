@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { createPermissionContext } from '../dist/kernel/permission.js';
-import { readProjectGitDiff, readProjectGitStatus } from '../dist/host/project-git.js';
+import { formatUntrackedSymlinkDiff, readProjectGitDiff, readProjectGitStatus } from '../dist/host/project-git.js';
 import { withTuiHost } from './helpers/tui-host.ts';
 
 const readable = createPermissionContext('workspace-write', 'policy', {
@@ -274,4 +274,23 @@ test('Git status and diff report their output limits without returning partial r
       state: 'output_too_large', path: '000-large.txt', staged: null, unstaged: null,
     });
   }, { permissionControl: true, permission: readable });
+});
+
+test('formatUntrackedSymlinkDiff emits accurate hunk line counts and newline markers', () => {
+  assert.equal(
+    formatUntrackedSymlinkDiff('link-single', 'foo/bar'),
+    'diff --git a/link-single b/link-single\nnew file mode 120000\n--- /dev/null\n+++ b/link-single\n@@ -0,0 +1 @@\n+foo/bar\n\\ No newline at end of file\n',
+  );
+  assert.equal(
+    formatUntrackedSymlinkDiff('link-multi', 'first\nsecond'),
+    'diff --git a/link-multi b/link-multi\nnew file mode 120000\n--- /dev/null\n+++ b/link-multi\n@@ -0,0 +1,2 @@\n+first\n+second\n\\ No newline at end of file\n',
+  );
+  assert.equal(
+    formatUntrackedSymlinkDiff('link-nl', 'first\nsecond\n'),
+    'diff --git a/link-nl b/link-nl\nnew file mode 120000\n--- /dev/null\n+++ b/link-nl\n@@ -0,0 +1,2 @@\n+first\n+second\n',
+  );
+  assert.equal(
+    formatUntrackedSymlinkDiff('link-empty', ''),
+    'diff --git a/link-empty b/link-empty\nnew file mode 120000\n',
+  );
 });

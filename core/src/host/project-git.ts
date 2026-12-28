@@ -222,6 +222,18 @@ export async function readProjectGitDiff(projectRoot: string, boundary: string, 
  * Collect a bounded unified git diff across the entire workspace (staged + unstaged against HEAD,
  * or staged + unstaged separately when no HEAD exists yet).
  */
+export function formatUntrackedSymlinkDiff(entryPath: string, linkTarget: string): string {
+  if (linkTarget.length === 0) {
+    return `diff --git a/${entryPath} b/${entryPath}\nnew file mode 120000\n`;
+  }
+  const endsWithNewline = linkTarget.endsWith('\n');
+  const rawLines = (endsWithNewline ? linkTarget.slice(0, -1) : linkTarget).split('\n');
+  const hunkRange = rawLines.length === 1 ? '+1' : `+1,${rawLines.length}`;
+  const body = rawLines.map((line) => `+${line}`).join('\n');
+  const noNewline = endsWithNewline ? '' : '\n\\ No newline at end of file';
+  return `diff --git a/${entryPath} b/${entryPath}\nnew file mode 120000\n--- /dev/null\n+++ b/${entryPath}\n@@ -0,0 ${hunkRange} @@\n${body}${noNewline}\n`;
+}
+
 export async function readProjectWorkspaceDiff(projectRoot: string, boundary: string): Promise<string> {
   const status = await readProjectGitStatus(projectRoot, boundary);
   if (status.state !== 'ready') {
@@ -273,7 +285,7 @@ export async function readProjectWorkspaceDiff(projectRoot: string, boundary: st
     const rawInfo = await lstat(rawEntryPath);
     if (rawInfo.isSymbolicLink()) {
       const linkTarget = await readlink(rawEntryPath);
-      appendPart(`diff --git a/${entry.path} b/${entry.path}\nnew file mode 120000\n--- /dev/null\n+++ b/${entry.path}\n@@ -0,0 +1 @@\n+${linkTarget}\n`);
+      appendPart(formatUntrackedSymlinkDiff(entry.path, linkTarget));
       continue;
     }
     if (!rawInfo.isFile()) {

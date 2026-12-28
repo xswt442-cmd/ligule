@@ -25,7 +25,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '../shared/guards.js';
 import { emitTelemetry, telemetryEnabled, withTelemetryContext, type Telemetry } from './telemetry.js';
 
-function isPermissionDenialCode(code: string): boolean {
+export function isPermissionDenialCode(code: string): boolean {
   return code.startsWith('permission_') || code === 'ask_declined' || code === 'controller_declined';
 }
 
@@ -180,7 +180,8 @@ export interface LoopRunOptions {
   readonly user?: Record<string, unknown>;
   readonly prepareRequest?: (context: ExtensionRequestPreparationInput) => Promise<ExtensionRequestPreparationResult | void>;
   readonly completeRun?: (context: LoopCompletionCheck) => Promise<ExtensionCompletionDecision | void>;
-  readonly onGoalPermissionDenied?: (code: string) => void;
+  readonly captureActiveGoalId?: () => string | undefined;
+  readonly onGoalPermissionDenied?: (code: string, goalId?: string) => void;
   readonly evaluateGoalContinuation?: (context: {
     readonly signal: AbortSignal;
     readonly hasPendingSteer: boolean;
@@ -270,6 +271,14 @@ const TURN_CANCEL_CODES = new Set([
   'subagent_cancelled', 'subagent_parent_cancelled', 'subagent_host_closed',
 ]);
 
+const TASK_BUDGET_CODES = new Set([
+  'task_model_budget_exhausted',
+  'task_deadline_exceeded',
+  'loop_model_budget_exhausted',
+  'task_budget_exceeded',
+  'task_budget_paused',
+]);
+
 function failureCode(error: unknown): string {
   if (typeof error !== 'object' || error === null) return 'loop_failed';
   if ('code' in error && typeof error.code === 'string' && error.code !== '') return error.code;
@@ -297,8 +306,9 @@ function groupCalls(calls: readonly ToolCall[], executionOf: (name: string) => '
 async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSignal, maximum: number, task: TaskBudget | undefined,
   telemetry: Telemetry | undefined, executionId: string, runId: string | undefined, sessionId: string | undefined,
   userSeq: number | undefined, parentExecutionId: string | undefined, parentRunId: string | undefined, parentCallId: string | undefined,
-  source: 'human' | 'controller', durableTurn?: DurableTurnTask) {
+  source: 'human' | 'controller', durableTurn?: DurableTurnTask, captureActiveGoalId?: () => string | undefined) {
   const settled: PromiseSettledResult<unknown>[] = [];
+  const dispatchedGoalIds: (string | undefined)[] = [];
   const pending = new Map<number, Promise<number>>();
   let started = 0;
   let fatal = false;
@@ -309,6 +319,7 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
       const parallel = group.parallel && kernel.execution(call.name) === 'parallel';
       if (!parallel && pending.size > 0) break;
       const index = started++;
+      dispatchedGoalIds[index] = captureActiveGoalId?.();
       exclusive = !parallel;
       const executionContext: KernelExecutionContext = {
         signal,
@@ -419,7 +430,7 @@ async function executeGroup(kernel: Kernel, group: CallGroup, signal: AbortSigna
     pending.delete(index);
     exclusive = false;
   }
-  return { settled, started };
+  return { settled, started, dispatchedGoalIds };
 }
 
 // 返回指定组中从 `index` 开始尚未执行的调用。
@@ -1176,7 +1187,8 @@ export function createLoop({
             try {
               const startGroup = () => executeGroup(kernel, group, controller.signal, maxParallelTools, runOptions.task,
                 observing ? telemetry : undefined, telemetryExecutionId ?? '', runOptions.runId, sessionId, userSeq,
-                parentExecutionId, parentRunId, parentCallId, runOptions.source ?? 'controller', durableTurn);
+                parentExecutionId, parentRunId, parentCallId, runOptions.source ?? 'controller', durableTurn,
+                runOptions.captureActiveGoalId);
               if (runOptions.steering === undefined) execution = await startGroup();
               else {
                 const started = await runOptions.steering.startToolGroup(startGroup);
@@ -1192,7 +1204,7 @@ export function createLoop({
                 execution = await started.value;
               }
             } finally { loopWork?.resume(); }
-            const { settled, started } = execution;
+            const { settled, started, dispatchedGoalIds } = execution;
             if (controller.signal.aborted) {
               await answerRemaining([...group.calls.slice(started), ...restOf(groups, groupIndex + 1)], 'the run was cancelled before this call ran');
               throw cancelled();
@@ -1221,7 +1233,7 @@ export function createLoop({
               // Kernel 内部故障和意外异常会中止本轮并向上抛出。
               if (outcome.status === 'rejected' && outcome.reason instanceof KernelError && isPermissionDenialCode(outcome.reason.code)) {
                 hadPermissionDenial = true;
-                runOptions.onGoalPermissionDenied?.(outcome.reason.code);
+                runOptions.onGoalPermissionDenied?.(outcome.reason.code, dispatchedGoalIds[index]);
               }
               if (outcome.status === 'rejected' && (!(outcome.reason instanceof KernelError) || outcome.reason instanceof KernelRuntimeError)) {
                 await answerRemaining([...group.calls.slice(started), ...restOf(groups, groupIndex + 1)], 'the run failed before this call started');
@@ -1249,7 +1261,7 @@ export function createLoop({
       } catch (error) {
         const errorCodeValue = failureCode(error);
         const isCancelled = TURN_CANCEL_CODES.has(errorCodeValue);
-        const isBudget = errorCodeValue === 'task_budget_exceeded' || errorCodeValue === 'task_budget_paused';
+        const isBudget = TASK_BUDGET_CODES.has(errorCodeValue);
         const isPermission = hadPermissionDenial || isPermissionDenialCode(errorCodeValue);
         if (runOptions.onGoalInterrupted !== undefined) {
           try {

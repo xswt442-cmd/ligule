@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -103,6 +103,22 @@ describe('CLI goal and review commands', () => {
       assert.equal(reviewOut.converged, true);
       assert.equal(reviewOut.roundsCompleted, 1);
       assert.deepEqual(reviewOut.unresolvedFindings, []);
+
+      // Without --allow-full-access, an existing read-only session stays read-only (no sessionPermission event written).
+      const beforeEvents = await readFile(join(sessionDir, `${sessionId}.jsonl`), 'utf8');
+      assert.equal(beforeEvents.includes('"kind":"sessionPermission"'), false);
+
+      // With --allow-full-access, review explicitly elevates the opened session via permission.set.
+      const elevatedOut = JSON.parse((await execFileAsync(process.execPath, [
+        CLI_PATH, 'review', '--objective', 'verify with full access', '--diff-file', diffFile,
+        '--session', sessionId, '--allow-full-access', '--json',
+      ], { cwd: project, env })).stdout) as { converged: boolean };
+      assert.equal(elevatedOut.converged, true);
+      const afterEvents = (await readFile(join(sessionDir, `${sessionId}.jsonl`), 'utf8'))
+        .trim().split('\n').map((line) => JSON.parse(line) as { kind?: string; profile?: string; network?: string });
+      const lastPermission = afterEvents.filter((event) => event.kind === 'sessionPermission').at(-1);
+      assert.equal(lastPermission?.profile, 'full-access');
+      assert.equal(lastPermission?.network, 'unrestricted');
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }

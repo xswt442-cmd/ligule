@@ -89,7 +89,7 @@ import type { FiniteCommandOwner } from '../capability/finite-command.js';
 import { createProcessOwnership } from './process-ownership.js';
 import { discoverSkills, skillDirectories } from '../kernel/skills.js';
 import { discoverTemplates, expandTemplate, findTemplate, parseInvocation, templateDirectories } from '../kernel/templates.js';
-import { createLoop, type LoopProgressEvent, type LoopProgressPhase } from '../kernel/loop.js';
+import { createLoop, isPermissionDenialCode, type LoopProgressEvent, type LoopProgressPhase } from '../kernel/loop.js';
 import { appendRequestDiagnostic, configureRequestDiagnostics, createRequestDiagnosticStore, requestDiagnosticSnapshot } from '../kernel/request-diagnostics.js';
 import { minimalPlugin } from '../tools/minimal.js';
 import { networkPlugin } from '../tools/network.js';
@@ -474,7 +474,7 @@ export function createHost({
   const teamMessageBoard = sqlite === undefined ? undefined : createTeamMessageBoard(sqlite);
   const goalStore = sqlite === undefined ? undefined : createGoalStore(sqlite);
   const goalAchievedForRun = new Map<string, { readonly goalId: string; readonly runId?: string }>();
-  const goalPermissionDeniedForRun = new Map<string, string>();
+  const goalPermissionDeniedForRun = new Map<string, Set<string>>();
   const activeGoalRoundTask = new Map<string, { readonly taskId: string; readonly goalId: string }>();
   if (durable !== undefined && goalStore !== undefined) {
     reconcilePendingGoalRounds(durable, goalStore);
@@ -2741,16 +2741,23 @@ export function createHost({
             },
           }),
           ...(goalStore === undefined ? {} : {
-            onGoalPermissionDenied: () => {
+            captureActiveGoalId: () => {
               const activeGoal = goalStore.getGoal(id);
-              if (activeGoal !== null && activeGoal.phase === 'active') {
-                goalPermissionDeniedForRun.set(id, activeGoal.id);
+              return activeGoal !== null && activeGoal.phase === 'active' ? activeGoal.id : undefined;
+            },
+            onGoalPermissionDenied: (_code, goalId) => {
+              if (goalId === undefined) return;
+              let denied = goalPermissionDeniedForRun.get(id);
+              if (denied === undefined) {
+                denied = new Set<string>();
+                goalPermissionDeniedForRun.set(id, denied);
               }
+              denied.add(goalId);
             },
             evaluateGoalContinuation: async (goalContext) => {
               const previousRound = activeGoalRoundTask.get(id);
               const achievedEntry = goalAchievedForRun.get(id);
-              const deniedGoalId = goalPermissionDeniedForRun.get(id);
+              const deniedGoalIds = goalPermissionDeniedForRun.get(id);
               goalAchievedForRun.delete(id);
               goalPermissionDeniedForRun.delete(id);
               const currentGoal = goalStore.getGoal(id);
@@ -2769,25 +2776,26 @@ export function createHost({
                 goal: currentGoal,
                 aborted: goalContext.signal.aborted,
                 hasPendingSteer: goalContext.hasPendingSteer,
-                permissionDenied: deniedGoalId !== undefined && deniedGoalId === currentGoal.id,
+                permissionDenied: deniedGoalIds?.has(currentGoal.id) === true,
                 budgetExceeded: goalContext.budgetExceeded === true,
                 goalAchieved: achieved,
                 lastText: goalContext.lastText,
               });
-              if (previousRound !== undefined) {
-                const outcome = previousRound.goalId !== currentGoal.id || evaluation.action === 'pause'
+              const previousRoundSettlement = previousRound === undefined ? undefined : {
+                taskId: previousRound.taskId,
+                outcome: (previousRound.goalId !== currentGoal.id || evaluation.action === 'pause'
                   ? 'aborted'
-                  : evaluation.action === 'block' ? 'failed' : 'completed';
-                settleGoalRoundTask(durable, previousRound.taskId, outcome);
-                activeGoalRoundTask.delete(id);
-              }
+                  : evaluation.action === 'block' ? 'failed' : 'completed') as 'completed' | 'aborted' | 'failed',
+              };
               const applied = applyGoalEvaluation({
                 goalStore,
                 goal: currentGoal,
                 evaluation,
                 ...(durable === undefined ? {} : { durable }),
                 sessionDir: directory,
+                ...(previousRoundSettlement === undefined ? {} : { previousRound: previousRoundSettlement }),
               });
+              if (previousRound !== undefined) activeGoalRoundTask.delete(id);
               if (evaluation.action === 'continue') {
                 if (applied.durableTaskId !== undefined) activeGoalRoundTask.set(id, { taskId: applied.durableTaskId, goalId: currentGoal.id });
                 return { decision: 'continue' as const, context: evaluation.prompt };
@@ -2796,23 +2804,26 @@ export function createHost({
             },
             onGoalInterrupted: async (interrupted) => {
               const previousRound = activeGoalRoundTask.get(id);
-              const deniedGoalId = goalPermissionDeniedForRun.get(id);
+              const deniedGoalIds = goalPermissionDeniedForRun.get(id);
               goalAchievedForRun.delete(id);
               goalPermissionDeniedForRun.delete(id);
-              if (previousRound !== undefined) {
-                settleGoalRoundTask(
-                  durable,
-                  previousRound.taskId,
-                  interrupted.aborted ? 'aborted' : 'failed',
-                  interrupted.errorCode,
-                );
-                activeGoalRoundTask.delete(id);
-              }
               const currentGoal = goalStore.getGoal(id);
-              if (currentGoal === null || currentGoal.phase !== 'active') return;
-              if (previousRound !== undefined && previousRound.goalId !== currentGoal.id) return;
-              const scopedPermissionDenied = (deniedGoalId !== undefined && deniedGoalId === currentGoal.id)
-                || (interrupted.permissionDenied && (previousRound === undefined || previousRound.goalId === currentGoal.id) && deniedGoalId === undefined);
+              if (currentGoal === null || currentGoal.phase !== 'active'
+                || (previousRound !== undefined && previousRound.goalId !== currentGoal.id)) {
+                if (previousRound !== undefined) {
+                  settleGoalRoundTask(
+                    durable,
+                    previousRound.taskId,
+                    interrupted.aborted ? 'aborted' : 'failed',
+                    interrupted.errorCode,
+                  );
+                  activeGoalRoundTask.delete(id);
+                }
+                return;
+              }
+              const directErrorDenied = typeof interrupted.errorCode === 'string' && isPermissionDenialCode(interrupted.errorCode);
+              const scopedPermissionDenied = (deniedGoalIds?.has(currentGoal.id) === true)
+                || (directErrorDenied && (previousRound === undefined || previousRound.goalId === currentGoal.id));
               const evaluation = evaluateGoalContinuation({
                 goal: currentGoal,
                 aborted: interrupted.aborted || (!scopedPermissionDenied && !interrupted.budgetExceeded),
@@ -2826,7 +2837,15 @@ export function createHost({
                 evaluation,
                 ...(durable === undefined ? {} : { durable }),
                 sessionDir: directory,
+                ...(previousRound === undefined ? {} : {
+                  previousRound: {
+                    taskId: previousRound.taskId,
+                    outcome: interrupted.aborted ? 'aborted' : 'failed',
+                    ...(interrupted.errorCode === undefined ? {} : { detail: interrupted.errorCode }),
+                  },
+                }),
               });
+              if (previousRound !== undefined) activeGoalRoundTask.delete(id);
             },
           }),
           onCompletionInvalidated: () => {
