@@ -17,6 +17,8 @@ import { parkInteraction, settleInteraction } from '../durable/interaction-signa
 import { reconcileUnknownOutcomesToSessionLogs } from '../durable/recovery-bridge.js';
 import type { DurableTaskRecord } from '../durable/types.js';
 import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
+import { createCronScheduler, createWebhookServer, type AutomationRecord, type WebhookServer } from '../automation/index.js';
+import { delegationPathOf, requireDelegationGrant } from '../host/agent-control.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
 import { sessionDirectory } from '../session/list.js';
@@ -64,6 +66,15 @@ export interface DaemonServerOptions {
   readonly heartbeatIntervalMs?: number;
   readonly clientIdleTimeoutMs?: number;
   readonly onCheckpoint?: () => void | Promise<void>;
+  readonly onAutomationTrigger?: (automation: AutomationRecord, context: { readonly kind: 'cron' | 'webhook'; readonly eventId?: string; readonly payload?: unknown }) => Promise<{ readonly status: 'succeeded' | 'failed'; readonly sessionId?: string; readonly runId?: string }>;
+  readonly webhook?: {
+    readonly enabled: boolean;
+    readonly secretEnv: string;
+    readonly host?: string;
+    readonly port?: number;
+    readonly maxSkewMs?: number;
+    readonly maxBodyBytes?: number;
+  };
 }
 
 interface ConnectedClient {
@@ -1000,6 +1011,21 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     }
   };
   const unregisterDaemonMemoryWake = durable.registerWakeHandler(wakeMemoryWorkspaces);
+  const validateAutomationGrant = async (automation: AutomationRecord): Promise<void> => {
+    await requireDelegationGrant(delegationPathOf(), automation.grantId, automation.workspaceIdentity);
+  };
+  const cronScheduler = createCronScheduler({
+    db: sqlite,
+    durable,
+    validateGrant: validateAutomationGrant,
+    onTrigger: async ({ automation }) => {
+      if (options.onAutomationTrigger === undefined) {
+        return { status: 'failed', errorCode: 'automation_handler_missing' };
+      }
+      return await options.onAutomationTrigger(automation, { kind: 'cron' });
+    },
+  });
+  let webhookServer: WebhookServer | undefined;
 
   const start = async (): Promise<DaemonDescriptor> => {
     if (server !== undefined) return descriptor;
@@ -1085,6 +1111,25 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (dueMemoryTasks.length > 0) {
         wakeMemoryWorkspaces(dueMemoryTasks);
       }
+      cronScheduler.start();
+      if (options.webhook?.enabled === true) {
+        webhookServer = await createWebhookServer({
+          db: sqlite,
+          secretEnv: options.webhook.secretEnv,
+          host: options.webhook.host,
+          port: options.webhook.port,
+          maxSkewMs: options.webhook.maxSkewMs,
+          maxBodyBytes: options.webhook.maxBodyBytes,
+          now: () => durable.clock.now(),
+          validateGrant: validateAutomationGrant,
+          onTrigger: async ({ automation, eventId, payload }) => {
+            if (options.onAutomationTrigger === undefined) {
+              return { status: 'failed' };
+            }
+            return await options.onAutomationTrigger(automation, { kind: 'webhook', eventId, payload });
+          },
+        });
+      }
       startHeartbeatLoop();
       refreshIdleTimer();
     } catch (error) {
@@ -1132,6 +1177,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         reconcileRetryTimer = undefined;
       }
       unregisterDaemonMemoryWake();
+      cronScheduler.close();
+      if (webhookServer !== undefined) {
+        const activeWebhook = webhookServer;
+        webhookServer = undefined;
+        await activeWebhook.close();
+      }
       if (inFlightWorkspaces.size > 0) {
         await Promise.allSettled([...inFlightWorkspaces.values()]);
       }

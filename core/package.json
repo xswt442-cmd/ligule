@@ -33,6 +33,10 @@
       "types": "./dist/acp.d.ts",
       "import": "./dist/acp.js"
     },
+    "./automation.js": {
+      "types": "./dist/automation.d.ts",
+      "import": "./dist/automation.js"
+    },
     "./kernel/result.js": {
       "types": "./dist/kernel/result.d.ts",
       "import": "./dist/kernel/result.js"

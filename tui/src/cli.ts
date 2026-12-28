@@ -579,8 +579,8 @@ if (invalidLanguage) {
   printFailure('cli_project_needs_a_value', t('--project 需要项目根目录，用于筛选列表', '--project needs a project root to filter the listing'));
 } else if (missingGrantValue) {
   printFailure('agent_control_grant_required', t('--grant 需要已创建的 Agent Control 授权 ID', '--grant needs an existing Agent Control grant ID'));
-} else if (grantFlag !== undefined && command !== 'mcp-server' && command !== 'acp') {
-  printFailure('cli_grant_requires_mcp_server', t('--grant 只能与 mcp-server 或 acp 一起使用', '--grant is only valid with mcp-server or acp'));
+} else if (grantFlag !== undefined && command !== 'mcp-server' && command !== 'acp' && command !== 'schedule') {
+  printFailure('cli_grant_requires_mcp_server', t('--grant 只能与 mcp-server、acp 或 schedule 一起使用', '--grant is only valid with mcp-server, acp, or schedule'));
 } else if (screenCaptureFlag && command !== undefined && !['run', 'resume', 'tui'].includes(command)) {
   printFailure('cli_screen_capture_flag_not_allowed', t('--allow-screen-capture 仅用于 run、resume 或 tui；MCP 截图须由可信界面明确创建授权。', '--allow-screen-capture is only valid for run, resume or tui; MCP screen capture requires a grant explicitly created in a trusted interface.'));
 } else if (fullAccessFlag && command !== 'run' && command !== 'review') {
@@ -1756,6 +1756,73 @@ if (invalidLanguage) {
     const fields = errorFields(error);
     printFailure(fields.code ?? 'cli_daemon_failed', fields.detail);
   }
+} else if (command === 'schedule') {
+  try {
+    const {
+      addAutomation,
+      listAutomations,
+      removeAutomation,
+      setAutomationEnabled,
+    } = await import('@ligule/core/automation.js');
+    const storage = openHostRuntimeStorage({ resume: false });
+    try {
+      const sub = rest[0] ?? 'list';
+      if (sub === 'list') {
+        const items = listAutomations(storage.sqlite);
+        if (jsonFlag) {
+          console.log(JSON.stringify({ ok: true, automations: items }));
+        } else if (items.length === 0) {
+          console.log(t('没有已注册的定时例程', 'No scheduled automations'));
+        } else {
+          for (const item of items) {
+            console.log(`${item.id}\t${item.kind}\t${item.enabled ? 'enabled' : 'disabled'}\t${item.scheduleExpr ?? '-'}\t${item.grantId}\t${item.name}`);
+          }
+        }
+      } else if (sub === 'add') {
+        let name: string | undefined;
+        let cronExpr: string | undefined;
+        let promptTemplate: string | undefined;
+        for (let i = 1; i < rest.length; i += 1) {
+          const token = rest[i];
+          if (token === '--name') { name = rest[i + 1]; i += 1; }
+          else if (token === '--cron') { cronExpr = rest[i + 1]; i += 1; }
+          else if (token === '--prompt') { promptTemplate = rest[i + 1]; i += 1; }
+          else throw new KernelError('cli_schedule_arg_invalid', { detail: String(token) });
+        }
+        if (!name || !cronExpr || !grantFlag || !promptTemplate) {
+          throw new KernelError('cli_schedule_args_required', { detail: 'usage: schedule add --name <n> --cron "<expr>" --grant <id> --prompt "<text>" [--project <root>]' });
+        }
+        const workspace = projectFlag ?? process.cwd();
+        const created = addAutomation(storage.sqlite, {
+          kind: 'cron',
+          name,
+          workspaceIdentity: workspace,
+          scheduleExpr: cronExpr,
+          grantId: grantFlag,
+          promptTemplate,
+        });
+        console.log(jsonFlag ? JSON.stringify({ ok: true, automation: created }) : `${created.id}\t${created.name}\t${created.nextRunAt ?? ''}`);
+      } else if (sub === 'enable' || sub === 'disable') {
+        const id = rest[1];
+        if (!id) throw new KernelError('cli_schedule_id_required');
+        const updated = setAutomationEnabled(storage.sqlite, id, sub === 'enable');
+        console.log(jsonFlag ? JSON.stringify({ ok: true, automation: updated }) : `${updated.id}\t${updated.enabled ? 'enabled' : 'disabled'}`);
+      } else if (sub === 'remove') {
+        const id = rest[1];
+        if (!id) throw new KernelError('cli_schedule_id_required');
+        const removed = removeAutomation(storage.sqlite, id);
+        if (!removed) throw new KernelError('automation_not_found', { detail: id });
+        console.log(jsonFlag ? JSON.stringify({ ok: true, removed: id }) : id);
+      } else {
+        throw new KernelError('cli_schedule_subcommand_invalid', { detail: 'expected list|add|enable|disable|remove' });
+      }
+    } finally {
+      storage.close();
+    }
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_schedule_failed', fields.detail);
+  }
 } else if (command === 'mcp-server') {
   try {
     if (projectFlag === undefined || rest.length > 0 || jsonFlag) throw new KernelError('control_project_required');
@@ -1856,6 +1923,7 @@ if (invalidLanguage) {
   console.log(t('mcp-server --project <绝对目录>：启动本地 stdio MCP 控制器；默认只读。使用 --grant <ID> 引用可信界面预先创建的外控授权。', 'mcp-server --project <absolute-directory>: start a local stdio MCP controller; read-only by default. Use --grant <ID> to reference a grant created in a trusted interface.'));
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
   console.log(t('acp --project <绝对目录> [--grant <ID>] [--operator]：启动实验性本地 stdio ACP（Agent Client Protocol）服务端；默认拒绝需审批操作。', 'acp --project <absolute-directory> [--grant <ID>] [--operator]: start the experimental local stdio ACP (Agent Client Protocol) server; denies approval-required actions by default.'));
+  console.log(t('schedule list|add|enable|disable|remove：管理持久化 Cron 定时例程（add 需要 --name、--cron、--grant、--prompt）。', 'schedule list|add|enable|disable|remove: manage persistent Cron automations (add requires --name, --cron, --grant, --prompt).'));
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
   console.log(t('run/review --allow-full-access：本次运行明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
     'run/review --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));
