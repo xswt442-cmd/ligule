@@ -1775,7 +1775,14 @@ if (invalidLanguage) {
     if (targets.length === 0) {
       const { dataRoot } = await import('@ligule/core/tui.js');
       const root = dataRoot();
-      targets.push(join(root, 'extensions'), join(root, 'skills'), join(root, 'config.toml'));
+      targets.push(
+        join(root, 'extensions'),
+        join(root, 'skills'),
+        join(root, 'config.toml'),
+        join(process.cwd(), '.ligule', 'skills'),
+        join(process.cwd(), '.ligule', 'modes'),
+        join(process.cwd(), '.ligule', 'mcp.json'),
+      );
     }
     const { scanSecurityTargets } = await import('@ligule/core/security.js');
     const report = await scanSecurityTargets(targets);

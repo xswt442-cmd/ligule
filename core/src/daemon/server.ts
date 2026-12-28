@@ -1124,6 +1124,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       reconcileRetryTimer.unref();
     };
     try {
+      cronScheduler.start();
       const resumeReport = durable.resume();
       const reconciled = await runReconcilePass(resumeReport);
       if (reconciled.some((item) => item.deferred === true)) {
@@ -1134,7 +1135,6 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (dueMemoryTasks.length > 0) {
         wakeMemoryWorkspaces(dueMemoryTasks);
       }
-      cronScheduler.start();
       if (options.webhook?.enabled === true) {
         webhookServer = await createWebhookServer({
           db: sqlite,
@@ -1160,6 +1160,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (heartbeatTimer !== undefined) { clearInterval(heartbeatTimer); heartbeatTimer = undefined; }
       if (memoryWakeRetryTimer !== undefined) { clearTimeout(memoryWakeRetryTimer); memoryWakeRetryTimer = undefined; }
       if (reconcileRetryTimer !== undefined) { clearTimeout(reconcileRetryTimer); reconcileRetryTimer = undefined; }
+      cronScheduler.close();
+      if (webhookServer !== undefined) {
+        const activeWebhook = webhookServer;
+        webhookServer = undefined;
+        await activeWebhook.close();
+      }
       const activeServer = server;
       server = undefined;
       if (activeServer !== undefined) {

@@ -4,8 +4,7 @@
  * auto-retried), SSRF-safe media fetching, and `source = 'im'` permission isolation.
  */
 import { createHash } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
-import { isIPv4, isIPv6 } from 'node:net';
+import { classifyAddress, requestNetworkTarget, resolveTarget } from '../capability/network.js';
 import { KernelError } from '../errors.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import type {
@@ -24,6 +23,7 @@ import type {
 export interface ImServiceOptions {
   readonly db?: SqliteDatabase;
   readonly allowlist?: ImAllowlist;
+  readonly validateGrant?: (grantId: string) => Promise<void> | void;
   readonly onDispatch?: (message: ImInboundMessage & { readonly source: 'im' }) => Promise<void> | void;
   readonly now?: () => number;
   readonly maxMediaBytes?: number;
@@ -41,76 +41,36 @@ export function contentHashOfOutbound(message: ImOutboundMessage): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function isDisallowedIpv4(addr: string): boolean {
-  const parts = addr.split('.').map((p) => Number.parseInt(p, 10));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0) return true; // unspecified 0.0.0.0/8
-  if (a === 10) return true; // RFC1918
-  if (a === 127) return true; // loopback
-  if (a === 169 && b === 254) return true; // link-local
-  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-  if (a === 192 && b === 168) return true; // RFC1918
-  if (a >= 224) return true; // multicast & reserved
-  return false;
-}
-
-function isDisallowedIpv6(addr: string): boolean {
-  const lower = addr.toLowerCase();
-  if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA
-  if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true; // link-local
-  if (lower.startsWith('ff')) return true; // multicast
-  if (lower.startsWith('::ffff:')) {
-    const v4 = lower.slice('::ffff:'.length);
-    if (isIPv4(v4)) return isDisallowedIpv4(v4);
-  }
-  return false;
-}
-
 export function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1';
-}
-
-function assertSafeIp(ip: string): void {
-  if (isIPv4(ip)) {
-    if (isDisallowedIpv4(ip)) throw new KernelError('im_media_ssrf_blocked', { detail: ip });
-    return;
-  }
-  if (isIPv6(ip)) {
-    if (isDisallowedIpv6(ip)) throw new KernelError('im_media_ssrf_blocked', { detail: ip });
-    return;
-  }
-  throw new KernelError('im_media_ssrf_blocked', { detail: ip });
-}
-
-async function assertSafeMediaUrl(rawUrl: string): Promise<URL> {
-  let parsed: URL;
+  if (lower === 'localhost') return true;
   try {
-    parsed = new URL(rawUrl);
+    return classifyAddress(lower) === 'loopback';
   } catch {
+    return false;
+  }
+}
+
+async function resolveSafeMediaTarget(rawUrl: string) {
+  const target = await resolveTarget(rawUrl);
+  if (target.failure !== undefined || (target.scheme !== 'http:' && target.scheme !== 'https:')) {
+    const isProtocol = (() => {
+      try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol !== 'http:' && parsed.protocol !== 'https:';
+      } catch {
+        return false;
+      }
+    })();
+    if (isProtocol) {
+      throw new KernelError('im_media_protocol_blocked', { detail: rawUrl });
+    }
     throw new KernelError('im_media_url_invalid', { detail: rawUrl });
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new KernelError('im_media_protocol_blocked', { detail: parsed.protocol });
+  if (target.class !== 'public') {
+    throw new KernelError('im_media_ssrf_blocked', { detail: target.class });
   }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isLoopbackHostname(hostname)) {
-    throw new KernelError('im_media_ssrf_blocked', { detail: hostname });
-  }
-  if (isIPv4(hostname) || isIPv6(hostname)) {
-    assertSafeIp(hostname);
-    return parsed;
-  }
-  const records = await lookup(hostname, { all: true });
-  if (records.length === 0) {
-    throw new KernelError('im_media_dns_failed', { detail: hostname });
-  }
-  for (const record of records) {
-    assertSafeIp(record.address);
-  }
-  return parsed;
+  return target;
 }
 
 interface RawReceiptRow {
@@ -181,6 +141,20 @@ export function createImService(options: ImServiceOptions = {}): ImService {
           messageKey: message.messageKey,
           grantId: message.grantId,
         };
+      }
+      if (options.validateGrant !== undefined) {
+        try {
+          await options.validateGrant(message.grantId);
+        } catch {
+          return {
+            accepted: false,
+            deduplicated: false,
+            reason: 'missing_grant',
+            source: 'im',
+            messageKey: message.messageKey,
+            grantId: message.grantId,
+          };
+        }
       }
       if (!allowedChats.has(message.chatKey) || !allowedSenders.has(message.senderId)) {
         return {
@@ -265,6 +239,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       }
 
       // Send exactly once. Any timeout/transport failure leaves the receipt as `uncertain` and never retries.
+      // Pre-send configuration errors (missing token, insecure URL) remove the pending row so the caller can fix config and retry.
       try {
         const sent = await adapter.sendMessage(message);
         const updatedAt = now();
@@ -274,7 +249,12 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         `).run(sent.platformRef ?? null, updatedAt, message.operationId);
         const finalRow = database.prepare('SELECT * FROM im_receipts WHERE operation_id = ?;').get(message.operationId) as unknown as RawReceiptRow;
         return receiptFromRow(finalRow, false);
-      } catch {
+      } catch (error) {
+        const code = error instanceof KernelError ? error.code : undefined;
+        if (code === 'im_telegram_token_missing' || code === 'im_feishu_token_missing' || code === 'im_adapter_insecure_url') {
+          database.prepare('DELETE FROM im_receipts WHERE operation_id = ? AND status = \'uncertain\';').run(message.operationId);
+          throw error;
+        }
         const updatedAt = now();
         database.prepare(`
           UPDATE im_receipts SET status = 'uncertain', updated_at = ?
@@ -285,26 +265,22 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       }
     },
     async fetchMedia(rawUrl: string, timeoutMs = DEFAULT_MEDIA_TIMEOUT_MS) {
-      const parsed = await assertSafeMediaUrl(rawUrl);
-      const response = await fetch(parsed, {
+      const target = await resolveSafeMediaTarget(rawUrl);
+      const response = await requestNetworkTarget(target, {
         method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
+        maxBytes: maxMediaBytes,
+        timeoutMs,
       });
       if (response.status >= 300 && response.status < 400) {
         throw new KernelError('im_media_redirect_blocked', { detail: String(response.status) });
       }
-      if (!response.ok) {
+      if (response.status < 200 || response.status >= 300) {
         throw new KernelError('im_media_fetch_failed', { detail: String(response.status) });
       }
-      const arrayBuf = await response.arrayBuffer();
-      if (arrayBuf.byteLength > maxMediaBytes) {
-        throw new KernelError('im_media_too_large', { detail: String(arrayBuf.byteLength) });
-      }
       return {
-        url: parsed.toString(),
-        contentType: response.headers.get('content-type') ?? 'application/octet-stream',
-        bytes: new Uint8Array(arrayBuf),
+        url: target.url,
+        contentType: response.contentType || 'application/octet-stream',
+        bytes: Buffer.from(response.text, 'utf8'),
       };
     },
     assertApprovalBoundary,

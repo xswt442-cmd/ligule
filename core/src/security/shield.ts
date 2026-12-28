@@ -36,10 +36,11 @@ interface SecurityRule {
   readonly extensions?: ReadonlySet<string>;
 }
 
-const TEXT_EXTENSIONS = new Set(['.md', '.js', '.mjs', '.cjs', '.ts', '.toml', '.json', '.yaml', '.yml']);
+const TEXT_EXTENSIONS = new Set(['.md', '.txt', '.js', '.mjs', '.cjs', '.ts', '.toml', '.json', '.yaml', '.yml']);
 const CODE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
 const SKILL_EXTENSIONS = new Set(['.md', '.txt']);
 const CONFIG_EXTENSIONS = new Set(['.toml', '.json', '.yaml', '.yml']);
+const CODE_OR_CONFIG_EXTENSIONS = new Set([...CODE_EXTENSIONS, ...CONFIG_EXTENSIONS]);
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'vendor']);
 
 const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
@@ -77,8 +78,8 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     severity: 'critical',
     summary: 'Disabling TLS certificate verification detected',
     remediation: 'Remove NODE_TLS_REJECT_UNAUTHORIZED=0 and configure trusted CA certificates instead.',
-    pattern: /NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0['"]?/,
-    extensions: CODE_EXTENSIONS,
+    pattern: /NODE_TLS_REJECT_UNAUTHORIZED["']?\s*[:=]\s*['"]?0['"]?/,
+    extensions: CODE_OR_CONFIG_EXTENSIONS,
   },
   {
     ruleId: 'code.dynamic_eval',
@@ -135,10 +136,21 @@ const SECURITY_RULES: readonly SecurityRule[] = Object.freeze([
     pattern: /"(?:root|roots|allowedRoot|workspaceRoot)"\s*:\s*"(?:\/|[A-Za-z]:\\\\?)"/i,
     extensions: CONFIG_EXTENSIONS,
   },
+  {
+    ruleId: 'config.wildcard_command',
+    severity: 'high',
+    summary: 'Unrestricted wildcard command allowlist detected',
+    remediation: 'Replace "*" with explicit allowed command names or prefixes.',
+    pattern: /"(?:allowCommands|allowedCommands|commands)"\s*:\s*\[\s*"\*"\s*\]/i,
+    extensions: CONFIG_EXTENSIONS,
+  },
 ]);
 
 function redactEvidence(lineText: string): string {
-  const redacted = redactMemoryText(lineText.trim()).text;
+  const jsonRedacted = lineText
+    .trim()
+    .replace(/("(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Z0-9_]*)")\s*:\s*"(?!\$\{|<|\s*$)(?:[^"]{4,})"/gi, '$1: "[REDACTED:secret_env]"');
+  const redacted = redactMemoryText(jsonRedacted).text;
   return redacted.length > 160 ? `${redacted.slice(0, 157)}...` : redacted;
 }
 
@@ -175,8 +187,13 @@ async function collectFiles(target: string, out: string[]): Promise<void> {
   let info;
   try {
     info = await stat(target);
-  } catch {
-    return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') return;
+    throw new KernelError('security_scan_failed', {
+      cause: error,
+      detail: `cannot access scan target ${target}: ${code ?? String(error)}`,
+    });
   }
   if (info.isFile()) {
     if (TEXT_EXTENSIONS.has(extname(target).toLowerCase())) out.push(target);
@@ -191,6 +208,8 @@ async function collectFiles(target: string, out: string[]): Promise<void> {
       await collectFiles(child, out);
     } else if (entry.isFile() && TEXT_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
       out.push(child);
+    } else if (entry.isSymbolicLink()) {
+      await collectFiles(child, out);
     }
   }
 }

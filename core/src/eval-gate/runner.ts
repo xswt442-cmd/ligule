@@ -57,6 +57,15 @@ export function runPairedEvaluation(
   if (!Array.isArray(input.seeds) || input.seeds.length === 0) {
     throw new KernelError('eval_gate_seeds_required');
   }
+  if (!Number.isSafeInteger(input.minSamples) || input.minSamples < 1) {
+    throw new KernelError('eval_gate_threshold_invalid', { detail: 'minSamples must be a positive integer' });
+  }
+  if (typeof input.minMeanDelta !== 'number' || !Number.isFinite(input.minMeanDelta)) {
+    throw new KernelError('eval_gate_threshold_invalid', { detail: 'minMeanDelta must be a finite number' });
+  }
+  if (typeof input.minWinRate !== 'number' || !Number.isFinite(input.minWinRate) || input.minWinRate < 0 || input.minWinRate > 1) {
+    throw new KernelError('eval_gate_threshold_invalid', { detail: 'minWinRate must be a finite number in [0, 1]' });
+  }
   const uniqueSeeds = [...new Set(input.seeds)];
   if (uniqueSeeds.length !== input.seeds.length) {
     throw new KernelError('eval_gate_seeds_duplicate');
@@ -128,6 +137,11 @@ export function runPairedEvaluation(
     const currentActive = tx.prepare('SELECT candidate_id FROM harness_eval_active WHERE slot = ?;')
       .get(slot) as unknown as { candidate_id: string } | undefined;
     const previousActiveId = currentActive?.candidate_id ?? null;
+    if (previousActiveId !== null && previousActiveId !== baseline.id) {
+      throw new KernelError('eval_gate_baseline_not_active', {
+        detail: `baseline ${input.baselineHash} does not match active candidate`,
+      });
+    }
 
     tx.prepare(`
       INSERT INTO harness_eval_runs (
@@ -156,10 +170,6 @@ export function runPairedEvaluation(
         ON CONFLICT(slot) DO UPDATE SET candidate_id = excluded.candidate_id, updated_at = excluded.updated_at;
       `).run(slot, candidate.id, now);
       nextActiveId = candidate.id;
-    } else if (verdict === 'rolled_back' && previousActiveId !== baseline.id && previousActiveId !== null) {
-      tx.prepare('UPDATE harness_eval_active SET candidate_id = ?, updated_at = ? WHERE slot = ?;')
-        .run(baseline.id, now, slot);
-      nextActiveId = baseline.id;
     }
 
     tx.prepare(`

@@ -52,9 +52,19 @@ function writeJson(res: ServerResponse, statusCode: number, body: Record<string,
   res.end(text);
 }
 
-function computeSignature(secret: string, timestamp: string, rawBody: Buffer): Buffer {
+function computeSignature(
+  secret: string,
+  timestamp: string,
+  automationId: string,
+  eventId: string,
+  rawBody: Buffer,
+): Buffer {
   return createHmac('sha256', secret)
     .update(timestamp)
+    .update('.')
+    .update(automationId)
+    .update('.')
+    .update(eventId)
     .update('.')
     .update(rawBody)
     .digest();
@@ -70,24 +80,29 @@ function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let failed = false;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk: Buffer) => {
-      if (failed) return;
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        failed = true;
-        reject(new Error('webhook_body_too_large'));
-        req.destroy();
+        fail(Object.assign(new Error('webhook_body_too_large'), { statusCode: 413 }));
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
+    req.on('aborted', () => fail(Object.assign(new Error('webhook_body_aborted'), { statusCode: 400 })));
     req.on('end', () => {
-      if (!failed) resolve(Buffer.concat(chunks));
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
     });
-    req.on('error', (error) => {
-      if (!failed) reject(error);
-    });
+    req.on('error', (error) => fail(Object.assign(error instanceof Error ? error : new Error(String(error)), { statusCode: 400 })));
   });
 }
 
@@ -138,8 +153,10 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
       let rawBody: Buffer;
       try {
         rawBody = await readRawBody(req, maxBodyBytes);
-      } catch {
-        writeJson(res, 413, { ok: false, error: 'webhook_body_too_large' });
+      } catch (readError) {
+        const statusCode = (readError as { statusCode?: number } | undefined)?.statusCode === 413 ? 413 : 400;
+        const code = statusCode === 413 ? 'webhook_body_too_large' : 'webhook_body_read_failed';
+        writeJson(res, statusCode, { ok: false, error: code });
         return;
       }
 
@@ -161,13 +178,30 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
         return;
       }
 
+      const rawText = rawBody.toString('utf8');
+      let payload: unknown = null;
+      if (rawText.trim().length > 0) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          writeJson(res, 400, { ok: false, error: 'webhook_json_invalid' });
+          return;
+        }
+      }
+
+      const eventId = extractEventId(req, payload);
+      if (!eventId) {
+        writeJson(res, 400, { ok: false, error: 'webhook_event_id_required' });
+        return;
+      }
+
       const sigHeader = req.headers['x-ligule-signature'];
       if (typeof sigHeader !== 'string') {
         writeJson(res, 401, { ok: false, error: 'webhook_signature_missing' });
         return;
       }
       const provided = parseHexSignature(sigHeader);
-      const expected = computeSignature(secret, timestampStr, rawBody);
+      const expected = computeSignature(secret, timestampStr, automationId, eventId, rawBody);
       if (provided === undefined || provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
         writeJson(res, 401, { ok: false, error: 'webhook_signature_invalid' });
         return;
@@ -186,26 +220,10 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
         return;
       }
 
-      const rawText = rawBody.toString('utf8');
-      let payload: unknown = null;
-      if (rawText.trim().length > 0) {
-        try {
-          payload = JSON.parse(rawText);
-        } catch {
-          writeJson(res, 400, { ok: false, error: 'webhook_json_invalid' });
-          return;
-        }
-      }
-
-      const eventId = extractEventId(req, payload);
-      if (!eventId) {
-        writeJson(res, 400, { ok: false, error: 'webhook_event_id_required' });
-        return;
-      }
-
       const createdAt = now();
       const claimed = db.transaction((tx) => {
-        const existing = tx.prepare('SELECT event_id FROM automation_deliveries WHERE event_id = ?;').get(eventId);
+        const existing = tx.prepare('SELECT event_id, status FROM automation_deliveries WHERE event_id = ?;')
+          .get(eventId) as unknown as { event_id: string; status: string } | undefined;
         if (existing !== undefined) return false;
         tx.prepare(`
           INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
@@ -219,7 +237,23 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
         return;
       }
 
-      const result = await onTrigger({ automation, eventId, timestamp, rawBody: rawText, payload });
+      let result: WebhookTriggerResult;
+      try {
+        result = await onTrigger({ automation, eventId, timestamp, rawBody: rawText, payload });
+      } catch {
+        db.prepare(`
+          UPDATE automation_deliveries
+          SET status = 'failed'
+          WHERE event_id = ?;
+        `).run(eventId);
+        db.prepare(`
+          UPDATE automations
+          SET last_run_at = ?, last_status = 'failed', updated_at = ?
+          WHERE id = ?;
+        `).run(createdAt, createdAt, automationId);
+        writeJson(res, 500, { ok: false, error: 'webhook_trigger_failed', eventId });
+        return;
+      }
       db.prepare(`
         UPDATE automation_deliveries
         SET session_id = ?, run_id = ?, status = ?
@@ -271,9 +305,15 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
 }
 
 /**
- * Helper to sign a webhook payload using HMAC-SHA256(timestamp + "." + rawBody).
+ * Helper to sign a webhook payload using HMAC-SHA256(timestamp + "." + automationId + "." + eventId + "." + rawBody).
  */
-export function signWebhookPayload(secret: string, timestamp: number, rawBody: string | Buffer): string {
+export function signWebhookPayload(
+  secret: string,
+  timestamp: number,
+  rawBody: string | Buffer,
+  automationId: string,
+  eventId: string,
+): string {
   const body = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, 'utf8');
-  return `sha256=${computeSignature(secret, String(timestamp), body).toString('hex')}`;
+  return `sha256=${computeSignature(secret, String(timestamp), automationId, eventId, body).toString('hex')}`;
 }

@@ -372,21 +372,34 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
     activeRunIds.add(automation.id);
     const now = durable.clock.now();
     let status: 'succeeded' | 'failed' = 'failed';
+    let lastError: string | undefined;
     try {
       await validateGrant(automation);
       const outcome = await onTrigger({ automation, scheduledFor, triggeredAt: now });
       status = outcome.status;
-    } catch {
+      lastError = outcome.errorCode;
+    } catch (error) {
       status = 'failed';
+      lastError = error instanceof Error ? error.message : String(error);
     } finally {
-      const nextRunAt = automation.scheduleExpr ? nextCronTime(automation.scheduleExpr, Math.max(now, scheduledFor)) : null;
-      db.prepare(`
-        UPDATE automations
-        SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
-        WHERE id = ?;
-      `).run(now, status, nextRunAt, now, automation.id);
-      if (automation.enabled && nextRunAt !== null) {
-        ensureDurableTask(automation, nextRunAt);
+      if (lastError !== undefined) {
+        process.stderr.write(`cron_automation_failed (${automation.id}): ${lastError}\n`);
+      }
+      const latest = getAutomation(db, automation.id);
+      if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.scheduleExpr) {
+        const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(now, scheduledFor));
+        db.prepare(`
+          UPDATE automations
+          SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
+          WHERE id = ? AND enabled = 1;
+        `).run(now, status, nextRunAt, now, automation.id);
+        ensureDurableTask(latest, nextRunAt);
+      } else if (latest !== undefined) {
+        db.prepare(`
+          UPDATE automations
+          SET last_run_at = ?, last_status = ?, updated_at = ?
+          WHERE id = ?;
+        `).run(now, status, now, automation.id);
       }
       activeRunIds.delete(automation.id);
     }
@@ -425,7 +438,9 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
         unregisterWake = durable.registerWakeHandler((tasks) => {
           const hasCron = tasks.some((t) => t.kind === CRON_TASK_KIND);
           if (hasCron) {
-            void runDue();
+            void runDue().catch((error: unknown) => {
+              process.stderr.write(`cron_wake_failed: ${error instanceof Error ? error.message : String(error)}\n`);
+            });
           }
         });
       }

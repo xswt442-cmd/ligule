@@ -254,30 +254,38 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         if (requestId === undefined || interactionType === undefined) return;
         const forward = requestClientPermission(event.sessionId, event.operationId, requestId, interactionType)
           .then((clientResult) => {
-            if (!isRecord(clientResult)) {
-              if (interactionType === 'approval') {
-                control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision: 'deny' });
+            try {
+              if (!isRecord(clientResult)) {
+                if (interactionType === 'approval') {
+                  control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision: 'deny' });
+                } else {
+                  control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'question', answers: [] });
+                }
+                return;
               }
-              return;
-            }
-            if (interactionType === 'approval') {
-              const decision = clientResult.decision === 'allow' ? 'allow' : 'deny';
-              control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision });
-            } else {
-              control.replyInteraction({
-                sessionId: event.sessionId,
-                requestId,
-                type: 'question',
-                answers: clientResult.answers,
-              });
+              if (interactionType === 'approval') {
+                const decision = clientResult.decision === 'allow' ? 'allow' : 'deny';
+                control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision });
+              } else {
+                control.replyInteraction({
+                  sessionId: event.sessionId,
+                  requestId,
+                  type: 'question',
+                  answers: clientResult.answers,
+                });
+              }
+            } catch (error) {
+              errorOutput.write(`acp_interaction_reply_failed: ${controlErrorCode(error)}\n`);
             }
           }, () => {
-            if (interactionType === 'approval') {
-              try {
+            try {
+              if (interactionType === 'approval') {
                 control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'approval', decision: 'deny' });
-              } catch {
-                // Already settled or session closed.
+              } else {
+                control.replyInteraction({ sessionId: event.sessionId, requestId, type: 'question', answers: [] });
               }
+            } catch (error) {
+              errorOutput.write(`acp_interaction_deny_failed: ${controlErrorCode(error)}\n`);
             }
           });
         inFlight.add(forward);
