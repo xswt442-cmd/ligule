@@ -36,6 +36,7 @@ import type { LspConfig } from '../lsp/types.js';
 import { createLspService } from '../lsp/manager.js';
 import type { LspService } from '../lsp/types.js';
 import { createWorktreeService, type WorktreeService } from '../worktree/manager.js';
+import { createImService, type ImAllowlist, type ImService } from '../im/index.js';
 import {
   createForgeService,
   createGitHubForgeProvider,
@@ -62,6 +63,7 @@ import {
   EXEC_SERVICE,
   FORGE_SERVICE,
   FS_SERVICE,
+  IM_SERVICE,
   LSP_SERVICE,
   MEMORY_SERVICE,
   MODEL_SERVICE,
@@ -371,6 +373,8 @@ export interface DefaultRuntimeServiceOverrides {
   readonly lsp?: LspService;
   readonly worktree?: WorktreeService;
   readonly forge?: ForgeService;
+  readonly im?: ImService;
+  readonly imAllowlist?: ImAllowlist;
   /** Optional SQLite database enabling the default Session JSONL + SQLite index bridge. */
   readonly sqlite?: SqliteDatabase;
   readonly durable?: DurableEngine;
@@ -453,6 +457,13 @@ export function registerDefaultRuntimeServices(
     register(
       FORGE_SERVICE,
       overrides.forge ?? createDefaultForgeService(overrides.config),
+    );
+    register(
+      IM_SERVICE,
+      overrides.im ?? createImService({
+        ...(overrides.sqlite === undefined ? {} : { db: overrides.sqlite }),
+        ...(overrides.imAllowlist === undefined ? {} : { allowlist: overrides.imAllowlist }),
+      }),
     );
   } catch (error) {
     const cleanupErrors: unknown[] = [];

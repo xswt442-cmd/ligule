@@ -1756,6 +1756,32 @@ if (invalidLanguage) {
     const fields = errorFields(error);
     printFailure(fields.code ?? 'cli_daemon_failed', fields.detail);
   }
+} else if (command === 'im') {
+  try {
+    const sub = rest[0] ?? 'status';
+    if (sub !== 'status') {
+      throw new KernelError('cli_im_subcommand_invalid', { detail: 'expected: im status' });
+    }
+    const { createImService } = await import('@ligule/core/im.js');
+    const storage = openHostRuntimeStorage({ resume: false });
+    try {
+      const im = createImService({ db: storage.sqlite });
+      const imStatus = im.status();
+      if (jsonFlag) {
+        console.log(JSON.stringify({ ok: true, status: imStatus }));
+      } else {
+        console.log(`adapters=${imStatus.adapters.join(',') || 'none'}`);
+        console.log(`allowlist_chats=${imStatus.allowlistChats} allowlist_senders=${imStatus.allowlistSenders}`);
+        console.log(`pending_messages=${imStatus.pendingMessages}`);
+        console.log(`receipts confirmed=${imStatus.receiptsByStatus.confirmed} failed=${imStatus.receiptsByStatus.failed} partial=${imStatus.receiptsByStatus.partial} uncertain=${imStatus.receiptsByStatus.uncertain}`);
+      }
+    } finally {
+      storage.close();
+    }
+  } catch (error) {
+    const fields = errorFields(error);
+    printFailure(fields.code ?? 'cli_im_failed', fields.detail);
+  }
 } else if (command === 'schedule') {
   try {
     const {
@@ -1924,6 +1950,7 @@ if (invalidLanguage) {
   console.log(t('mcp-server --operator：明确授权该本地 MCP 客户端读取并回应真实待决的审批/提问，以及修改会话级设置；Policy 的拒绝规则仍生效。', 'mcp-server --operator: authorize this local MCP client to review and answer real pending approvals/questions and change session settings; Policy denials remain in force.'));
   console.log(t('acp --project <绝对目录> [--grant <ID>] [--operator]：启动实验性本地 stdio ACP（Agent Client Protocol）服务端；默认拒绝需审批操作。', 'acp --project <absolute-directory> [--grant <ID>] [--operator]: start the experimental local stdio ACP (Agent Client Protocol) server; denies approval-required actions by default.'));
   console.log(t('schedule list|add|enable|disable|remove：管理持久化 Cron 定时例程（add 需要 --name、--cron、--grant、--prompt）。', 'schedule list|add|enable|disable|remove: manage persistent Cron automations (add requires --name, --cron, --grant, --prompt).'));
+  console.log(t('im status：查看 IM 自动化服务适配器、白名单计数、待处理消息与回执状态摘要（不含凭据）。', 'im status: show IM automation adapters, allowlist counts, pending messages, and receipt summary (no credentials).'));
   console.log(t('run/resume/tui --allow-screen-capture：明确允许本进程的会话及内部子代理截图；不改变工具模式、Shell 权限或其他授权。', 'run/resume/tui --allow-screen-capture: explicitly permit screen capture by this process’s Sessions and internal children; tool modes, shell permissions and other grants remain independent.'));
   console.log(t('run/review --allow-full-access：本次运行明确使用本机完整文件、进程和网络权限；命令以当前操作系统用户身份运行，不提供 OS 沙箱。Policy 审批和拒绝规则仍生效；此选项不受配置文件控制。',
     'run/review --allow-full-access: explicitly grant this run full local file, process, and network permissions. Commands run as the current OS user without an OS sandbox. Policy approvals and denials still apply; config files cannot enable this option.'));

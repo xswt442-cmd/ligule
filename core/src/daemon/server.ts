@@ -18,6 +18,8 @@ import { reconcileUnknownOutcomesToSessionLogs } from '../durable/recovery-bridg
 import type { DurableTaskRecord } from '../durable/types.js';
 import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
 import { createCronScheduler, createWebhookServer, type AutomationRecord, type WebhookServer } from '../automation/index.js';
+import { createFeishuAdapter, createImService, createTelegramAdapter, type ImAllowlist, type ImService } from '../im/index.js';
+import { IM_SERVICE } from '../runtime/seams.js';
 import { delegationPathOf, requireDelegationGrant } from '../host/agent-control.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
@@ -75,6 +77,12 @@ export interface DaemonServerOptions {
     readonly maxSkewMs?: number;
     readonly maxBodyBytes?: number;
   };
+  readonly im?: {
+    readonly allowlist?: ImAllowlist;
+    readonly telegramTokenEnv?: string;
+    readonly feishuTokenEnv?: string;
+    readonly feishuEncryptKeyEnv?: string;
+  };
 }
 
 interface ConnectedClient {
@@ -124,6 +132,7 @@ export interface DaemonServer {
   readonly sqlite: SqliteDatabase;
   readonly durable: DurableEngine;
   readonly replayBuffer: SessionReplayBuffer;
+  readonly imService: ImService;
   registerWorkspace(identity: string): void;
   parkPendingInteraction(options: {
     readonly sessionId: string;
@@ -273,6 +282,20 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   const durable = options.durable ?? createDurableEngine({ db: sqlite, migrate: false });
   const sessionBridge = createSqliteSessionBridge({ db: sqlite, migrate: false });
   const replayBuffer = options.replayBuffer ?? createSessionReplayBuffer();
+  const imService = createImService({
+    db: sqlite,
+    ...(options.im?.allowlist === undefined ? {} : { allowlist: options.im.allowlist }),
+  });
+  if (options.im?.telegramTokenEnv) {
+    imService.registerAdapter(createTelegramAdapter({ tokenEnv: options.im.telegramTokenEnv }));
+  }
+  if (options.im?.feishuTokenEnv) {
+    imService.registerAdapter(createFeishuAdapter({
+      tokenEnv: options.im.feishuTokenEnv,
+      ...(options.im.feishuEncryptKeyEnv === undefined ? {} : { encryptKeyEnv: options.im.feishuEncryptKeyEnv }),
+    }));
+  }
+  runtime.register(IM_SERVICE, imService);
 
   const descriptor: DaemonDescriptor = Object.freeze({
     pid: process.pid,
@@ -1244,6 +1267,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     sqlite,
     durable,
     replayBuffer,
+    imService,
     registerWorkspace(identity) {
       if (!managedWorkspaces.has(workspaceIdentity(identity))) {
         managedWorkspaces.set(workspaceIdentity(identity), {

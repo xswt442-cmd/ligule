@@ -134,6 +134,7 @@ import type { MemoryConfig } from '../memory/config.js';
 import type { LspService } from '../lsp/types.js';
 import type { WorktreeService } from '../worktree/manager.js';
 import type { ForgeService } from '../forge/types.js';
+import type { ImService } from '../im/types.js';
 import type { ExecHost, ExecHostHandle, ExecHostRegistry } from '../exec-host/types.js';
 import type { MemoryExtractionRecord } from '../memory/extract.js';
 import type { DurableTaskRecord } from '../durable/types.js';
@@ -205,6 +206,8 @@ export const MEMORY_SERVICE: ServiceToken<MemoryService> = createServiceToken<Me
 export const LSP_SERVICE: ServiceToken<LspService> = createServiceToken<LspService>('runtime.lsp');
 export const WORKTREE_SERVICE: ServiceToken<WorktreeService> = createServiceToken<WorktreeService>('runtime.worktree');
 export const FORGE_SERVICE: ServiceToken<ForgeService> = createServiceToken<ForgeService>('runtime.forge');
+export const IM_SERVICE: ServiceToken<ImService> = createServiceToken<ImService>('runtime.im');
 export type { LspService } from '../lsp/types.js';
 export type { WorktreeService } from '../worktree/manager.js';
 export type { ForgeService } from '../forge/types.js';
+export type { ImService } from '../im/types.js';

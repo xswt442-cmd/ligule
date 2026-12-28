@@ -37,6 +37,10 @@
       "types": "./dist/automation.d.ts",
       "import": "./dist/automation.js"
     },
+    "./im.js": {
+      "types": "./dist/im.d.ts",
+      "import": "./dist/im.js"
+    },
     "./kernel/result.js": {
       "types": "./dist/kernel/result.d.ts",
       "import": "./dist/kernel/result.js"
