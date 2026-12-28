@@ -24,6 +24,7 @@ import { createPermissionContext } from '../kernel/permission.js';
 import { isTrusted } from '../kernel/workspace-trust.js';
 import { createControl } from '../host/control.js';
 import { delegationPathOf, listDelegationGrants, recordDelegationEvent, requireDelegationGrant } from '../host/agent-control.js';
+import { loadUserConfigLayer } from '../kernel/config-file.js';
 import { createConfigStore } from '../kernel/config-store.js';
 import { createRuntimeContainer, type RuntimeContainer } from '../runtime/container.js';
 import { sessionDirectory } from '../session/list.js';
@@ -84,6 +85,8 @@ export interface DaemonServerOptions {
     readonly allowlist?: ImAllowlist;
     readonly telegramTokenEnv?: string;
     readonly feishuTokenEnv?: string;
+    readonly feishuAppIdEnv?: string;
+    readonly feishuAppSecretEnv?: string;
     readonly feishuEncryptKeyEnv?: string;
   };
 }
@@ -268,6 +271,101 @@ async function createDefaultWorkspaceHost(
  *
  * @experimental
  */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function optionalNonEmptyString(record: Record<string, unknown>, key: string, code: string): string | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new KernelError(code, { detail: `${key} must be a non-empty string` });
+  }
+  return value.trim();
+}
+
+function optionalPositiveInt(record: Record<string, unknown>, key: string, code: string): number | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new KernelError(code, { detail: `${key} must be a positive integer` });
+  }
+  return value;
+}
+
+function optionalStringArray(record: Record<string, unknown>, key: string, code: string): string[] | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return undefined;
+  const value = record[key];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw new KernelError(code, { detail: `${key} must be an array of strings` });
+  }
+  return value as string[];
+}
+
+export async function loadDaemonUserConfig(userHome?: string): Promise<Pick<DaemonServerOptions, 'webhook' | 'im'>> {
+  const user = await loadUserConfigLayer(userHome);
+  const result: { webhook?: DaemonServerOptions['webhook']; im?: DaemonServerOptions['im'] } = {};
+
+  if (Object.hasOwn(user, 'webhook') && user.webhook !== undefined) {
+    if (!isPlainRecord(user.webhook)) {
+      throw new KernelError('daemon_webhook_config_invalid', { detail: 'webhook must be a table' });
+    }
+    const raw = user.webhook;
+    if (typeof raw.enabled !== 'boolean') {
+      throw new KernelError('daemon_webhook_config_invalid', { detail: 'webhook.enabled must be a boolean' });
+    }
+    const secretEnv = optionalNonEmptyString(raw, 'secretEnv', 'daemon_webhook_config_invalid');
+    if (raw.enabled && secretEnv === undefined) {
+      throw new KernelError('daemon_webhook_config_invalid', {
+        detail: 'webhook.secretEnv is required when webhook.enabled is true',
+      });
+    }
+    const host = optionalNonEmptyString(raw, 'host', 'daemon_webhook_config_invalid');
+    const port = optionalPositiveInt(raw, 'port', 'daemon_webhook_config_invalid');
+    const maxSkewMs = optionalPositiveInt(raw, 'maxSkewMs', 'daemon_webhook_config_invalid');
+    const maxBodyBytes = optionalPositiveInt(raw, 'maxBodyBytes', 'daemon_webhook_config_invalid');
+    result.webhook = {
+      enabled: raw.enabled,
+      secretEnv: secretEnv ?? '',
+      ...(host === undefined ? {} : { host }),
+      ...(port === undefined ? {} : { port }),
+      ...(maxSkewMs === undefined ? {} : { maxSkewMs }),
+      ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }),
+    };
+  }
+
+  if (Object.hasOwn(user, 'im') && user.im !== undefined) {
+    if (!isPlainRecord(user.im)) {
+      throw new KernelError('daemon_im_config_invalid', { detail: 'im must be a table' });
+    }
+    const raw = user.im;
+    const telegramTokenEnv = optionalNonEmptyString(raw, 'telegramTokenEnv', 'daemon_im_config_invalid');
+    const feishuTokenEnv = optionalNonEmptyString(raw, 'feishuTokenEnv', 'daemon_im_config_invalid');
+    const feishuAppIdEnv = optionalNonEmptyString(raw, 'feishuAppIdEnv', 'daemon_im_config_invalid');
+    const feishuAppSecretEnv = optionalNonEmptyString(raw, 'feishuAppSecretEnv', 'daemon_im_config_invalid');
+    const feishuEncryptKeyEnv = optionalNonEmptyString(raw, 'feishuEncryptKeyEnv', 'daemon_im_config_invalid');
+    let allowlist: ImAllowlist | undefined;
+    if (Object.hasOwn(raw, 'allowlist') && raw.allowlist !== undefined) {
+      if (!isPlainRecord(raw.allowlist)) {
+        throw new KernelError('daemon_im_config_invalid', { detail: 'im.allowlist must be a table' });
+      }
+      const allowedChatIds = optionalStringArray(raw.allowlist, 'allowedChatIds', 'daemon_im_config_invalid') ?? [];
+      const allowedSenderIds = optionalStringArray(raw.allowlist, 'allowedSenderIds', 'daemon_im_config_invalid') ?? [];
+      allowlist = { allowedChatIds, allowedSenderIds };
+    }
+    result.im = {
+      ...(allowlist === undefined ? {} : { allowlist }),
+      ...(telegramTokenEnv === undefined ? {} : { telegramTokenEnv }),
+      ...(feishuTokenEnv === undefined ? {} : { feishuTokenEnv }),
+      ...(feishuAppIdEnv === undefined ? {} : { feishuAppIdEnv }),
+      ...(feishuAppSecretEnv === undefined ? {} : { feishuAppSecretEnv }),
+      ...(feishuEncryptKeyEnv === undefined ? {} : { feishuEncryptKeyEnv }),
+    };
+  }
+
+  return result;
+}
+
 export function createDaemonServer(options: DaemonServerOptions = {}): DaemonServer {
   const instanceId = options.instanceId ?? `d-${randomUUID().slice(0, 8)}`;
   const endpoint = options.endpoint ?? resolveDaemonEndpoint(instanceId);
@@ -449,9 +547,11 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   if (options.im?.telegramTokenEnv) {
     imService.registerAdapter(createTelegramAdapter({ tokenEnv: options.im.telegramTokenEnv }));
   }
-  if (options.im?.feishuTokenEnv) {
+  if (options.im?.feishuTokenEnv || (options.im?.feishuAppIdEnv && options.im?.feishuAppSecretEnv)) {
     imService.registerAdapter(createFeishuAdapter({
-      tokenEnv: options.im.feishuTokenEnv,
+      ...(options.im.feishuTokenEnv === undefined ? {} : { tokenEnv: options.im.feishuTokenEnv }),
+      ...(options.im.feishuAppIdEnv === undefined ? {} : { appIdEnv: options.im.feishuAppIdEnv }),
+      ...(options.im.feishuAppSecretEnv === undefined ? {} : { appSecretEnv: options.im.feishuAppSecretEnv }),
       ...(options.im.feishuEncryptKeyEnv === undefined ? {} : { encryptKeyEnv: options.im.feishuEncryptKeyEnv }),
     }));
   }

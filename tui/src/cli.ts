@@ -1577,6 +1577,7 @@ if (invalidLanguage) {
       connectDaemonClient,
       createDaemonServer,
       isProcessAlive,
+      loadDaemonUserConfig,
       readDaemonDescriptor,
     } = await import('@ligule/core/daemon.js');
     if (subcommand === 'start') {
@@ -1654,7 +1655,8 @@ if (invalidLanguage) {
           }
         }
       } else {
-        const server = createDaemonServer();
+        const daemonUserConfig = await loadDaemonUserConfig();
+        const server = createDaemonServer(daemonUserConfig);
         const descriptor = await server.start();
         if (jsonFlag) {
           console.log(JSON.stringify({

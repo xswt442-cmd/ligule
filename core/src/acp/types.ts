@@ -4,7 +4,6 @@
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_MAX_FRAME_BYTES = 1024 * 1024;
-export const ACP_MAX_IMAGE_BYTES = 512 * 1024;
 
 export interface JsonRpcRequest {
   readonly jsonrpc: '2.0';

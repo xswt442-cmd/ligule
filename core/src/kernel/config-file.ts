@@ -78,6 +78,10 @@ export function flagLayer(flags: readonly string[]): Record<string, unknown> {
   return layer;
 }
 
+export async function loadUserConfigLayer(userHome = homedir()): Promise<Record<string, unknown>> {
+  return readLayer(join(dataRoot(userHome), CONFIG_FILE), 'user');
+}
+
 export async function loadConfigLayers({ projectRoot, userHome, flags = [] }: ConfigLoadOptions): Promise<LoadedConfigLayers> {
   const paths = configPaths(projectRoot, userHome);
   const layers = {
@@ -95,6 +99,11 @@ export async function loadConfigLayers({ projectRoot, userHome, flags = [] }: Co
     if (Object.hasOwn(layers[layer], 'exec_host')) {
       throw new KernelError('exec_host_source_untrusted', {
         detail: `${layer}: exec_host (ssh/container) must be set in user configuration`,
+      });
+    }
+    if (Object.hasOwn(layers[layer], 'webhook') || Object.hasOwn(layers[layer], 'im')) {
+      throw new KernelError('daemon_config_source_untrusted', {
+        detail: `${layer}: webhook and im must be set in user configuration`,
       });
     }
   }

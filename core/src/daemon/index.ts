@@ -24,6 +24,7 @@ export {
 } from './replay.js';
 export {
   createDaemonServer,
+  loadDaemonUserConfig,
   type DaemonServer,
   type DaemonServerOptions,
   type DaemonStatus,
