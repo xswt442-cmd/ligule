@@ -51,7 +51,8 @@ test('nested directories become colon names and the project layer wins', async (
     await place('user', 'review/security.md', `${head('the user copy that loses')}ignored\n`);
     await place('user', 'standup.md', `${head('write a standup')}Today I did $ARGUMENTS\n`);
     const registry = await discoverTemplates(directories);
-    assert.deepEqual(registry.templates.map((template) => template.command), ['git:release:prepare', 'review:security', 'standup']);
+    const localTemplates = registry.templates.filter((template) => template.layer !== 'shipped');
+    assert.deepEqual(localTemplates.map((template) => template.command), ['git:release:prepare', 'review:security', 'standup']);
     // 同名模板按目录优先级选择，并能报告胜出和被覆盖模板的位置。
     const kept = registry.templates.find((template) => template.command === 'review:security')!;
     assert.equal(kept.description, 'review one file');
@@ -72,7 +73,7 @@ test('a header or a path segment that cannot be used is reported instead of quie
     await place('project', 'hint.md', '---\ndescription: a hint of the wrong shape\nargument-hint: 42\n---\nbody\n');
     await place('project', 'long.md', `${head('d'.repeat(1100))}body\n`);
     const registry = await discoverTemplates(directories);
-    assert.deepEqual(registry.templates, []);
+    assert.deepEqual(registry.templates.filter((template) => template.layer !== 'shipped'), []);
     assert.deepEqual(registry.diagnostics.map((item) => item.code).sort(), [
       'template_command_invalid', 'template_description_missing', 'template_description_too_long',
       'template_frontmatter_missing', 'template_hint_invalid',
