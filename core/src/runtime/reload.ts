@@ -120,11 +120,11 @@ export function createRuntimeReloader<T>(options: RuntimeReloaderOptions<T>): Ru
     timeoutMs: number,
   ): Promise<ReloadResult<T>> {
     // Phase 1: build and validate in isolation without touching active state.
-    if (options.securityTargets && options.securityTargets.length > 0) {
-      await scanBeforeEnable(options.securityTargets);
-    }
     let staged: ReloadGeneration<T>;
     try {
+      if (options.securityTargets && options.securityTargets.length > 0) {
+        await scanBeforeEnable(options.securityTargets);
+      }
       staged = await build();
       if (!staged || typeof staged.dispose !== 'function') {
         throw new KernelError('runtime_reload_invalid_generation');
