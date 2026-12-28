@@ -765,6 +765,10 @@ export function createSubagentPlugin(deps: SubagentDeps): SubagentRuntime {
               if (deps.worktreeService === undefined) {
                 throw new KernelError('worktree_service_unavailable', { detail: 'worktree isolation requested but WORKTREE_SERVICE is not configured' });
               }
+              const worktreeDenial = permissionDenial(childPermission, 'write');
+              if (worktreeDenial !== undefined) {
+                throw new KernelError(worktreeDenial.code, { detail: worktreeDenial.reason });
+              }
               const repoRoot = typeof deps.config.workspaceRoot === 'string'
                 ? deps.config.workspaceRoot : boundaryOf(deps.config);
               const parentBoundary = boundaryOf(deps.config);
@@ -864,8 +868,9 @@ const { session, acceptance, steering } = beginChildRun({
                 },
               });
               // 派生执行继承父会话的插件工具，但不注册 `subagent`，从而禁止递归派生。
-              const media = createMediaStore({ boundary: boundaryOf(childConfig),
-                ...(typeof childConfig.workspaceRoot === 'string' ? { workspaceRoot: childConfig.workspaceRoot } : {}),
+              const media = createMediaStore({
+                boundary: boundaryOf(childConfig),
+                workspaceRoot: parentTrustRoot,
                 ...(typeof childConfig.userHome === 'string' ? { userHome: childConfig.userHome } : {}),
               }, id);
               let recordedScreenConsent = false;
@@ -1127,8 +1132,7 @@ const { session, acceptance, steering } = beginChildRun({
                       : failedRunResult(acceptance.runId, id,
                         typeof fields.code === 'string' ? fields.code : 'subagent_failed',
                         fields.diagnostics as KernelError['diagnostics'], validation, summary, evidenceOptions);
-                    const projectRoot = typeof childConfig.workspaceRoot === 'string' ? childConfig.workspaceRoot : boundaryOf(childConfig);
-                    return await publishRunResult(session.directory, workspaceIdentity(projectRoot), id,
+                    return await publishRunResult(session.directory, workspaceIdentity(parentTrustRoot), id,
                       acceptance.runId, childRunResult);
                   },
                   validateCompletion: () => assertDelegationCompletion(outputContract, structuredSubmitted) });

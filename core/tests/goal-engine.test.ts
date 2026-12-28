@@ -124,14 +124,16 @@ test('evaluateGoalContinuation and applyGoalEvaluation schedule durable rounds a
     const doneGoal = applyGoalEvaluation({ goalStore: store, goal: steerGoal, evaluation: completeEval }).goal;
     assert.equal(doneGoal.phase, 'complete');
 
-    // reconcilePendingGoalRounds aborts in-flight durable goal_round tasks and pauses active goals
+    // reconcilePendingGoalRounds aborts in-flight durable goal_round tasks owned by a dead process and pauses active goals
+    const deadDurable = createDurableEngine({ db, ownerId: 'dead-host-owner', ownerPid: 999999 });
     const restartGoal = store.setGoal({ sessionId: 's-restart', objective: 'survive restart', maxGoalRounds: 5 });
     const round1 = applyGoalEvaluation({
       goalStore: store,
       goal: restartGoal,
       evaluation: evaluateGoalContinuation({ goal: restartGoal, lastText: 'still working' }),
-      durable,
+      durable: deadDurable,
     });
+    deadDurable.close();
     assert.ok(round1.durableTaskId);
     const reconciled = reconcilePendingGoalRounds(durable, store, 's-restart');
     assert.equal(reconciled, 1);

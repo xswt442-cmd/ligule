@@ -25,6 +25,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '../shared/guards.js';
 import { emitTelemetry, telemetryEnabled, withTelemetryContext, type Telemetry } from './telemetry.js';
 
+function isPermissionDenialCode(code: string): boolean {
+  return code.startsWith('permission_') || code === 'ask_declined' || code === 'controller_declined';
+}
+
 export interface ToolCall {
   readonly id: string;
   readonly name: string;
@@ -160,6 +164,7 @@ export interface LoopSteeringInbox {
   startWork<TResult>(start: () => TResult): Promise<{ readonly started: true; readonly value: TResult } | { readonly started: false }>;
   startToolGroup<TResult>(start: () => TResult): Promise<{ readonly started: true; readonly value: TResult } | { readonly started: false }>;
   finishIfIdle(): Promise<boolean>;
+  hasPending?(): Promise<boolean>;
   close(state: 'cancelled' | 'invalidated'): Promise<void>;
 }
 
@@ -656,7 +661,7 @@ export function createLoop({
           }
           if (decision.decision !== 'accept') throw new KernelError('extension_hook_result_invalid');
         }
-        if (runOptions.steering !== undefined && !await runOptions.steering.finishIfIdle()) {
+        if (runOptions.steering !== undefined && runOptions.steering.hasPending !== undefined && await runOptions.steering.hasPending()) {
           if (runOptions.evaluateGoalContinuation !== undefined) {
             await runOptions.evaluateGoalContinuation({
               signal: controller.signal,
@@ -689,6 +694,20 @@ export function createLoop({
             runOptions.resumeSubruns?.();
             return false;
           }
+        }
+        if (runOptions.steering !== undefined && !await runOptions.steering.finishIfIdle()) {
+          if (runOptions.evaluateGoalContinuation !== undefined) {
+            await runOptions.evaluateGoalContinuation({
+              signal: controller.signal,
+              hasPendingSteer: true,
+              lastText: summary().text,
+              summary: summary(),
+            });
+          }
+          completionContext = '';
+          runOptions.onCompletionInvalidated?.();
+          runOptions.resumeSubruns?.();
+          return false;
         }
         await runOptions.finishSubruns?.();
         if (controller.signal.aborted) throw cancelled();
@@ -1190,7 +1209,7 @@ export function createLoop({
               reportActivity('tool');
               // Kernel 已将工具失败转换为稳定错误码并写入记录，因此循环可以将失败结果交给模型继续处理。
               // Kernel 内部故障和意外异常会中止本轮并向上抛出。
-              if (outcome.status === 'rejected' && outcome.reason instanceof KernelError && outcome.reason.code.startsWith('permission_')) {
+              if (outcome.status === 'rejected' && outcome.reason instanceof KernelError && isPermissionDenialCode(outcome.reason.code)) {
                 hadPermissionDenial = true;
               }
               if (outcome.status === 'rejected' && (!(outcome.reason instanceof KernelError) || outcome.reason instanceof KernelRuntimeError)) {
@@ -1220,8 +1239,8 @@ export function createLoop({
         const errorCodeValue = failureCode(error);
         const isCancelled = TURN_CANCEL_CODES.has(errorCodeValue);
         const isBudget = errorCodeValue === 'task_budget_exceeded' || errorCodeValue === 'task_budget_paused';
-        const isPermission = hadPermissionDenial || errorCodeValue.startsWith('permission_');
-        if (runOptions.onGoalInterrupted !== undefined && (isCancelled || isBudget || isPermission)) {
+        const isPermission = hadPermissionDenial || isPermissionDenialCode(errorCodeValue);
+        if (runOptions.onGoalInterrupted !== undefined) {
           try {
             await runOptions.onGoalInterrupted({
               aborted: isCancelled,

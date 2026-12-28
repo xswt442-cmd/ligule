@@ -181,9 +181,13 @@ export function reconcilePendingGoalRounds(
   );
   let reconciled = 0;
   for (const task of tasks) {
+    if (durable.isOwnerActive(task)) continue;
     durable.abort(task.id, 'interrupted by process restart; goal paused for human resume');
     const goal = goalStore.getGoal(task.ownerSessionId);
-    if (goal !== null && goal.phase === 'active') {
+    const checkpointGoalId = typeof (task.checkpoint as { goalId?: unknown } | null)?.goalId === 'string'
+      ? (task.checkpoint as { goalId: string }).goalId
+      : undefined;
+    if (goal !== null && goal.phase === 'active' && (checkpointGoalId === undefined || goal.id === checkpointGoalId)) {
       goalStore.updateGoal({
         id: goal.id,
         sessionId: goal.sessionId,

@@ -26,6 +26,7 @@ export interface RunSteeringInbox {
   startWork<TResult>(start: () => TResult): Promise<{ readonly started: true; readonly value: TResult } | { readonly started: false }>;
   startToolGroup<TResult>(start: () => TResult): Promise<{ readonly started: true; readonly value: TResult } | { readonly started: false }>;
   finishIfIdle(): Promise<boolean>;
+  hasPending(): Promise<boolean>;
   close(state: 'cancelled' | 'invalidated'): Promise<void>;
 }
 
@@ -95,6 +96,7 @@ export function createRunSteeringInbox(session: SessionLog, runId: string): RunS
       if (pending.length > 0) return { started: false as const };
       return { started: true as const, value: start() };
     }),
+    hasPending: () => serialize(() => pending.length > 0),
     finishIfIdle: () => serialize(() => {
       if (pending.length > 0) return false;
       accepting = false;

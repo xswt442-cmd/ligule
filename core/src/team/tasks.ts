@@ -230,6 +230,56 @@ function projectTasks(rows: readonly TeamTaskRow[], includeDeleted: boolean): re
   return results;
 }
 
+function projectSingleTask(rows: readonly TeamTaskRow[], targetId: string): TeamTask | undefined {
+  const byId = new Map<string, { readonly row: TeamTaskRow; readonly blockedBy: string[]; readonly writeScopes: string[] }>();
+  for (const row of rows) {
+    byId.set(row.id, {
+      row,
+      blockedBy: parseJsonStringArray(row.blocked_by_json),
+      writeScopes: parseJsonStringArray(row.write_scopes_json),
+    });
+  }
+  const target = byId.get(targetId);
+  if (target === undefined) return undefined;
+  const warnings: WriteScopeWarning[] = [];
+  const isActive = (status: TeamTaskRow['status']) => status === 'pending' || status === 'in_progress';
+  if (isActive(target.row.status) && target.writeScopes.length > 0) {
+    for (const peer of byId.values()) {
+      if (peer.row.id === targetId || !isActive(peer.row.status) || peer.writeScopes.length === 0) continue;
+      for (const scope of target.writeScopes) {
+        for (const otherScope of peer.writeScopes) {
+          if (scopesOverlap(scope, otherScope)) {
+            warnings.push(Object.freeze({
+              taskId: target.row.id,
+              otherTaskId: peer.row.id,
+              scope,
+              otherScope,
+            }));
+          }
+        }
+      }
+    }
+  }
+  const ready = target.row.status === 'pending'
+    && target.blockedBy.every((depId) => byId.get(depId)?.row.status === 'completed');
+  return Object.freeze({
+    id: target.row.id,
+    teamId: target.row.team_id,
+    revision: target.row.revision,
+    subject: target.row.subject,
+    description: target.row.description,
+    status: target.row.status,
+    ownerId: target.row.owner_id,
+    ownerName: target.row.owner_name,
+    blockedBy: Object.freeze(target.blockedBy),
+    writeScopes: Object.freeze(target.writeScopes),
+    ready,
+    writeScopeWarnings: Object.freeze(warnings),
+    createdAt: target.row.created_at,
+    updatedAt: target.row.updated_at,
+  });
+}
+
 function loadTeamRows(tx: SqliteDatabase, teamId: string): TeamTaskRow[] {
   return tx
     .prepare('SELECT * FROM team_tasks WHERE team_id = ? ORDER BY created_at ASC, id ASC;')
@@ -299,8 +349,7 @@ export function createTeamTaskStore(sqlite: SqliteDatabase): TeamTaskStore {
           now,
           now,
         );
-        const projected = projectTasks(loadTeamRows(tx, teamId), true);
-        const created = projected.find((task) => task.id === id);
+        const created = projectSingleTask(loadTeamRows(tx, teamId), id);
         if (created === undefined) {
           throw new KernelError('team_task_not_found', { detail: id });
         }
@@ -345,7 +394,7 @@ export function createTeamTaskStore(sqlite: SqliteDatabase): TeamTaskStore {
           ? normalizeWriteScopes(input.writeScopes)
           : parseJsonStringArray(existing.write_scopes_json);
 
-        if (input.blockedBy !== undefined) {
+        if (input.blockedBy !== undefined || (existing.status === 'deleted' && nextStatus !== 'deleted')) {
           assertDependenciesExistAndAcyclic(tx, teamId, id, nextBlockedBy);
         }
 
@@ -380,8 +429,7 @@ export function createTeamTaskStore(sqlite: SqliteDatabase): TeamTaskStore {
             detail: `task ${id} concurrent modification detected`,
           });
         }
-        const projected = projectTasks(loadTeamRows(tx, teamId), true);
-        const updated = projected.find((task) => task.id === id);
+        const updated = projectSingleTask(loadTeamRows(tx, teamId), id);
         if (updated === undefined) {
           throw new KernelError('team_task_not_found', { detail: id });
         }
@@ -392,8 +440,7 @@ export function createTeamTaskStore(sqlite: SqliteDatabase): TeamTaskStore {
     getTask(teamId: string, id: string): TeamTask {
       const normalizedTeam = requireNonEmpty(teamId, 'team_task_invalid', 'teamId');
       const normalizedId = requireNonEmpty(id, 'team_task_invalid', 'id');
-      const projected = projectTasks(loadTeamRows(sqlite, normalizedTeam), true);
-      const task = projected.find((item) => item.id === normalizedId);
+      const task = projectSingleTask(loadTeamRows(sqlite, normalizedTeam), normalizedId);
       if (task === undefined) {
         throw new KernelError('team_task_not_found', { detail: normalizedId });
       }

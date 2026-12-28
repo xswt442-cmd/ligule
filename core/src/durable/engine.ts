@@ -84,6 +84,8 @@ export interface DurableEngine {
   abort(taskId: string, reason?: string): DurableTaskRecord[];
   /** Scan persisted tasks on startup or tick: enforce no-replay for dispatched external side effects. */
   resume(): DurableResumeSummary;
+  /** Return whether the persisted task's owner process/engine is still alive. */
+  isOwnerActive(task: DurableTaskRecord): boolean;
   /** Stop the wake scheduler timer. */
   close(): void;
   /** Subscribe to wake events emitted by scheduler ticks and startup recovery. */
@@ -546,6 +548,10 @@ export function createDurableEngine(options: DurableEngineOptions): DurableEngin
       const result = cascadeTerminate(taskId, 'aborted', { code: 'durable_task_aborted', detail: reason });
       scheduler.reschedule();
       return result;
+    },
+
+    isOwnerActive(task) {
+      return isOwnedByActiveProcess(task, clock.now());
     },
 
     resume() {
