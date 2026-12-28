@@ -8,7 +8,9 @@ import type { ImAdapter, ImOutboundMessage } from '../types.js';
 
 export interface FeishuAdapterOptions {
   readonly id?: string;
-  readonly tokenEnv: string;
+  readonly tokenEnv?: string;
+  readonly appIdEnv?: string;
+  readonly appSecretEnv?: string;
   readonly encryptKeyEnv?: string;
   readonly apiBaseUrl?: string;
   readonly allowInsecureLoopback?: boolean;
@@ -23,69 +25,87 @@ export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & 
   const baseUrl = checkedAdapterBaseUrl(options.apiBaseUrl ?? 'https://open.feishu.cn', options.allowInsecureLoopback === true);
   const timeoutMs = options.timeoutMs ?? 10_000;
 
-  function requireToken(): string {
-    const token = process.env[options.tokenEnv];
-    if (!token || token.trim().length === 0) {
-      throw new KernelError('im_feishu_token_missing', { detail: options.tokenEnv });
+  let cachedToken: { readonly value: string; readonly expiresAt: number } | undefined;
+
+  async function requireToken(): Promise<string> {
+    if (options.tokenEnv !== undefined) {
+      const token = process.env[options.tokenEnv];
+      if (!token || token.trim().length === 0) {
+        throw new KernelError('im_feishu_token_missing', { detail: options.tokenEnv });
+      }
+      return token.trim();
     }
-    return token.trim();
+    if (options.appIdEnv !== undefined && options.appSecretEnv !== undefined) {
+      if (cachedToken !== undefined && cachedToken.expiresAt > Date.now() + 30_000) {
+        return cachedToken.value;
+      }
+      const appId = process.env[options.appIdEnv]?.trim();
+      const appSecret = process.env[options.appSecretEnv]?.trim();
+      if (!appId || !appSecret) {
+        throw new KernelError('im_feishu_token_missing', { detail: `${options.appIdEnv}/${options.appSecretEnv}` });
+      }
+      const response = await fetch(`${baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        throw new KernelError('im_feishu_auth_failed', { detail: String(response.status) });
+      }
+      const data = await response.json() as { code?: number; tenant_access_token?: string; expire?: number };
+      if (data.code !== 0 || typeof data.tenant_access_token !== 'string' || data.tenant_access_token.length === 0) {
+        throw new KernelError('im_feishu_auth_rejected', { detail: String(data.code) });
+      }
+      cachedToken = {
+        value: data.tenant_access_token,
+        expiresAt: Date.now() + (typeof data.expire === 'number' && data.expire > 0 ? data.expire * 1000 : 3_600_000),
+      };
+      return cachedToken.value;
+    }
+    throw new KernelError('im_feishu_token_missing', { detail: 'configure tokenEnv or appIdEnv+appSecretEnv' });
+  }
+
+  async function postMessage(
+    chatKey: string,
+    msgType: 'text' | 'interactive',
+    content: Record<string, unknown>,
+  ): Promise<{ readonly platformRef?: string }> {
+    const token = await requireToken();
+    const response = await fetch(`${baseUrl}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        receive_id: chatKey,
+        msg_type: msgType,
+        content: JSON.stringify(content),
+      }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      throw new KernelError('im_feishu_send_failed', { detail: String(response.status) });
+    }
+    const data = await response.json() as { code?: number; data?: { message_id?: string } };
+    if (data.code !== 0) {
+      throw new KernelError('im_feishu_send_rejected', { detail: String(data.code) });
+    }
+    return data.data?.message_id === undefined
+      ? {}
+      : { platformRef: data.data.message_id };
   }
 
   return {
     id,
-    async sendMessage(message: ImOutboundMessage): Promise<{ readonly platformRef?: string }> {
-      const token = requireToken();
-      const response = await fetch(`${baseUrl}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          receive_id: message.chatKey,
-          msg_type: 'text',
-          content: JSON.stringify({ text: message.text }),
-        }),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) {
-        throw new KernelError('im_feishu_send_failed', { detail: String(response.status) });
-      }
-      const data = await response.json() as { code?: number; data?: { message_id?: string } };
-      if (data.code !== 0) {
-        throw new KernelError('im_feishu_send_rejected', { detail: String(data.code) });
-      }
-      return data.data?.message_id === undefined
-        ? {}
-        : { platformRef: data.data.message_id };
+    sendMessage(message: ImOutboundMessage): Promise<{ readonly platformRef?: string }> {
+      return postMessage(message.chatKey, 'text', { text: message.text });
     },
-    async sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }> {
-      const token = requireToken();
-      const response = await fetch(`${baseUrl}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          receive_id: message.chatKey,
-          msg_type: 'interactive',
-          content: JSON.stringify(card),
-        }),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) {
-        throw new KernelError('im_feishu_send_failed', { detail: String(response.status) });
-      }
-      const data = await response.json() as { code?: number; data?: { message_id?: string } };
-      if (data.code !== 0) {
-        throw new KernelError('im_feishu_send_rejected', { detail: String(data.code) });
-      }
-      return data.data?.message_id === undefined
-        ? {}
-        : { platformRef: data.data.message_id };
+    sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }> {
+      return postMessage(message.chatKey, 'interactive', card);
     },
     verifyEventSignature(timestamp: string, nonce: string, rawBody: string, signature: string): boolean {
       const encryptKey = options.encryptKeyEnv ? process.env[options.encryptKeyEnv] : undefined;

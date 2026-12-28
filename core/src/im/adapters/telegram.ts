@@ -124,6 +124,10 @@ export function createTelegramAdapter(options: TelegramAdapterOptions): ImAdapte
       if (!response.ok) {
         throw new KernelError('im_telegram_callback_failed', { detail: String(response.status) });
       }
+      const data = await response.json() as { ok?: boolean };
+      if (data.ok !== true) {
+        throw new KernelError('im_telegram_callback_rejected');
+      }
     },
   };
 }

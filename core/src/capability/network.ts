@@ -425,11 +425,11 @@ export interface NetworkRequestOptions {
   readonly redactSecrets?: readonly string[];
 }
 
-/** Send one bounded HTTP(S) request pinned to the exact addresses covered by an approved NetworkTarget. */
-export async function requestNetworkTarget(
+/** Send one bounded HTTP(S) request returning raw bytes without UTF-8 decoding. */
+export async function requestNetworkBinaryTarget(
   approved: NetworkTarget,
   options: NetworkRequestOptions,
-): Promise<{ status: number; text: string; bytes: number; contentType: string; addresses: string[] }> {
+): Promise<{ status: number; bytes: Buffer; contentType: string; addresses: string[] }> {
   if (approved.failure !== undefined || (approved.scheme !== 'http:' && approved.scheme !== 'https:')) {
     throw new KernelError('network_target_invalid', { detail: `${approved.url} is not a valid HTTP(S) target` });
   }
@@ -470,13 +470,6 @@ export async function requestNetworkTarget(
   const address = approved.addresses[0]!;
   const cancel = AbortSignal.any([AbortSignal.timeout(options.timeoutMs), ...(options.signal === undefined ? [] : [options.signal])]);
   const hostHeader = hostHeaderFor(approved.scheme, approved.host, port);
-  const redact = (value: string): string => {
-    let out = value;
-    for (const secret of options.redactSecrets ?? []) {
-      if (secret !== '') out = out.replaceAll(secret, '[redacted]');
-    }
-    return out;
-  };
   return new Promise((resolve, reject) => {
     let request: ReturnType<typeof httpRequest> | undefined;
     let settled = false;
@@ -529,8 +522,7 @@ export async function requestNetworkTarget(
           settled = true;
           resolve({
             status,
-            text: redact(Buffer.concat(chunks).toString('utf8')),
-            bytes,
+            bytes: Buffer.concat(chunks),
             contentType: typeof response.headers['content-type'] === 'string' ? response.headers['content-type'] : '',
             addresses: [address],
           });
@@ -544,6 +536,28 @@ export async function requestNetworkTarget(
     if (payload !== undefined) request.end(payload);
     else request.end();
   });
+}
+
+/** Send one bounded HTTP(S) request pinned to the exact addresses covered by an approved NetworkTarget. */
+export async function requestNetworkTarget(
+  approved: NetworkTarget,
+  options: NetworkRequestOptions,
+): Promise<{ status: number; text: string; bytes: number; contentType: string; addresses: string[] }> {
+  const response = await requestNetworkBinaryTarget(approved, options);
+  const redact = (value: string): string => {
+    let out = value;
+    for (const secret of options.redactSecrets ?? []) {
+      if (secret !== '') out = out.replaceAll(secret, '[redacted]');
+    }
+    return out;
+  };
+  return {
+    status: response.status,
+    text: redact(response.bytes.toString('utf8')),
+    bytes: response.bytes.length,
+    contentType: response.contentType,
+    addresses: response.addresses,
+  };
 }
 
 const POST_BODY_LIMIT = 64 * 1024;

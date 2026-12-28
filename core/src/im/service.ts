@@ -4,7 +4,7 @@
  * auto-retried), SSRF-safe media fetching, and `source = 'im'` permission isolation.
  */
 import { createHash } from 'node:crypto';
-import { classifyAddress, requestNetworkTarget, resolveTarget } from '../capability/network.js';
+import { classifyAddress, requestNetworkBinaryTarget, resolveTarget } from '../capability/network.js';
 import { KernelError } from '../errors.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import type {
@@ -44,11 +44,7 @@ export function contentHashOfOutbound(message: ImOutboundMessage): string {
 export function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (lower === 'localhost') return true;
-  try {
-    return classifyAddress(lower) === 'loopback';
-  } catch {
-    return false;
-  }
+  return classifyAddress(lower) === 'loopback';
 }
 
 async function resolveSafeMediaTarget(rawUrl: string) {
@@ -266,13 +262,18 @@ export function createImService(options: ImServiceOptions = {}): ImService {
     },
     async fetchMedia(rawUrl: string, timeoutMs = DEFAULT_MEDIA_TIMEOUT_MS) {
       const target = await resolveSafeMediaTarget(rawUrl);
-      const response = await requestNetworkTarget(target, {
-        method: 'GET',
-        maxBytes: maxMediaBytes,
-        timeoutMs,
-      });
-      if (response.status >= 300 && response.status < 400) {
-        throw new KernelError('im_media_redirect_blocked', { detail: String(response.status) });
+      let response: Awaited<ReturnType<typeof requestNetworkBinaryTarget>>;
+      try {
+        response = await requestNetworkBinaryTarget(target, {
+          method: 'GET',
+          maxBytes: maxMediaBytes,
+          timeoutMs,
+        });
+      } catch (error) {
+        if (error instanceof KernelError && error.code === 'network_redirect_denied') {
+          throw new KernelError('im_media_redirect_blocked', { detail: error.detail });
+        }
+        throw error;
       }
       if (response.status < 200 || response.status >= 300) {
         throw new KernelError('im_media_fetch_failed', { detail: String(response.status) });
@@ -280,7 +281,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       return {
         url: target.url,
         contentType: response.contentType || 'application/octet-stream',
-        bytes: Buffer.from(response.text, 'utf8'),
+        bytes: response.bytes,
       };
     },
     assertApprovalBoundary,
