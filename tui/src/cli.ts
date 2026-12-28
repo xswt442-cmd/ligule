@@ -2040,7 +2040,26 @@ if (invalidLanguage) {
           grantId: grantFlag,
           promptTemplate,
         });
-        console.log(jsonFlag ? JSON.stringify({ ok: true, automation: created }) : `${created.id}\t${created.name}\t${created.nextRunAt ?? ''}`);
+        let daemonNotified = false;
+        try {
+          const { connectDaemonClient, isProcessAlive, readDaemonControlDescriptor } = await import('@ligule/core/daemon.js');
+          const descriptor = await readDaemonControlDescriptor();
+          if (descriptor !== undefined && isProcessAlive(descriptor.pid)) {
+            const client = await connectDaemonClient(descriptor, 'cli');
+            try {
+              await client.request('automation.reconcile', {}, 2_000);
+              daemonNotified = true;
+            } finally {
+              client.close();
+            }
+          }
+        } catch (notifyError) {
+          const code = errorFields(notifyError).code;
+          if (code !== 'ENOENT' && code !== 'ECONNREFUSED') {
+            process.stderr.write(`schedule_daemon_notify_failed: ${code ?? String(notifyError)}\n`);
+          }
+        }
+        console.log(jsonFlag ? JSON.stringify({ ok: true, automation: created, daemonNotified }) : `${created.id}\t${created.name}\t${created.nextRunAt ?? ''}`);
       } else if (sub === 'enable' || sub === 'disable') {
         const id = rest[1];
         if (!id) throw new KernelError('cli_schedule_id_required');
@@ -2055,7 +2074,28 @@ if (invalidLanguage) {
           await requireDelegationGrant(delegationPathOf(), existing.grantId, existing.workspaceIdentity);
         }
         const updated = setAutomationEnabled(storage.sqlite, id, sub === 'enable');
-        console.log(jsonFlag ? JSON.stringify({ ok: true, automation: updated }) : `${updated.id}\t${updated.enabled ? 'enabled' : 'disabled'}`);
+        let daemonNotified = false;
+        if (sub === 'enable') {
+          try {
+            const { connectDaemonClient, isProcessAlive, readDaemonControlDescriptor } = await import('@ligule/core/daemon.js');
+            const descriptor = await readDaemonControlDescriptor();
+            if (descriptor !== undefined && isProcessAlive(descriptor.pid)) {
+              const client = await connectDaemonClient(descriptor, 'cli');
+              try {
+                await client.request('automation.reconcile', {}, 2_000);
+                daemonNotified = true;
+              } finally {
+                client.close();
+              }
+            }
+          } catch (notifyError) {
+            const code = errorFields(notifyError).code;
+            if (code !== 'ENOENT' && code !== 'ECONNREFUSED') {
+              process.stderr.write(`schedule_daemon_notify_failed: ${code ?? String(notifyError)}\n`);
+            }
+          }
+        }
+        console.log(jsonFlag ? JSON.stringify({ ok: true, automation: updated, ...(sub === 'enable' ? { daemonNotified } : {}) }) : `${updated.id}\t${updated.enabled ? 'enabled' : 'disabled'}`);
       } else if (sub === 'remove') {
         const id = rest[1];
         if (!id) throw new KernelError('cli_schedule_id_required');

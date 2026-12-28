@@ -221,19 +221,44 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
       }
 
       const createdAt = now();
-      const claimed = db.transaction((tx) => {
-        const existing = tx.prepare('SELECT event_id, status FROM automation_deliveries WHERE event_id = ?;')
-          .get(eventId) as unknown as { event_id: string; status: string } | undefined;
-        if (existing !== undefined) return false;
+      const existingDelivery = db.transaction((tx) => {
+        const existing = tx.prepare(
+          'SELECT event_id, session_id, run_id, status FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
+        ).get(automationId, eventId) as unknown as {
+          event_id: string;
+          session_id: string | null;
+          run_id: string | null;
+          status: string;
+        } | undefined;
+        if (existing !== undefined) return existing;
         tx.prepare(`
           INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
           VALUES (?, ?, NULL, NULL, 'accepted', ?);
         `).run(eventId, automationId, createdAt);
-        return true;
+        return undefined;
       });
 
-      if (!claimed) {
-        writeJson(res, 200, { ok: true, deduplicated: true, eventId });
+      if (existingDelivery !== undefined) {
+        if (existingDelivery.status === 'succeeded') {
+          writeJson(res, 200, {
+            ok: true,
+            deduplicated: true,
+            eventId,
+            status: 'succeeded',
+            ...(existingDelivery.session_id === null ? {} : { sessionId: existingDelivery.session_id }),
+            ...(existingDelivery.run_id === null ? {} : { runId: existingDelivery.run_id }),
+          });
+        } else if (existingDelivery.status === 'accepted') {
+          writeJson(res, 202, { ok: true, deduplicated: true, eventId, status: 'accepted' });
+        } else {
+          writeJson(res, 409, {
+            ok: false,
+            deduplicated: true,
+            eventId,
+            status: existingDelivery.status,
+            error: 'webhook_delivery_not_succeeded',
+          });
+        }
         return;
       }
 
@@ -245,8 +270,8 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
         db.prepare(`
           UPDATE automation_deliveries
           SET status = 'failed'
-          WHERE event_id = ?;
-        `).run(eventId);
+          WHERE automation_id = ? AND event_id = ?;
+        `).run(automationId, eventId);
         db.prepare(`
           UPDATE automations
           SET last_run_at = ?, last_status = 'failed', updated_at = ?
@@ -258,8 +283,8 @@ export async function createWebhookServer(options: WebhookServerOptions): Promis
       db.prepare(`
         UPDATE automation_deliveries
         SET session_id = ?, run_id = ?, status = ?
-        WHERE event_id = ?;
-      `).run(result.sessionId ?? null, result.runId ?? null, result.status, eventId);
+        WHERE automation_id = ? AND event_id = ?;
+      `).run(result.sessionId ?? null, result.runId ?? null, result.status, automationId, eventId);
       db.prepare(`
         UPDATE automations
         SET last_run_at = ?, last_status = ?, updated_at = ?

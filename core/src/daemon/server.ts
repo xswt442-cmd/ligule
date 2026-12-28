@@ -402,39 +402,6 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (!(await isTrusted(grant.projectRoot))) {
         return { status: 'failed', errorCode: 'control_project_untrusted' };
       }
-      if (options.hostFactory !== undefined) {
-        const ws = await ensureWorkspace(grant.projectRoot);
-        if (ws.host === undefined) {
-          return { status: 'failed', errorCode: 'daemon_workspace_host_unavailable' };
-        }
-        injectedHost = ws.host;
-        const controlConnection: HostClientConnection = {
-          notify() {},
-          request() {
-            return Promise.reject(new KernelError('control_operator_required'));
-          },
-          [HOST_CONNECTION_TRUST]: { permissionControl: false },
-        } as HostClientConnection;
-        injectedConnection = controlConnection;
-        const created = await ws.host.handle({
-          method: 'session.create',
-          params: { projectRoot: ws.root },
-        }, controlConnection) as { sessionId?: string; id?: string };
-        const sessionId = typeof created.sessionId === 'string' ? created.sessionId : (typeof created.id === 'string' ? created.id : undefined);
-        if (!sessionId) {
-          return { status: 'failed', errorCode: 'automation_session_create_failed' };
-        }
-        injectedSessionId = sessionId;
-        const started = await ws.host.handle({
-          method: 'run.start',
-          params: { sessionId, input: input.prompt },
-        }, controlConnection) as { runId?: string };
-        return {
-          status: 'succeeded',
-          sessionId,
-          ...(typeof started.runId === 'string' ? { runId: started.runId } : {}),
-        };
-      }
       const loadEnv = (root: string) => loadHostEnvironment(root, SHIPPED_MODES_DIR);
       const { layers, ...environment } = await loadEnv(grant.projectRoot);
       const capabilities = await createInteractivePermissionContext({
@@ -476,9 +443,25 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         const operationId = typeof started.operationId === 'string' ? started.operationId : undefined;
         let runId = typeof started.runId === 'string' ? started.runId : undefined;
         if (operationId !== undefined) {
-          const settled = await grantControl.await(operationId, 600_000) as { runId?: string; state?: string; code?: string };
+          const MAX_DISPATCH_WAIT_MS = 600_000;
+          const CONTROL_AWAIT_CHUNK_MS = 300_000;
+          const deadline = Date.now() + MAX_DISPATCH_WAIT_MS;
+          let settled = await grantControl.await(operationId, CONTROL_AWAIT_CHUNK_MS) as { runId?: string; state?: string; code?: string; timedOut?: boolean };
+          while (settled.state === 'running' && Date.now() < deadline) {
+            const remaining = Math.min(CONTROL_AWAIT_CHUNK_MS, Math.max(1, deadline - Date.now()));
+            settled = await grantControl.await(operationId, remaining) as { runId?: string; state?: string; code?: string; timedOut?: boolean };
+          }
           if (runId === undefined && typeof settled.runId === 'string') runId = settled.runId;
-          if (settled.state === 'failed' || settled.state === 'cancelled') {
+          if (settled.state === 'running') {
+            await grantControl.cancel(operationId).catch(() => undefined);
+            return {
+              status: 'failed',
+              sessionId: created.sessionId,
+              ...(runId === undefined ? {} : { runId }),
+              errorCode: 'automation_run_timeout',
+            };
+          }
+          if (settled.state !== 'done') {
             return {
               status: 'failed',
               sessionId: created.sessionId,
@@ -856,6 +839,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           return;
         case 'im.status':
           replyOk(imService.status());
+          return;
+        case 'automation.reconcile':
+          replyOk({ ok: true, scheduled: cronScheduler.reconcile() });
           return;
         case 'daemon.stop':
           if (client.tokenKind !== 'ui') {
@@ -1316,6 +1302,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     },
   });
   let webhookServer: WebhookServer | undefined;
+  let cronReconcileTimer: NodeJS.Timeout | undefined;
 
   const start = async (): Promise<DaemonDescriptor> => {
     if (server !== undefined) return descriptor;
@@ -1392,6 +1379,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
     };
     try {
       cronScheduler.start();
+      cronReconcileTimer = setInterval(() => {
+        try { cronScheduler.reconcile(); } catch { /* logged inside reconcile */ }
+      }, 10_000);
+      cronReconcileTimer.unref();
       const resumeReport = durable.resume();
       const reconciled = await runReconcilePass(resumeReport);
       if (reconciled.some((item) => item.deferred === true)) {
@@ -1432,7 +1423,8 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (heartbeatTimer !== undefined) { clearInterval(heartbeatTimer); heartbeatTimer = undefined; }
       if (memoryWakeRetryTimer !== undefined) { clearTimeout(memoryWakeRetryTimer); memoryWakeRetryTimer = undefined; }
       if (reconcileRetryTimer !== undefined) { clearTimeout(reconcileRetryTimer); reconcileRetryTimer = undefined; }
-      cronScheduler.close();
+      if (cronReconcileTimer !== undefined) { clearInterval(cronReconcileTimer); cronReconcileTimer = undefined; }
+      await cronScheduler.close();
       if (webhookServer !== undefined) {
         const activeWebhook = webhookServer;
         webhookServer = undefined;
@@ -1477,8 +1469,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         clearTimeout(reconcileRetryTimer);
         reconcileRetryTimer = undefined;
       }
+      if (cronReconcileTimer !== undefined) {
+        clearInterval(cronReconcileTimer);
+        cronReconcileTimer = undefined;
+      }
       unregisterDaemonMemoryWake();
-      cronScheduler.close();
+      await cronScheduler.close();
       if (webhookServer !== undefined) {
         const activeWebhook = webhookServer;
         webhookServer = undefined;

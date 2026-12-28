@@ -310,8 +310,9 @@ export interface CronSchedulerOptions {
 export interface CronScheduler {
   start(): void;
   schedule(automationId: string): void;
+  reconcile(options?: { readonly runDue?: boolean }): number;
   runDue(): Promise<number>;
-  close(): void;
+  close(): Promise<void>;
 }
 
 function cronTaskRequestId(automationId: string): string {
@@ -327,6 +328,9 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
   const { db, durable, validateGrant, onTrigger } = options;
   let unregisterWake: (() => void) | undefined;
   let inFlight = false;
+  let pendingWake = false;
+  let closed = false;
+  let activeRunPromise: Promise<number> | undefined;
   const activeRunIds = new Set<string>();
 
   function ensureDurableTask(automation: AutomationRecord, wakeAt: number): DurableTaskRecord {
@@ -368,84 +372,210 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
   }
 
   async function executeDueAutomation(automation: AutomationRecord, scheduledFor: number): Promise<void> {
-    if (activeRunIds.has(automation.id)) return;
+    if (closed || activeRunIds.has(automation.id)) return;
     activeRunIds.add(automation.id);
-    const now = durable.clock.now();
-    let status: 'succeeded' | 'failed' = 'failed';
-    let sessionId: string | undefined;
-    let runId: string | undefined;
-    let lastError: string | undefined;
+    const eventId = `cron:${automation.id}:${scheduledFor}`;
     try {
-      await validateGrant(automation);
-      const outcome = await onTrigger({ automation, scheduledFor, triggeredAt: now });
-      status = outcome.status;
-      sessionId = outcome.sessionId;
-      runId = outcome.runId;
-      lastError = outcome.errorCode;
-    } catch (error) {
-      status = 'failed';
-      lastError = error instanceof Error ? error.message : String(error);
-    } finally {
+      const startedAt = durable.clock.now();
+      let status: 'succeeded' | 'failed' | 'unknown' = 'failed';
+      let sessionId: string | undefined;
+      let runId: string | undefined;
+      let lastError: string | undefined;
+      let claimed = false;
+
+      try {
+        await validateGrant(automation);
+      } catch (error) {
+        status = 'failed';
+        lastError = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`cron_automation_failed (${automation.id}): ${lastError}\n`);
+        try {
+          const latest = getAutomation(db, automation.id);
+          if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.nextRunAt === scheduledFor) {
+            const finishedAt = durable.clock.now();
+            db.prepare(`
+              INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
+              VALUES (?, ?, NULL, NULL, 'failed', ?)
+              ON CONFLICT(automation_id, event_id) DO UPDATE SET
+                status = excluded.status;
+            `).run(eventId, automation.id, finishedAt);
+            if (latest.scheduleExpr) {
+              const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(finishedAt, scheduledFor));
+              db.prepare(`
+                UPDATE automations
+                SET last_run_at = ?, last_status = 'failed', next_run_at = ?, updated_at = ?
+                WHERE id = ? AND enabled = 1;
+              `).run(finishedAt, nextRunAt, finishedAt, automation.id);
+              ensureDurableTask(latest, nextRunAt);
+            }
+          }
+        } catch (persistError) {
+          process.stderr.write(`cron_persist_failed (${automation.id}): ${persistError instanceof Error ? persistError.message : String(persistError)}\n`);
+        }
+        return;
+      }
+
+      if (closed) return;
+      const latestBefore = getAutomation(db, automation.id);
+      if (
+        latestBefore === undefined
+        || !latestBefore.enabled
+        || latestBefore.kind !== 'cron'
+        || latestBefore.nextRunAt !== scheduledFor
+      ) {
+        return;
+      }
+
+      // Atomically claim (automationId, eventId) before invoking onTrigger so a
+      // crash between dispatch and receipt update never re-dispatches the window.
+      try {
+        claimed = db.transaction((tx) => {
+          const existing = tx.prepare(
+            'SELECT status FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
+          ).get(automation.id, eventId) as unknown as { status: string } | undefined;
+          if (existing !== undefined) {
+            if (existing.status === 'dispatched') {
+              tx.prepare(
+                "UPDATE automation_deliveries SET status = 'unknown' WHERE automation_id = ? AND event_id = ?;",
+              ).run(automation.id, eventId);
+            }
+            return false;
+          }
+          tx.prepare(
+            "INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at) VALUES (?, ?, NULL, NULL, 'dispatched', ?);",
+          ).run(eventId, automation.id, startedAt);
+          return true;
+        });
+      } catch (claimError) {
+        process.stderr.write(`cron_claim_failed (${automation.id}): ${claimError instanceof Error ? claimError.message : String(claimError)}\n`);
+        return;
+      }
+
+      if (!claimed) {
+        process.stderr.write(`cron_window_already_claimed (${automation.id}): ${scheduledFor}\n`);
+        try {
+          const nowAfterClaim = durable.clock.now();
+          if (latestBefore.scheduleExpr) {
+            const nextRunAt = nextCronTime(latestBefore.scheduleExpr, Math.max(nowAfterClaim, scheduledFor));
+            db.prepare(`
+              UPDATE automations
+              SET last_run_at = ?, last_status = 'unknown', next_run_at = ?, updated_at = ?
+              WHERE id = ? AND enabled = 1;
+            `).run(nowAfterClaim, nextRunAt, nowAfterClaim, automation.id);
+            ensureDurableTask(latestBefore, nextRunAt);
+          }
+        } catch (persistError) {
+          process.stderr.write(`cron_persist_failed (${automation.id}): ${persistError instanceof Error ? persistError.message : String(persistError)}\n`);
+        }
+        return;
+      }
+
+      try {
+        const outcome = await onTrigger({ automation: latestBefore, scheduledFor, triggeredAt: startedAt });
+        status = outcome.status;
+        sessionId = outcome.sessionId;
+        runId = outcome.runId;
+        lastError = outcome.errorCode;
+      } catch (error) {
+        status = 'failed';
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+
       if (lastError !== undefined) {
         process.stderr.write(`cron_automation_failed (${automation.id}): ${lastError}\n`);
       }
-      db.prepare(`
-        INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(event_id) DO UPDATE SET
-          session_id = excluded.session_id,
-          run_id = excluded.run_id,
-          status = excluded.status;
-      `).run(`cron:${automation.id}:${scheduledFor}`, automation.id, sessionId ?? null, runId ?? null, status, now);
-      const latest = getAutomation(db, automation.id);
-      if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.scheduleExpr) {
-        const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(now, scheduledFor));
+
+      try {
+        const finishedAt = durable.clock.now();
         db.prepare(`
-          UPDATE automations
-          SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
-          WHERE id = ? AND enabled = 1;
-        `).run(now, status, nextRunAt, now, automation.id);
-        ensureDurableTask(latest, nextRunAt);
-      } else if (latest !== undefined) {
-        db.prepare(`
-          UPDATE automations
-          SET last_run_at = ?, last_status = ?, updated_at = ?
-          WHERE id = ?;
-        `).run(now, status, now, automation.id);
+          UPDATE automation_deliveries
+          SET session_id = ?, run_id = ?, status = ?
+          WHERE automation_id = ? AND event_id = ?;
+        `).run(sessionId ?? null, runId ?? null, status, automation.id, eventId);
+        const latest = getAutomation(db, automation.id);
+        if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.scheduleExpr) {
+          const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(finishedAt, scheduledFor));
+          db.prepare(`
+            UPDATE automations
+            SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
+            WHERE id = ? AND enabled = 1;
+          `).run(finishedAt, status, nextRunAt, finishedAt, automation.id);
+          ensureDurableTask(latest, nextRunAt);
+        } else if (latest !== undefined) {
+          db.prepare(`
+            UPDATE automations
+            SET last_run_at = ?, last_status = ?, updated_at = ?
+            WHERE id = ?;
+          `).run(finishedAt, status, finishedAt, automation.id);
+        }
+      } catch (persistError) {
+        process.stderr.write(`cron_persist_failed (${automation.id}): ${persistError instanceof Error ? persistError.message : String(persistError)}\n`);
       }
+    } finally {
       activeRunIds.delete(automation.id);
     }
   }
 
-  async function runDue(): Promise<number> {
-    if (inFlight) return 0;
-    inFlight = true;
-    try {
-      const now = durable.clock.now();
-      const dueRows = db.prepare(`
-        SELECT * FROM automations
-        WHERE kind = 'cron' AND enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
-        ORDER BY next_run_at ASC;
-      `).all(now) as unknown as RawAutomationRow[];
-      let triggered = 0;
-      for (const row of dueRows) {
-        const automation = rowToRecord(row);
-        const scheduledFor = automation.nextRunAt ?? now;
-        await executeDueAutomation(automation, scheduledFor);
-        triggered += 1;
-      }
-      return triggered;
-    } finally {
-      inFlight = false;
+  function runDue(): Promise<number> {
+    if (closed) return Promise.resolve(0);
+    if (inFlight) {
+      pendingWake = true;
+      return Promise.resolve(0);
     }
+    inFlight = true;
+    const run = (async () => {
+      let triggered = 0;
+      try {
+        do {
+          pendingWake = false;
+          const now = durable.clock.now();
+          const dueRows = db.prepare(`
+            SELECT * FROM automations
+            WHERE kind = 'cron' AND enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
+            ORDER BY next_run_at ASC;
+          `).all(now) as unknown as RawAutomationRow[];
+          for (const row of dueRows) {
+            if (closed) break;
+            const automation = rowToRecord(row);
+            const scheduledFor = automation.nextRunAt ?? now;
+            await executeDueAutomation(automation, scheduledFor);
+            triggered += 1;
+          }
+        } while (pendingWake && !closed);
+        return triggered;
+      } finally {
+        inFlight = false;
+        activeRunPromise = undefined;
+      }
+    })();
+    activeRunPromise = run;
+    return run;
+  }
+
+  function reconcile(reconcileOptions?: { readonly runDue?: boolean }): number {
+    if (closed) return 0;
+    const crons = listAutomations(db, 'cron').filter((a) => a.enabled);
+    const now = durable.clock.now();
+    let hasDue = false;
+    for (const cron of crons) {
+      scheduleOne(cron.id);
+      const current = getAutomation(db, cron.id);
+      if (current !== undefined && current.enabled && current.nextRunAt !== null && current.nextRunAt <= now) {
+        hasDue = true;
+      }
+    }
+    if (hasDue && reconcileOptions?.runDue !== false) {
+      void runDue().catch((error: unknown) => {
+        process.stderr.write(`cron_reconcile_failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      });
+    }
+    return crons.length;
   }
 
   return {
     start() {
-      const crons = listAutomations(db, 'cron').filter((a) => a.enabled);
-      for (const cron of crons) {
-        scheduleOne(cron.id);
-      }
+      closed = false;
+      reconcile({ runDue: false });
       if (unregisterWake === undefined) {
         unregisterWake = durable.registerWakeHandler((tasks) => {
           const hasCron = tasks.some((t) => t.kind === CRON_TASK_KIND);
@@ -458,10 +588,16 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
       }
     },
     schedule: scheduleOne,
+    reconcile,
     runDue,
-    close() {
+    async close() {
+      closed = true;
+      pendingWake = false;
       unregisterWake?.();
       unregisterWake = undefined;
+      if (activeRunPromise !== undefined) {
+        await activeRunPromise.catch(() => undefined);
+      }
     },
   };
 }
