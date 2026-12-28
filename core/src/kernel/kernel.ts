@@ -112,6 +112,8 @@ export interface ToolDefinition<TArgs = unknown> {
   readonly disclosure?: boolean;
   readonly readOnly?: boolean;
   readonly access?: PermissionAccess;
+  readonly manualApprovalRequired?: boolean;
+  readonly manualApprovalReason?: string;
   readonly targetArgument?: string;
   readonly networkTarget?: string;
   readonly commandArgument?: string;
@@ -179,6 +181,8 @@ export interface KernelOptions {
   readonly fileWriteQueue?: FileWriteQueue;
   /** Shared by kernels rebuilt for one Host Session and trusted UI file saves. */
   readonly fileChangeStore?: FileChangeStore;
+  /** Parent project root used for trust verification when a child runs in an isolated worktree. */
+  readonly trustWorkspaceRoot?: string;
 }
 
 export interface Kernel {
@@ -261,6 +265,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
   const session = options.session;
   if (session === undefined && options.fileChangeStore !== undefined) throw new KernelError('file_change_store_requires_session');
   const fileChangeStore = session === undefined ? undefined : options.fileChangeStore ?? createFileChangeStore(session);
+  const trustWorkspaceRoot = options.trustWorkspaceRoot;
   const extensionHooks = options.extensionHooks;
   const taskBudget = options.taskBudget;
   const fileWriteQueue = options.fileWriteQueue ?? createFileWriteQueue();
@@ -438,6 +443,8 @@ export function createKernel(options: KernelOptions = {}): Kernel {
         // 工具可声明重试是否会产生额外副作用；该声明只用于恢复说明，不参与权限判定。
         readOnly: tool.readOnly === true,
         access,
+        manualApprovalRequired: tool.manualApprovalRequired === true,
+        manualApprovalReason: typeof tool.manualApprovalReason === 'string' && tool.manualApprovalReason !== '' ? tool.manualApprovalReason : undefined,
         targetArgument: typeof tool.targetArgument === 'string' ? tool.targetArgument : undefined,
         networkTarget: tool.networkTarget,
         commandArgument: typeof tool.commandArgument === 'string' ? tool.commandArgument : undefined,
@@ -676,7 +683,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       }
       let approvedScriptBinding: ScriptBinding | undefined;
       let scriptBindingError: KernelError | undefined;
-      let requiresManualApproval = false;
+      let requiresManualApproval = tool.manualApprovalRequired === true;
       let requiresWorkspaceTrust = false;
       let scriptWorkspaceRoot: string | undefined;
       let beforeToolHooksRun = false;
@@ -762,7 +769,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
           }
           try {
             requiresWorkspaceTrust = await requiresTrustedWorkspaceCommand(commandText, shell);
-            const trusted = requiresWorkspaceTrust ? await isTrusted(workspaceRoot) : activePermission.workspaceTrusted;
+            const trusted = requiresWorkspaceTrust ? await isTrusted(trustWorkspaceRoot ?? workspaceRoot) : activePermission.workspaceTrusted;
             callPermission = permissionWithWorkspaceTrust(activePermission, trusted);
             scriptBinding = await bindScript({ command: commandText, shell, boundary, workspaceRoot, cwd: workingDirectory, permission: callPermission });
             requiresManualApproval = await requiresManualApprovalForProjectCommand(commandText, shell);
@@ -778,7 +785,8 @@ export function createKernel(options: KernelOptions = {}): Kernel {
           ...(FILE_WRITE_TOOLS.has(name)
             ? { fileBoundary: boundaryOf(config), workingDirectory: workingDirectoryOf(config) }
             : {}),
-          ...(requiresManualApproval ? { requiresManualApproval: true } : {}),
+          ...(requiresManualApproval || tool.manualApprovalRequired === true ? { requiresManualApproval: true } : {}),
+          ...(tool.manualApprovalReason === undefined ? {} : { manualApprovalReason: tool.manualApprovalReason }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(scriptBindingError === undefined ? {} : { scriptBindingError: { code: scriptBindingError.code, detail: scriptBindingError.detail ?? scriptBindingError.code } }),
         });
@@ -830,7 +838,7 @@ export function createKernel(options: KernelOptions = {}): Kernel {
       }
       if (requiresWorkspaceTrust && scriptWorkspaceRoot !== undefined) {
         try {
-          if (!(await isTrusted(scriptWorkspaceRoot))) throw new KernelError('exec_workspace_untrusted', { detail: 'the project trust was revoked before the command started' });
+          if (!(await isTrusted(trustWorkspaceRoot ?? scriptWorkspaceRoot))) throw new KernelError('exec_workspace_untrusted', { detail: 'the project trust was revoked before the command started' });
         } catch (error) {
           return await fail(entry, error instanceof KernelError ? error : new KernelError('workspace_trust_unavailable', { cause: error }));
         }

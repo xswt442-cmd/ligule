@@ -1,13 +1,15 @@
 /**
- * Minimal GitHub REST v3 Forge provider.
+ * Minimal GitHub REST v3 / GraphQL Forge provider.
  * Personal Access Tokens are resolved per request via `resolveCredential()` (env or OS keyring)
- * and sent only in Authorization headers with redirects blocked (`redirect: 'manual'`).
+ * and sent only in Authorization headers with DNS-pinned requests and redirects blocked.
+ * Review threads, replies, and resolution all use GitHub GraphQL ReviewThread Node IDs (`PRRT_...`).
  * Non-idempotent writes NEVER retry automatically and report `forge_write_uncertain` on failure.
  *
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
 import { KernelError } from '../kernel/error.js';
 import {
+  assertExpectedHeadSha,
   assertSafeForgeUrl,
   forgeHttpRequest,
   resolveForgeToken,
@@ -15,6 +17,7 @@ import {
   type ChangeRequestRef,
   type CommentOnChangeRequestInput,
   type CreateChangeRequestInput,
+  type ForgeCallOptions,
   type ForgeProvider,
   type ReplyToReviewThreadInput,
   type ResolveReviewThreadInput,
@@ -48,10 +51,33 @@ interface GitHubCommentPayload {
   readonly id: number;
   readonly body: string;
   readonly html_url?: string;
-  readonly path?: string;
-  readonly line?: number;
-  readonly created_at: string;
-  readonly user?: { readonly login?: string };
+}
+
+interface GitHubGraphqlThreadsPayload {
+  readonly data?: {
+    readonly repository?: {
+      readonly pullRequest?: {
+        readonly headRefOid?: string;
+        readonly reviewThreads?: {
+          readonly nodes?: readonly {
+            readonly id: string;
+            readonly isResolved: boolean;
+            readonly comments?: {
+              readonly nodes?: readonly {
+                readonly id: string;
+                readonly body: string;
+                readonly path?: string | null;
+                readonly line?: number | null;
+                readonly createdAt: string;
+                readonly author?: { readonly login?: string | null } | null;
+              }[];
+            };
+          }[];
+        };
+      } | null;
+    } | null;
+  };
+  readonly errors?: readonly { readonly message?: string }[];
 }
 
 function mapPr(ref: ChangeRequestRef, payload: GitHubPrPayload): ChangeRequest {
@@ -82,95 +108,130 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
 
   const requireToken = () => resolveForgeToken(tokenEnv, options.resolveToken, 'GitHub');
 
+  async function requestWithToken<T>(
+    token: string,
+    params: {
+      readonly url: string;
+      readonly method: 'GET' | 'POST' | 'PUT';
+      readonly accept?: string;
+      readonly body?: unknown;
+      readonly expectText?: boolean;
+      readonly callOptions?: ForgeCallOptions;
+    },
+  ): Promise<T> {
+    return forgeHttpRequest<T>({
+      forgeLabel: 'GitHub',
+      url: params.url,
+      method: params.method,
+      headers: headersOf(token, params.accept),
+      timeoutMs,
+      ...(params.body === undefined ? {} : { body: params.body }),
+      ...(params.expectText === undefined ? {} : { expectText: params.expectText }),
+      ...(params.callOptions?.signal === undefined ? {} : { signal: params.callOptions.signal }),
+      ...(params.callOptions?.target === undefined ? {} : { target: params.callOptions.target }),
+      redactSecrets: [token],
+    });
+  }
+
+  async function fetchPrWithToken(token: string, ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
+    const url = `${baseUrl}/repos/${encodeURIComponent(ref.repository.owner)}/${encodeURIComponent(ref.repository.name)}/pulls/${ref.number}`;
+    const payload = await requestWithToken<GitHubPrPayload>(token, { url, method: 'GET', callOptions });
+    return mapPr(ref, payload);
+  }
+
   return Object.freeze({
     forge: 'github' as const,
     host,
 
-    async getChangeRequest(ref: ChangeRequestRef): Promise<ChangeRequest> {
+    async getChangeRequest(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
       const token = await requireToken();
-      const url = `${baseUrl}/repos/${encodeURIComponent(ref.repository.owner)}/${encodeURIComponent(ref.repository.name)}/pulls/${ref.number}`;
-      const payload = await forgeHttpRequest<GitHubPrPayload>({
-        forgeLabel: 'GitHub',
-        url,
-        method: 'GET',
-        headers: headersOf(token),
-        timeoutMs,
-      });
-      return mapPr(ref, payload);
+      return fetchPrWithToken(token, ref, callOptions);
     },
 
-    async getChangeRequestDiff(ref: ChangeRequestRef): Promise<{ readonly headSha: string; readonly diff: string }> {
-      const pr = await this.getChangeRequest(ref);
+    async getChangeRequestDiff(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<{ readonly headSha: string; readonly diff: string }> {
       const token = await requireToken();
+      const pr = await fetchPrWithToken(token, ref, callOptions);
       const url = `${baseUrl}/repos/${encodeURIComponent(ref.repository.owner)}/${encodeURIComponent(ref.repository.name)}/pulls/${ref.number}`;
-      const diff = await forgeHttpRequest<string>({
-        forgeLabel: 'GitHub',
+      const diff = await requestWithToken<string>(token, {
         url,
         method: 'GET',
-        headers: headersOf(token, 'application/vnd.github.v3.diff'),
-        timeoutMs,
+        accept: 'application/vnd.github.v3.diff',
         expectText: true,
+        callOptions,
       });
       return Object.freeze({ headSha: pr.headSha, diff });
     },
 
-    async listReviewThreads(ref: ChangeRequestRef): Promise<readonly ReviewThread[]> {
-      const pr = await this.getChangeRequest(ref);
+    async listReviewThreads(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<readonly ReviewThread[]> {
       const token = await requireToken();
-      const url = `${baseUrl}/repos/${encodeURIComponent(ref.repository.owner)}/${encodeURIComponent(ref.repository.name)}/pulls/${ref.number}/comments`;
-      const comments = await forgeHttpRequest<readonly GitHubCommentPayload[]>({
-        forgeLabel: 'GitHub',
-        url,
-        method: 'GET',
-        headers: headersOf(token),
-        timeoutMs,
+      const query = `query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            headRefOid
+            reviewThreads(first: 100) {
+              nodes {
+                id
+                isResolved
+                comments(first: 50) {
+                  nodes { id body path line createdAt author { login } }
+                }
+              }
+            }
+          }
+        }
+      }`;
+      const payload = await requestWithToken<GitHubGraphqlThreadsPayload>(token, {
+        url: `${baseUrl}/graphql`,
+        method: 'POST',
+        body: { query, variables: { owner: ref.repository.owner, name: ref.repository.name, number: ref.number } },
+        callOptions,
       });
-      return comments.map((item) => Object.freeze({
-        id: String(item.id),
-        headSha: pr.headSha,
-        resolved: false,
-        comments: Object.freeze([
-          Object.freeze({
-            id: String(item.id),
-            author: item.user?.login ?? 'unknown',
-            body: item.body,
-            ...(item.path === undefined ? {} : { path: item.path }),
-            ...(item.line === undefined ? {} : { line: item.line }),
-            createdAt: item.created_at,
-          }),
-        ]),
+      if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+        throw new KernelError('forge_http_error', { detail: payload.errors[0]?.message ?? 'GitHub GraphQL error' });
+      }
+      const pr = payload.data?.repository?.pullRequest;
+      const headSha = pr?.headRefOid ?? '';
+      const nodes = pr?.reviewThreads?.nodes ?? [];
+      return nodes.map((thread) => Object.freeze({
+        id: thread.id,
+        headSha,
+        resolved: thread.isResolved === true,
+        comments: Object.freeze((thread.comments?.nodes ?? []).map((comment) => Object.freeze({
+          id: comment.id,
+          author: comment.author?.login ?? 'unknown',
+          body: comment.body,
+          ...(typeof comment.path === 'string' ? { path: comment.path } : {}),
+          ...(typeof comment.line === 'number' ? { line: comment.line } : {}),
+          createdAt: comment.createdAt,
+        }))),
       }));
     },
 
-    async createChangeRequest(input: CreateChangeRequestInput): Promise<ChangeRequest> {
+    async createChangeRequest(input: CreateChangeRequestInput, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
       const token = await requireToken();
       const url = `${baseUrl}/repos/${encodeURIComponent(input.repository.owner)}/${encodeURIComponent(input.repository.name)}/pulls`;
-      const payload = await forgeHttpRequest<GitHubPrPayload>({
-        forgeLabel: 'GitHub',
+      const payload = await requestWithToken<GitHubPrPayload>(token, {
         url,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
         body: {
           title: input.title,
           body: input.body,
           head: input.headRef,
           base: input.baseRef,
         },
+        callOptions,
       });
       return mapPr({ repository: input.repository, number: payload.number }, payload);
     },
 
-    async commentOnChangeRequest(input: CommentOnChangeRequestInput): Promise<{ readonly id: string; readonly url?: string }> {
+    async commentOnChangeRequest(input: CommentOnChangeRequestInput, callOptions?: ForgeCallOptions): Promise<{ readonly id: string; readonly url?: string }> {
       const token = await requireToken();
       const url = `${baseUrl}/repos/${encodeURIComponent(input.ref.repository.owner)}/${encodeURIComponent(input.ref.repository.name)}/issues/${input.ref.number}/comments`;
-      const payload = await forgeHttpRequest<GitHubCommentPayload>({
-        forgeLabel: 'GitHub',
+      const payload = await requestWithToken<GitHubCommentPayload>(token, {
         url,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
         body: { body: input.body },
+        callOptions,
       });
       return Object.freeze({
         id: String(payload.id),
@@ -178,53 +239,49 @@ export function createGitHubForgeProvider(options: GitHubForgeProviderOptions = 
       });
     },
 
-    async replyToReviewThread(input: ReplyToReviewThreadInput): Promise<{ readonly id: string; readonly headSha: string }> {
-      const pr = await this.getChangeRequest(input.ref);
-      if (pr.headSha !== input.expectedHeadSha) {
-        throw new KernelError('forge_head_sha_stale', {
-          detail: `expected headSha ${input.expectedHeadSha}, remote is ${pr.headSha}`,
-        });
-      }
+    async replyToReviewThread(input: ReplyToReviewThreadInput, callOptions?: ForgeCallOptions): Promise<{ readonly id: string; readonly headSha: string }> {
       const token = await requireToken();
-      const url = `${baseUrl}/repos/${encodeURIComponent(input.ref.repository.owner)}/${encodeURIComponent(input.ref.repository.name)}/pulls/${input.ref.number}/comments/${encodeURIComponent(input.threadId)}/replies`;
-      const payload = await forgeHttpRequest<GitHubCommentPayload>({
-        forgeLabel: 'GitHub',
-        url,
+      const pr = await fetchPrWithToken(token, input.ref, callOptions);
+      assertExpectedHeadSha(pr.headSha, input.expectedHeadSha);
+      const query = 'mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }';
+      const payload = await requestWithToken<{
+        readonly data?: { readonly addPullRequestReviewThreadReply?: { readonly comment?: { readonly id: string } } };
+        readonly errors?: readonly { readonly message?: string }[];
+      }>(token, {
+        url: `${baseUrl}/graphql`,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
-        body: { body: input.body },
+        body: { query, variables: { threadId: input.threadId, body: input.body } },
+        callOptions,
       });
-      return Object.freeze({ id: String(payload.id), headSha: pr.headSha });
+      const commentId = payload.data?.addPullRequestReviewThreadReply?.comment?.id;
+      if (commentId === undefined) {
+        throw new KernelError('forge_http_error', { detail: payload.errors?.[0]?.message ?? 'GitHub GraphQL did not return reply comment ID' });
+      }
+      return Object.freeze({ id: commentId, headSha: pr.headSha });
     },
 
-    async resolveReviewThread(input: ResolveReviewThreadInput): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }> {
-      const pr = await this.getChangeRequest(input.ref);
-      if (pr.headSha !== input.expectedHeadSha) {
-        throw new KernelError('forge_head_sha_stale', {
-          detail: `expected headSha ${input.expectedHeadSha}, remote is ${pr.headSha}`,
-        });
-      }
+    async resolveReviewThread(input: ResolveReviewThreadInput, callOptions?: ForgeCallOptions): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }> {
       const token = await requireToken();
+      const pr = await fetchPrWithToken(token, input.ref, callOptions);
+      assertExpectedHeadSha(pr.headSha, input.expectedHeadSha);
       const query = input.resolved
         ? 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }'
         : 'mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }';
-      const payload = await forgeHttpRequest<{
+      const payload = await requestWithToken<{
         readonly data?: {
           readonly resolveReviewThread?: { readonly thread: { readonly id: string; readonly isResolved: boolean } };
           readonly unresolveReviewThread?: { readonly thread: { readonly id: string; readonly isResolved: boolean } };
         };
-      }>({
-        forgeLabel: 'GitHub',
+        readonly errors?: readonly { readonly message?: string }[];
+      }>(token, {
         url: `${baseUrl}/graphql`,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
         body: { query, variables: { id: input.threadId } },
+        callOptions,
       });
       const thread = payload.data?.resolveReviewThread?.thread ?? payload.data?.unresolveReviewThread?.thread;
       if (thread === undefined) {
-        throw new KernelError('forge_http_error', { detail: 'GitHub GraphQL did not return resolved thread state' });
+        throw new KernelError('forge_http_error', { detail: payload.errors?.[0]?.message ?? 'GitHub GraphQL did not return resolved thread state' });
       }
       return Object.freeze({ id: thread.id, resolved: thread.isResolved, headSha: pr.headSha });
     },

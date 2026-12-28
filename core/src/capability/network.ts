@@ -414,6 +414,138 @@ export async function fetchTarget(approved: NetworkTarget, { maxBytes, timeoutMs
   }
 }
 
+export interface NetworkRequestOptions {
+  readonly method: 'GET' | 'POST' | 'PUT';
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly requireHttpsForRemote?: boolean;
+  readonly redactSecrets?: readonly string[];
+}
+
+/** Send one bounded HTTP(S) request pinned to the exact addresses covered by an approved NetworkTarget. */
+export async function requestNetworkTarget(
+  approved: NetworkTarget,
+  options: NetworkRequestOptions,
+): Promise<{ status: number; text: string; bytes: number; contentType: string; addresses: string[] }> {
+  if (approved.failure !== undefined || (approved.scheme !== 'http:' && approved.scheme !== 'https:')) {
+    throw new KernelError('network_target_invalid', { detail: `${approved.url} is not a valid HTTP(S) target` });
+  }
+  if (DENIED.includes(approved.class) || !Array.isArray(approved.addresses) || approved.addresses.length === 0
+    || approved.addresses.some((address) => isIP(address) === 0 || DENIED.includes(classifyAddress(address)))
+    || strictest(approved.addresses.map(classifyAddress)) !== approved.class) {
+    throw new KernelError('network_target_denied', { detail: `${approved.url} resolves to a denied ${approved.class} address` });
+  }
+  if (options.requireHttpsForRemote === true && approved.scheme !== 'https:' && approved.class !== 'loopback') {
+    throw new KernelError('network_insecure_auth_denied', { detail: `remote authenticated requests must use HTTPS (${approved.url})` });
+  }
+  if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1 || !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0) {
+    throw new KernelError('network_limits_invalid');
+  }
+  if (options.signal?.aborted === true) {
+    throw new KernelError('network_cancelled');
+  }
+  let payload: Buffer | undefined;
+  if (options.body !== undefined) {
+    let encoded: string;
+    try { encoded = JSON.stringify(options.body); }
+    catch { throw new KernelError('network_body_invalid'); }
+    if (encoded === undefined) throw new KernelError('network_body_invalid');
+    payload = Buffer.from(encoded, 'utf8');
+    if (payload.length > 1024 * 1024) throw new KernelError('network_body_too_large');
+  }
+  let url: URL;
+  try { url = new URL(approved.url); }
+  catch { throw new KernelError('network_target_invalid'); }
+  const host = tlsServername(approved.host);
+  const port = Number(approved.port);
+  const expectedPort = url.port !== '' ? url.port : url.protocol === 'https:' ? '443' : '80';
+  if (url.protocol !== approved.scheme || url.hostname !== approved.host || expectedPort !== approved.port
+    || url.username !== '' || url.password !== ''
+    || `${url.pathname}${url.search}` !== approved.path || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new KernelError('network_target_invalid');
+  }
+  const address = approved.addresses[0]!;
+  const cancel = AbortSignal.any([AbortSignal.timeout(options.timeoutMs), ...(options.signal === undefined ? [] : [options.signal])]);
+  const hostHeader = hostHeaderFor(approved.scheme, approved.host, port);
+  const redact = (value: string): string => {
+    let out = value;
+    for (const secret of options.redactSecrets ?? []) {
+      if (secret !== '') out = out.replaceAll(secret, '[redacted]');
+    }
+    return out;
+  };
+  return new Promise((resolve, reject) => {
+    let request: ReturnType<typeof httpRequest> | undefined;
+    let settled = false;
+    const fail = (code: string, detail?: string) => {
+      if (settled) return;
+      settled = true;
+      request?.destroy();
+      reject(new KernelError(cancel.aborted ? options.signal?.aborted === true ? 'network_cancelled' : 'network_timeout' : code, detail === undefined ? {} : { detail }));
+    };
+    const headers: Record<string, string | number> = {
+      ...(options.headers ?? {}),
+      host: hostHeader,
+      ...(payload === undefined ? {} : { 'content-type': 'application/json', 'content-length': payload.length }),
+    };
+    request = (approved.scheme === 'https:' ? httpsRequest : httpRequest)(
+      {
+        protocol: approved.scheme,
+        hostname: address,
+        port,
+        path: approved.path,
+        method: options.method,
+        ...(approved.scheme === 'https:' ? { servername: host } : {}),
+        headers,
+        lookup: pinnedLookup(address),
+        agent: false,
+        signal: cancel,
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          response.destroy();
+          fail('network_redirect_denied', `${options.method} refused HTTP ${status} redirect`);
+          return;
+        }
+        let bytes = 0;
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > options.maxBytes) {
+            fail('network_response_too_large', `response exceeded ${options.maxBytes} bytes`);
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.once('aborted', () => fail('network_response_incomplete'));
+        response.once('error', () => fail('network_response_incomplete'));
+        response.once('end', () => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            status,
+            text: redact(Buffer.concat(chunks).toString('utf8')),
+            bytes,
+            contentType: typeof response.headers['content-type'] === 'string' ? response.headers['content-type'] : '',
+            addresses: [address],
+          });
+        });
+      },
+    );
+    request.once('error', () => {
+      if (cancel.aborted) fail(options.signal?.aborted === true ? 'network_cancelled' : 'network_timeout');
+      else fail('network_transport_failed');
+    });
+    if (payload !== undefined) request.end(payload);
+    else request.end();
+  });
+}
+
 const POST_BODY_LIMIT = 64 * 1024;
 const POST_RESPONSE_LIMIT = 2 * 1024 * 1024;
 const POST_TIMEOUT_LIMIT = 30_000;

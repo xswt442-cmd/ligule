@@ -93,6 +93,57 @@ test('forge write tool requires approval under ask policy and sends zero HTTP re
     } finally {
       if (typeof disposeOffline === 'function') disposeOffline();
     }
+
+    // auto policy must STILL prompt for manual approval on Forge write tools (never auto-approved)
+    let autoPrompts = 0;
+    const autoKernel = createKernel({
+      permission: createPermissionContext('workspace-write', 'unrestricted', DEFAULT_PERMISSION_CONTEXT.capabilities),
+      policy: createDecisionChain({
+        mode: 'auto',
+        ask: async () => {
+          autoPrompts += 1;
+          return false;
+        },
+      }),
+    });
+    const disposeAuto = createForgeTool({ forgeService }).setup(autoKernel);
+    try {
+      await assert.rejects(() => autoKernel.call('forge_comment_pr', {
+        url: 'https://github.com/octo/repo/pull/1',
+        body: 'must ask even in auto',
+      }, { sessionId: 's3', callId: 'c3', runId: 'r3' }));
+      assert.equal(autoPrompts, 1);
+      assert.equal(requestCount, 0);
+    } finally {
+      if (typeof disposeAuto === 'function') disposeAuto();
+    }
+
+    // read-only profile must reject Forge write tools before approval with permission_read_only
+    let readOnlyPrompts = 0;
+    const readOnlyKernel = createKernel({
+      permission: createPermissionContext('read-only', 'unrestricted', DEFAULT_PERMISSION_CONTEXT.capabilities),
+      policy: createDecisionChain({
+        mode: 'ask',
+        ask: async () => {
+          readOnlyPrompts += 1;
+          return true;
+        },
+      }),
+    });
+    const disposeReadOnly = createForgeTool({ forgeService }).setup(readOnlyKernel);
+    try {
+      await assert.rejects(
+        () => readOnlyKernel.call('forge_comment_pr', {
+          url: 'https://github.com/octo/repo/pull/1',
+          body: 'blocked in read-only',
+        }, { sessionId: 's4', callId: 'c4', runId: 'r4' }),
+        (error: { code?: string }) => error.code === 'permission_read_only',
+      );
+      assert.equal(readOnlyPrompts, 0);
+      assert.equal(requestCount, 0);
+    } finally {
+      if (typeof disposeReadOnly === 'function') disposeReadOnly();
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

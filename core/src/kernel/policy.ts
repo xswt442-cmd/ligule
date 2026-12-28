@@ -204,6 +204,7 @@ export interface PolicyCall {
   readonly scriptBinding?: ScriptBinding;
   readonly scriptBindingError?: { readonly code: string; readonly detail: string };
   readonly requiresManualApproval?: boolean;
+  readonly manualApprovalReason?: string;
   readonly fileBoundary?: string;
   readonly workingDirectory?: string;
   readonly callId?: string;
@@ -401,7 +402,7 @@ export function createDecisionChain({ mode = 'ask', rules = [], thresholds = DEF
       forcedToAsk = snapshot.forcedToAsk;
     },
 
-    async evaluate({ tool, input, target, shell, capability, access, command: composedCommand, scriptBinding, scriptBindingError, requiresManualApproval: manualApprovalRequired,
+    async evaluate({ tool, input, target, shell, capability, access, command: composedCommand, scriptBinding, scriptBindingError, requiresManualApproval: manualApprovalRequired, manualApprovalReason: configuredManualApprovalReason,
       fileBoundary, workingDirectory, callId, identityDigest, signal }: PolicyCall): Promise<PolicyVerdict> {
       if (typeof tool !== 'string' || tool === '') throw new KernelError('policy_call_tool_required');
       // 使用工具声明的实际能力名称进行判定。MCP 调用使用 `mcp:<服务器>/<工具>`，而不是通用工具名 `mcp.call`。
@@ -487,7 +488,9 @@ export function createDecisionChain({ mode = 'ask', rules = [], thresholds = DEF
 
       let requiresManualApproval = manualApprovalRequired === true || access === 'external' || access === 'unknown';
       let rememberable = manualApprovalRequired !== true && access !== 'external' && access !== 'unknown';
-      let manualApprovalReason = manualApprovalRequired === true
+      let manualApprovalReason = typeof configuredManualApprovalReason === 'string' && configuredManualApprovalReason !== ''
+        ? configuredManualApprovalReason
+        : manualApprovalRequired === true
         ? 'Git may execute project hooks, helpers, or configured aliases; the user must approve each call.'
         : access === 'external'
         ? 'this operation runs in an external process that the built-in sandbox cannot confine'

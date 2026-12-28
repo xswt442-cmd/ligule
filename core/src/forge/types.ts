@@ -4,6 +4,7 @@
  *
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
+import { requestNetworkTarget, resolveTarget, type NetworkTarget } from '../capability/network.js';
 import { resolveCredential } from '../kernel/credentials.js';
 import { KernelError } from '../kernel/error.js';
 
@@ -75,29 +76,42 @@ export interface ResolveReviewThreadInput {
   readonly resolved: boolean;
 }
 
+export interface ForgeCallOptions {
+  readonly signal?: AbortSignal;
+  readonly target?: NetworkTarget;
+}
+
 export interface ForgeProvider {
   readonly forge: ForgeKind;
   readonly host: string;
-  getChangeRequest(ref: ChangeRequestRef): Promise<ChangeRequest>;
-  getChangeRequestDiff(ref: ChangeRequestRef): Promise<{ readonly headSha: string; readonly diff: string }>;
-  listReviewThreads(ref: ChangeRequestRef): Promise<readonly ReviewThread[]>;
-  createChangeRequest(input: CreateChangeRequestInput): Promise<ChangeRequest>;
-  commentOnChangeRequest(input: CommentOnChangeRequestInput): Promise<{ readonly id: string; readonly url?: string }>;
-  replyToReviewThread(input: ReplyToReviewThreadInput): Promise<{ readonly id: string; readonly headSha: string }>;
-  resolveReviewThread(input: ResolveReviewThreadInput): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
+  getChangeRequest(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<ChangeRequest>;
+  getChangeRequestDiff(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<{ readonly headSha: string; readonly diff: string }>;
+  listReviewThreads(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<readonly ReviewThread[]>;
+  createChangeRequest(input: CreateChangeRequestInput, options?: ForgeCallOptions): Promise<ChangeRequest>;
+  commentOnChangeRequest(input: CommentOnChangeRequestInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly url?: string }>;
+  replyToReviewThread(input: ReplyToReviewThreadInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly headSha: string }>;
+  resolveReviewThread(input: ResolveReviewThreadInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
 }
 
 export interface ForgeService {
   registerProvider(provider: ForgeProvider): void;
   listProviders(): readonly { readonly forge: ForgeKind; readonly host: string }[];
   resolveProvider(host: string): ForgeProvider;
-  getChangeRequest(ref: ChangeRequestRef): Promise<ChangeRequest>;
-  getChangeRequestDiff(ref: ChangeRequestRef): Promise<{ readonly headSha: string; readonly diff: string }>;
-  listReviewThreads(ref: ChangeRequestRef): Promise<readonly ReviewThread[]>;
-  createChangeRequest(input: CreateChangeRequestInput): Promise<ChangeRequest>;
-  commentOnChangeRequest(input: CommentOnChangeRequestInput): Promise<{ readonly id: string; readonly url?: string }>;
-  replyToReviewThread(input: ReplyToReviewThreadInput): Promise<{ readonly id: string; readonly headSha: string }>;
-  resolveReviewThread(input: ResolveReviewThreadInput): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
+  getChangeRequest(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<ChangeRequest>;
+  getChangeRequestDiff(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<{ readonly headSha: string; readonly diff: string }>;
+  listReviewThreads(ref: ChangeRequestRef, options?: ForgeCallOptions): Promise<readonly ReviewThread[]>;
+  createChangeRequest(input: CreateChangeRequestInput, options?: ForgeCallOptions): Promise<ChangeRequest>;
+  commentOnChangeRequest(input: CommentOnChangeRequestInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly url?: string }>;
+  replyToReviewThread(input: ReplyToReviewThreadInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly headSha: string }>;
+  resolveReviewThread(input: ResolveReviewThreadInput, options?: ForgeCallOptions): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }>;
+}
+
+export function assertExpectedHeadSha(actualHeadSha: string, expectedHeadSha: string): void {
+  if (actualHeadSha !== expectedHeadSha) {
+    throw new KernelError('forge_head_sha_stale', {
+      detail: `expected headSha ${expectedHeadSha}, remote is ${actualHeadSha}`,
+    });
+  }
 }
 
 const FORBIDDEN_TOKEN_QUERY_KEYS = new Set([
@@ -164,46 +178,66 @@ export interface ForgeHttpRequestOptions {
   readonly timeoutMs: number;
   readonly body?: unknown;
   readonly expectText?: boolean;
+  readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
+  readonly target?: NetworkTarget;
+  readonly redactSecrets?: readonly string[];
 }
+
+const DEFAULT_FORGE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export async function forgeHttpRequest<T>(options: ForgeHttpRequestOptions): Promise<T> {
   const safeUrl = assertSafeForgeUrl(options.url);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
-  timer.unref();
   const isWrite = options.method !== 'GET';
   try {
-    const response = await fetch(safeUrl, {
-      method: options.method,
-      redirect: 'manual',
-      headers: {
-        ...options.headers,
-        ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-      signal: controller.signal,
-    });
-    if (response.status >= 300 && response.status < 400) {
-      throw new KernelError('forge_redirect_blocked', {
-        detail: `${options.forgeLabel} ${options.method} refused HTTP ${response.status} redirect to protect credentials and write idempotency`,
-      });
+    const resolvedTarget = await resolveTarget(safeUrl.href);
+    if (options.target !== undefined && options.target.failure === undefined && options.target.host === resolvedTarget.host) {
+      if (resolvedTarget.class !== options.target.class) {
+        throw new KernelError('forge_target_denied', {
+          detail: `${options.forgeLabel} API host ${resolvedTarget.host} resolved to ${resolvedTarget.class}, differing from approved ${options.target.class}`,
+        });
+      }
+      const approvedAddresses = new Set(options.target.addresses);
+      if (resolvedTarget.addresses.some((address) => !approvedAddresses.has(address))) {
+        throw new KernelError('forge_target_denied', {
+          detail: `${options.forgeLabel} API host ${resolvedTarget.host} resolved to addresses outside the approved target set`,
+        });
+      }
     }
-    if (!response.ok) {
-      if (isWrite && response.status >= 500) {
+    const answer = await requestNetworkTarget(resolvedTarget, {
+      method: options.method,
+      headers: options.headers,
+      ...(options.body === undefined ? {} : { body: options.body }),
+      maxBytes: options.maxBytes ?? DEFAULT_FORGE_MAX_RESPONSE_BYTES,
+      timeoutMs: options.timeoutMs,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      requireHttpsForRemote: true,
+      ...(options.redactSecrets === undefined ? {} : { redactSecrets: options.redactSecrets }),
+    });
+    if (answer.status < 200 || answer.status >= 300) {
+      if (isWrite && answer.status >= 500) {
         throw new KernelError('forge_write_uncertain', {
-          detail: `${options.forgeLabel} write returned HTTP ${response.status}; verify remote state before retrying`,
+          detail: `${options.forgeLabel} write returned HTTP ${answer.status}; verify remote state before retrying`,
         });
       }
       throw new KernelError('forge_http_error', {
-        detail: `${options.forgeLabel} ${options.method} failed with HTTP ${response.status}`,
+        detail: `${options.forgeLabel} ${options.method} failed with HTTP ${answer.status}`,
       });
     }
     if (options.expectText === true) {
-      return (await response.text()) as T;
+      return answer.text as T;
     }
-    return (await response.json()) as T;
+    return JSON.parse(answer.text) as T;
   } catch (cause) {
-    if (cause instanceof KernelError) throw cause;
+    if (cause instanceof KernelError) {
+      if (cause.code === 'network_redirect_denied') {
+        throw new KernelError('forge_redirect_blocked', {
+          cause,
+          detail: `${options.forgeLabel} ${options.method} refused HTTP redirect to protect credentials and write idempotency`,
+        });
+      }
+      throw cause;
+    }
     if (isWrite) {
       throw new KernelError('forge_write_uncertain', {
         cause,
@@ -214,8 +248,6 @@ export async function forgeHttpRequest<T>(options: ForgeHttpRequestOptions): Pro
       cause,
       detail: `${options.forgeLabel} read request failed`,
     });
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -307,12 +339,12 @@ export function createForgeService(initialProviders: readonly ForgeProvider[] = 
       return [...providersByHost.values()].map((item) => Object.freeze({ forge: item.forge, host: item.host }));
     },
     resolveProvider,
-    getChangeRequest: (ref: ChangeRequestRef) => resolveProvider(ref.repository.host).getChangeRequest(ref),
-    getChangeRequestDiff: (ref: ChangeRequestRef) => resolveProvider(ref.repository.host).getChangeRequestDiff(ref),
-    listReviewThreads: (ref: ChangeRequestRef) => resolveProvider(ref.repository.host).listReviewThreads(ref),
-    createChangeRequest: (input: CreateChangeRequestInput) => resolveProvider(input.repository.host).createChangeRequest(input),
-    commentOnChangeRequest: (input: CommentOnChangeRequestInput) => resolveProvider(input.ref.repository.host).commentOnChangeRequest(input),
-    replyToReviewThread: (input: ReplyToReviewThreadInput) => resolveProvider(input.ref.repository.host).replyToReviewThread(input),
-    resolveReviewThread: (input: ResolveReviewThreadInput) => resolveProvider(input.ref.repository.host).resolveReviewThread(input),
+    getChangeRequest: (ref: ChangeRequestRef, options?: ForgeCallOptions) => resolveProvider(ref.repository.host).getChangeRequest(ref, options),
+    getChangeRequestDiff: (ref: ChangeRequestRef, options?: ForgeCallOptions) => resolveProvider(ref.repository.host).getChangeRequestDiff(ref, options),
+    listReviewThreads: (ref: ChangeRequestRef, options?: ForgeCallOptions) => resolveProvider(ref.repository.host).listReviewThreads(ref, options),
+    createChangeRequest: (input: CreateChangeRequestInput, options?: ForgeCallOptions) => resolveProvider(input.repository.host).createChangeRequest(input, options),
+    commentOnChangeRequest: (input: CommentOnChangeRequestInput, options?: ForgeCallOptions) => resolveProvider(input.ref.repository.host).commentOnChangeRequest(input, options),
+    replyToReviewThread: (input: ReplyToReviewThreadInput, options?: ForgeCallOptions) => resolveProvider(input.ref.repository.host).replyToReviewThread(input, options),
+    resolveReviewThread: (input: ResolveReviewThreadInput, options?: ForgeCallOptions) => resolveProvider(input.ref.repository.host).resolveReviewThread(input, options),
   });
 }

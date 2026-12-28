@@ -107,16 +107,66 @@ test('GitHub provider performs PR read/write/threads over HTTP with header-only 
       }));
       return;
     }
-    if (req.method === 'GET' && req.url === '/repos/octo/repo/pulls/12/comments') {
-      res.end(JSON.stringify([{
-        id: 901,
-        body: 'Please add check',
-        path: 'src/a.ts',
-        line: 5,
-        created_at: '2026-12-28T00:00:00Z',
-        user: { login: 'reviewer' },
-      }]));
-      return;
+    if (req.method === 'POST' && req.url === '/graphql') {
+      const payload = JSON.parse(req.body) as { query: string; variables?: Record<string, unknown> };
+      if (payload.query.includes('reviewThreads')) {
+        res.end(JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: currentSha,
+                reviewThreads: {
+                  nodes: [{
+                    id: 'PRRT_thread_901',
+                    isResolved: false,
+                    comments: {
+                      nodes: [{
+                        id: 'PRRC_comment_1',
+                        body: 'Please add check',
+                        path: 'src/a.ts',
+                        line: 5,
+                        createdAt: '2026-12-28T00:00:00Z',
+                        author: { login: 'reviewer' },
+                      }],
+                    },
+                  }],
+                },
+              },
+            },
+          },
+        }));
+        return;
+      }
+      if (payload.query.includes('addPullRequestReviewThreadReply')) {
+        res.end(JSON.stringify({
+          data: {
+            addPullRequestReviewThreadReply: {
+              comment: { id: 'PRRC_reply_902', body: String(payload.variables?.body ?? ''), createdAt: '2026-12-28T00:00:00Z' },
+            },
+          },
+        }));
+        return;
+      }
+      if (payload.query.includes('resolveReviewThread')) {
+        res.end(JSON.stringify({
+          data: {
+            resolveReviewThread: {
+              thread: { id: String(payload.variables?.id ?? ''), isResolved: true },
+            },
+          },
+        }));
+        return;
+      }
+      if (payload.query.includes('unresolveReviewThread')) {
+        res.end(JSON.stringify({
+          data: {
+            unresolveReviewThread: {
+              thread: { id: String(payload.variables?.id ?? ''), isResolved: false },
+            },
+          },
+        }));
+        return;
+      }
     }
     if (req.method === 'POST' && req.url === '/repos/octo/repo/pulls') {
       if (write502Mode) {
@@ -164,6 +214,7 @@ test('GitHub provider performs PR read/write/threads over HTTP with header-only 
 
     const threads = await provider.listReviewThreads(ref);
     assert.equal(threads.length, 1);
+    assert.equal(threads[0]?.id, 'PRRT_thread_901');
     assert.equal(threads[0]?.headSha, 'sha-initial-111');
 
     const created = await provider.createChangeRequest({ repository: repo, title: 'New PR', body: 'body', headRef: 'feat/new', baseRef: 'dev' });
@@ -172,14 +223,18 @@ test('GitHub provider performs PR read/write/threads over HTTP with header-only 
     const commented = await provider.commentOnChangeRequest({ ref, body: 'hello' });
     assert.equal(commented.id, '55');
 
-    // Matching headSha succeeds
-    const replied = await provider.replyToReviewThread({ ref, threadId: '901', expectedHeadSha: 'sha-initial-111', body: 'fixed' });
-    assert.equal(replied.id, '902');
+    // Matching headSha succeeds using unified GraphQL ReviewThread Node ID
+    const replied = await provider.replyToReviewThread({ ref, threadId: 'PRRT_thread_901', expectedHeadSha: 'sha-initial-111', body: 'fixed' });
+    assert.equal(replied.id, 'PRRC_reply_902');
+
+    const resolved = await provider.resolveReviewThread({ ref, threadId: 'PRRT_thread_901', expectedHeadSha: 'sha-initial-111', resolved: true });
+    assert.equal(resolved.id, 'PRRT_thread_901');
+    assert.equal(resolved.resolved, true);
 
     // Mismatched headSha fails with forge_head_sha_stale
     currentSha = 'sha-moved-222';
     await assert.rejects(
-      () => provider.replyToReviewThread({ ref, threadId: '901', expectedHeadSha: 'sha-initial-111', body: 'stale reply' }),
+      () => provider.replyToReviewThread({ ref, threadId: 'PRRT_thread_901', expectedHeadSha: 'sha-initial-111', body: 'stale reply' }),
       (error: { code?: string }) => error.code === 'forge_head_sha_stale',
     );
 

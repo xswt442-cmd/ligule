@@ -1,13 +1,13 @@
 /**
  * Minimal GitLab REST v4 Forge provider.
  * Personal Access Tokens are resolved per request via `resolveCredential()` (env or OS keyring)
- * and sent only in PRIVATE-TOKEN headers with redirects blocked (`redirect: 'manual'`).
+ * and sent only in PRIVATE-TOKEN headers with DNS-pinned requests and redirects blocked.
  * Non-idempotent writes NEVER retry automatically and report `forge_write_uncertain` on failure.
  *
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
-import { KernelError } from '../kernel/error.js';
 import {
+  assertExpectedHeadSha,
   assertSafeForgeUrl,
   forgeHttpRequest,
   resolveForgeToken,
@@ -15,6 +15,7 @@ import {
   type ChangeRequestRef,
   type CommentOnChangeRequestInput,
   type CreateChangeRequestInput,
+  type ForgeCallOptions,
   type ForgeProvider,
   type ReplyToReviewThreadInput,
   type ResolveReviewThreadInput,
@@ -93,51 +94,59 @@ export function createGitLabForgeProvider(options: GitLabForgeProviderOptions = 
 
   const requireToken = () => resolveForgeToken(tokenEnv, options.resolveToken, 'GitLab');
 
+  async function requestWithToken<T>(
+    token: string,
+    params: {
+      readonly url: string;
+      readonly method: 'GET' | 'POST' | 'PUT';
+      readonly body?: unknown;
+      readonly callOptions?: ForgeCallOptions;
+    },
+  ): Promise<T> {
+    return forgeHttpRequest<T>({
+      forgeLabel: 'GitLab',
+      url: params.url,
+      method: params.method,
+      headers: headersOf(token),
+      timeoutMs,
+      ...(params.body === undefined ? {} : { body: params.body }),
+      ...(params.callOptions?.signal === undefined ? {} : { signal: params.callOptions.signal }),
+      ...(params.callOptions?.target === undefined ? {} : { target: params.callOptions.target }),
+      redactSecrets: [token],
+    });
+  }
+
+  async function fetchMrWithToken(token: string, ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
+    const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}`;
+    const payload = await requestWithToken<GitLabMrPayload>(token, { url, method: 'GET', callOptions });
+    return mapMr(ref, payload);
+  }
+
   return Object.freeze({
     forge: 'gitlab' as const,
     host,
 
-    async getChangeRequest(ref: ChangeRequestRef): Promise<ChangeRequest> {
+    async getChangeRequest(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
       const token = await requireToken();
-      const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}`;
-      const payload = await forgeHttpRequest<GitLabMrPayload>({
-        forgeLabel: 'GitLab',
-        url,
-        method: 'GET',
-        headers: headersOf(token),
-        timeoutMs,
-      });
-      return mapMr(ref, payload);
+      return fetchMrWithToken(token, ref, callOptions);
     },
 
-    async getChangeRequestDiff(ref: ChangeRequestRef): Promise<{ readonly headSha: string; readonly diff: string }> {
-      const mr = await this.getChangeRequest(ref);
+    async getChangeRequestDiff(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<{ readonly headSha: string; readonly diff: string }> {
       const token = await requireToken();
+      const mr = await fetchMrWithToken(token, ref, callOptions);
       const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}/changes`;
-      const payload = await forgeHttpRequest<GitLabChangePayload>({
-        forgeLabel: 'GitLab',
-        url,
-        method: 'GET',
-        headers: headersOf(token),
-        timeoutMs,
-      });
+      const payload = await requestWithToken<GitLabChangePayload>(token, { url, method: 'GET', callOptions });
       const diff = (payload.changes ?? [])
         .map((change) => `--- a/${change.new_path ?? 'unknown'}\n+++ b/${change.new_path ?? 'unknown'}\n${change.diff ?? ''}`)
         .join('\n');
       return Object.freeze({ headSha: mr.headSha, diff });
     },
 
-    async listReviewThreads(ref: ChangeRequestRef): Promise<readonly ReviewThread[]> {
-      const mr = await this.getChangeRequest(ref);
+    async listReviewThreads(ref: ChangeRequestRef, callOptions?: ForgeCallOptions): Promise<readonly ReviewThread[]> {
       const token = await requireToken();
+      const mr = await fetchMrWithToken(token, ref, callOptions);
       const url = `${baseUrl}/projects/${projectPath(ref.repository)}/merge_requests/${ref.number}/discussions`;
-      const discussions = await forgeHttpRequest<readonly GitLabDiscussionPayload[]>({
-        forgeLabel: 'GitLab',
-        url,
-        method: 'GET',
-        headers: headersOf(token),
-        timeoutMs,
-      });
+      const discussions = await requestWithToken<readonly GitLabDiscussionPayload[]>(token, { url, method: 'GET', callOptions });
       return discussions.map((item) => Object.freeze({
         id: item.id,
         headSha: mr.headSha,
@@ -151,75 +160,59 @@ export function createGitLabForgeProvider(options: GitLabForgeProviderOptions = 
       }));
     },
 
-    async createChangeRequest(input: CreateChangeRequestInput): Promise<ChangeRequest> {
+    async createChangeRequest(input: CreateChangeRequestInput, callOptions?: ForgeCallOptions): Promise<ChangeRequest> {
       const token = await requireToken();
       const url = `${baseUrl}/projects/${projectPath(input.repository)}/merge_requests`;
-      const payload = await forgeHttpRequest<GitLabMrPayload>({
-        forgeLabel: 'GitLab',
+      const payload = await requestWithToken<GitLabMrPayload>(token, {
         url,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
         body: {
           title: input.title,
           description: input.body,
           source_branch: input.headRef,
           target_branch: input.baseRef,
         },
+        callOptions,
       });
       return mapMr({ repository: input.repository, number: payload.iid }, payload);
     },
 
-    async commentOnChangeRequest(input: CommentOnChangeRequestInput): Promise<{ readonly id: string; readonly url?: string }> {
+    async commentOnChangeRequest(input: CommentOnChangeRequestInput, callOptions?: ForgeCallOptions): Promise<{ readonly id: string; readonly url?: string }> {
       const token = await requireToken();
       const url = `${baseUrl}/projects/${projectPath(input.ref.repository)}/merge_requests/${input.ref.number}/notes`;
-      const payload = await forgeHttpRequest<GitLabNotePayload>({
-        forgeLabel: 'GitLab',
+      const payload = await requestWithToken<GitLabNotePayload>(token, {
         url,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
         body: { body: input.body },
+        callOptions,
       });
       return Object.freeze({ id: String(payload.id) });
     },
 
-    async replyToReviewThread(input: ReplyToReviewThreadInput): Promise<{ readonly id: string; readonly headSha: string }> {
-      const mr = await this.getChangeRequest(input.ref);
-      if (mr.headSha !== input.expectedHeadSha) {
-        throw new KernelError('forge_head_sha_stale', {
-          detail: `expected headSha ${input.expectedHeadSha}, remote is ${mr.headSha}`,
-        });
-      }
+    async replyToReviewThread(input: ReplyToReviewThreadInput, callOptions?: ForgeCallOptions): Promise<{ readonly id: string; readonly headSha: string }> {
       const token = await requireToken();
+      const mr = await fetchMrWithToken(token, input.ref, callOptions);
+      assertExpectedHeadSha(mr.headSha, input.expectedHeadSha);
       const url = `${baseUrl}/projects/${projectPath(input.ref.repository)}/merge_requests/${input.ref.number}/discussions/${encodeURIComponent(input.threadId)}/notes`;
-      const payload = await forgeHttpRequest<GitLabNotePayload>({
-        forgeLabel: 'GitLab',
+      const payload = await requestWithToken<GitLabNotePayload>(token, {
         url,
         method: 'POST',
-        headers: headersOf(token),
-        timeoutMs,
         body: { body: input.body },
+        callOptions,
       });
       return Object.freeze({ id: String(payload.id), headSha: mr.headSha });
     },
 
-    async resolveReviewThread(input: ResolveReviewThreadInput): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }> {
-      const mr = await this.getChangeRequest(input.ref);
-      if (mr.headSha !== input.expectedHeadSha) {
-        throw new KernelError('forge_head_sha_stale', {
-          detail: `expected headSha ${input.expectedHeadSha}, remote is ${mr.headSha}`,
-        });
-      }
+    async resolveReviewThread(input: ResolveReviewThreadInput, callOptions?: ForgeCallOptions): Promise<{ readonly id: string; readonly resolved: boolean; readonly headSha: string }> {
       const token = await requireToken();
+      const mr = await fetchMrWithToken(token, input.ref, callOptions);
+      assertExpectedHeadSha(mr.headSha, input.expectedHeadSha);
       const url = `${baseUrl}/projects/${projectPath(input.ref.repository)}/merge_requests/${input.ref.number}/discussions/${encodeURIComponent(input.threadId)}`;
-      const payload = await forgeHttpRequest<GitLabDiscussionPayload>({
-        forgeLabel: 'GitLab',
+      const payload = await requestWithToken<GitLabDiscussionPayload>(token, {
         url,
         method: 'PUT',
-        headers: headersOf(token),
-        timeoutMs,
         body: { resolved: input.resolved },
+        callOptions,
       });
       return Object.freeze({ id: payload.id, resolved: payload.resolved === true, headSha: mr.headSha });
     },
