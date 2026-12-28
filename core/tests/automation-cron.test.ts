@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createDurableEngine } from '../dist/durable/engine.js';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
+import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import {
+  addAutomation,
+  createCronScheduler,
+  getAutomation,
+  nextCronTime,
+  parseCronExpression,
+} from '../dist/automation.js';
+
+function createFakeClock(initialMs: number) {
+  let current = initialMs;
+  return {
+    now: () => current,
+    setTimer: (_fn: () => void, _delayMs: number) => ({} as ReturnType<typeof setTimeout>),
+    clearTimer: (_handle: ReturnType<typeof setTimeout>) => {},
+    advanceTo: (ms: number) => { current = ms; },
+    advanceBy: (ms: number) => { current += ms; },
+  };
+}
+
+test('cron parser validates 5-field expressions and computes next UTC ticks', () => {
+  const parsed = parseCronExpression('*/15 9-17 * * 1-5');
+  assert.equal(parsed.minutes.has(0), true);
+  assert.equal(parsed.minutes.has(15), true);
+  assert.equal(parsed.minutes.has(7), false);
+
+  assert.throws(() => parseCronExpression('* * *'));
+  assert.throws(() => parseCronExpression('61 * * * *'));
+  assert.throws(() => parseCronExpression('5-2 * * * *'));
+
+  const base = Date.UTC(2026, 0, 1, 10, 2, 30);
+  const next = nextCronTime('*/5 * * * *', base);
+  assert.equal(next, Date.UTC(2026, 0, 1, 10, 5, 0));
+});
+
+test('durable cron wakes on fake clock, recovers across DB reopen, coalesces missed windows, and fails closed on invalid grant', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ligule-cron-test-'));
+  const dbPath = join(dir, 'state.sqlite');
+  const startMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const closers: (() => void)[] = [];
+
+  try {
+    // Phase 1: create automation and schedule on DB 1.
+    const clock1 = createFakeClock(startMs);
+    const db1 = openSqliteDatabase({ path: dbPath });
+    closers.push(() => db1.close());
+    applyMigrations(db1, CORE_SCHEMA_MIGRATIONS);
+    const durable1 = createDurableEngine({ db: db1, clock: clock1, migrate: false });
+    closers.push(() => durable1.close());
+
+    const auto = addAutomation(db1, {
+      kind: 'cron',
+      name: 'every-5-min',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-valid',
+      promptTemplate: 'check status',
+      now: startMs,
+    });
+    assert.equal(auto.nextRunAt, Date.UTC(2026, 0, 1, 12, 5, 0));
+
+    const triggers: number[] = [];
+    const scheduler1 = createCronScheduler({
+      db: db1,
+      durable: durable1,
+      validateGrant: (a) => {
+        if (a.grantId !== 'grant-valid') throw new Error('grant_revoked');
+      },
+      onTrigger: ({ scheduledFor }) => {
+        triggers.push(scheduledFor);
+        return { status: 'succeeded', sessionId: 's-1', runId: 'r-1' };
+      },
+    });
+    closers.push(() => scheduler1.close());
+    scheduler1.start();
+
+    // Before due time -> 0 triggers.
+    clock1.advanceTo(Date.UTC(2026, 0, 1, 12, 4, 59));
+    assert.equal(await scheduler1.runDue(), 0);
+    assert.equal(triggers.length, 0);
+
+    // At due time -> 1 trigger, advances to 12:10:00.
+    clock1.advanceTo(Date.UTC(2026, 0, 1, 12, 5, 0));
+    assert.equal(await scheduler1.runDue(), 1);
+    assert.deepEqual(triggers, [Date.UTC(2026, 0, 1, 12, 5, 0)]);
+    const afterFirst = getAutomation(db1, auto.id)!;
+    assert.equal(afterFirst.lastStatus, 'succeeded');
+    assert.equal(afterFirst.nextRunAt, Date.UTC(2026, 0, 1, 12, 10, 0));
+
+    scheduler1.close();
+    durable1.close();
+    db1.close();
+    closers.length = 0;
+
+    // Phase 2: reopen DB after skipping multiple windows (12:22:00) -> must coalesce into ONE trigger and advance to 12:25:00.
+    const clock2 = createFakeClock(Date.UTC(2026, 0, 1, 12, 22, 0));
+    const db2 = openSqliteDatabase({ path: dbPath });
+    closers.push(() => db2.close());
+    const durable2 = createDurableEngine({ db: db2, clock: clock2, migrate: false });
+    closers.push(() => durable2.close());
+
+    const triggers2: number[] = [];
+    const scheduler2 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: (a) => {
+        if (a.grantId !== 'grant-valid') throw new Error('grant_revoked');
+      },
+      onTrigger: ({ scheduledFor }) => {
+        triggers2.push(scheduledFor);
+        return { status: 'succeeded' };
+      },
+    });
+    closers.push(() => scheduler2.close());
+    scheduler2.start();
+    assert.equal(await scheduler2.runDue(), 1);
+    assert.deepEqual(triggers2, [Date.UTC(2026, 0, 1, 12, 10, 0)]);
+    const afterReopen = getAutomation(db2, auto.id)!;
+    assert.equal(afterReopen.nextRunAt, Date.UTC(2026, 0, 1, 12, 25, 0));
+
+    // Phase 3: invalid/revoked grant fails closed without calling onTrigger.
+    const badAuto = addAutomation(db2, {
+      kind: 'cron',
+      name: 'revoked-grant',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-revoked',
+      promptTemplate: 'should fail',
+      now: Date.UTC(2026, 0, 1, 12, 22, 0),
+    });
+    scheduler2.schedule(badAuto.id);
+    let badCalled = false;
+    const scheduler3 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: (a) => {
+        if (a.grantId === 'grant-revoked') throw new Error('grant_revoked');
+      },
+      onTrigger: ({ automation }) => {
+        if (automation.id === badAuto.id) badCalled = true;
+        return { status: 'succeeded' };
+      },
+    });
+    closers.push(() => scheduler3.close());
+    clock2.advanceTo(Date.UTC(2026, 0, 1, 12, 25, 0));
+    await scheduler3.runDue();
+    assert.equal(badCalled, false);
+    assert.equal(getAutomation(db2, badAuto.id)?.lastStatus, 'failed');
+  } finally {
+    for (const close of closers.reverse()) {
+      try { close(); } catch {}
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

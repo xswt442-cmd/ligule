@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
+import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { addAutomation, createWebhookServer, signWebhookPayload } from '../dist/automation.js';
+
+const SECRET_ENV = 'LIGULE_TEST_WEBHOOK_SECRET';
+
+test('webhook server enforces HMAC-SHA256, timestamp skew, grant validation, and eventId deduplication', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ligule-webhook-test-'));
+  const db = openSqliteDatabase({ path: join(dir, 'state.sqlite') });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  process.env[SECRET_ENV] = 'super-secret-webhook-key';
+  let currentNow = Date.UTC(2026, 0, 1, 12, 0, 0);
+
+  const auto = addAutomation(db, {
+    id: 'wh-1',
+    kind: 'webhook',
+    name: 'ci-hook',
+    workspaceIdentity: dir,
+    grantId: 'grant-ok',
+    promptTemplate: 'handle ci event',
+    now: currentNow,
+  });
+
+  const triggers: string[] = [];
+  let grantValid = true;
+  const webhook = await createWebhookServer({
+    db,
+    secretEnv: SECRET_ENV,
+    host: '127.0.0.1',
+    port: 0,
+    maxSkewMs: 300_000,
+    now: () => currentNow,
+    validateGrant: () => {
+      if (!grantValid) throw new Error('grant_revoked');
+    },
+    onTrigger: ({ eventId }) => {
+      triggers.push(eventId);
+      return { status: 'succeeded', sessionId: 's-wh', runId: 'r-wh' };
+    },
+  });
+
+  try {
+    assert.equal(webhook.host, '127.0.0.1');
+    const url = `${webhook.url}/webhooks/${auto.id}`;
+    const body = JSON.stringify({ eventId: 'evt-1', action: 'push' });
+
+    // 1. Missing signature -> 401
+    const rMissingSig = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ligule-timestamp': String(currentNow) },
+      body,
+    });
+    assert.equal(rMissingSig.status, 401);
+    assert.equal(triggers.length, 0);
+
+    // 2. Wrong signature -> 401
+    const rBadSig = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': 'sha256=' + '0'.repeat(64),
+      },
+      body,
+    });
+    assert.equal(rBadSig.status, 401);
+    assert.equal(triggers.length, 0);
+
+    // 3. Expired timestamp -> 401
+    const oldTs = currentNow - 301_000;
+    const rExpired = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(oldTs),
+        'x-ligule-signature': signWebhookPayload('super-secret-webhook-key', oldTs, body),
+      },
+      body,
+    });
+    assert.equal(rExpired.status, 401);
+    assert.equal(triggers.length, 0);
+
+    // 4. Valid signature -> 200, triggers once
+    const sig = signWebhookPayload('super-secret-webhook-key', currentNow, body);
+    const rOk = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': sig,
+      },
+      body,
+    });
+    assert.equal(rOk.status, 200);
+    const okJson = await rOk.json() as { ok: boolean; deduplicated: boolean; eventId: string };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.deduplicated, false);
+    assert.equal(okJson.eventId, 'evt-1');
+    assert.deepEqual(triggers, ['evt-1']);
+
+    // 5. Duplicate eventId -> 200 deduplicated: true, still only 1 trigger
+    const rDup = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': sig,
+      },
+      body,
+    });
+    assert.equal(rDup.status, 200);
+    const dupJson = await rDup.json() as { ok: boolean; deduplicated: boolean };
+    assert.equal(dupJson.deduplicated, true);
+    assert.deepEqual(triggers, ['evt-1']);
+
+    // 6. Revoked grant -> 403 fail-closed
+    grantValid = false;
+    const body2 = JSON.stringify({ eventId: 'evt-2' });
+    const rRevoked = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-ligule-timestamp': String(currentNow),
+        'x-ligule-signature': signWebhookPayload('super-secret-webhook-key', currentNow, body2),
+      },
+      body: body2,
+    });
+    assert.equal(rRevoked.status, 403);
+    assert.deepEqual(triggers, ['evt-1']);
+  } finally {
+    await webhook.close();
+    db.close();
+    delete process.env[SECRET_ENV];
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
