@@ -1163,8 +1163,16 @@ if (invalidLanguage) {
     }
 
     if (staticDir === undefined) {
-      const workspaceDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../desktop/frontend/dist');
-      if (existsSync(workspaceDist)) staticDir = workspaceDist;
+      const cliDir = dirname(fileURLToPath(import.meta.url));
+      const bundledWeb = resolve(cliDir, '../web');
+      const workspaceDist = resolve(cliDir, '../../desktop/frontend/dist');
+      if (existsSync(resolve(bundledWeb, 'index.html'))) staticDir = bundledWeb;
+      else if (existsSync(resolve(workspaceDist, 'index.html'))) staticDir = workspaceDist;
+      else {
+        throw new Error('default Web workbench assets (index.html) were not found; pass --static-dir <dir> or install a release build');
+      }
+    } else if (!existsSync(resolve(staticDir, 'index.html'))) {
+      throw new Error(`--static-dir must point to a directory containing index.html: ${staticDir}`);
     }
 
     const webWorkspaceRoot = projectFlag ?? process.cwd();

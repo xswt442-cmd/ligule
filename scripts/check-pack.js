@@ -113,6 +113,9 @@ try {
       throw new Error(`${tarball} carries a copy of docs/${name} that differs from the maintained guide`);
     }
   }
+  if (!existsSync(join(shipped, 'web', 'index.html')) || !existsSync(join(shipped, 'web', 'assets'))) {
+    throw new Error(`${tarball} is missing the bundled default Web workbench under web/`);
+  }
   for (const testPath of ['test', 'tests', 'core/test', 'core/tests', 'tui/test', 'tui/tests']) {
     if (existsSync(join(shipped, testPath))) throw new Error(`${tarball} must not contain test files: ${testPath}`);
   }

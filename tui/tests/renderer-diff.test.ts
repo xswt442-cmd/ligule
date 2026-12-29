@@ -64,4 +64,24 @@ describe('TUI differential line renderer', () => {
     assert.ok(secondFrame.includes('status: running'));
     assert.ok(!secondFrame.includes('header'));
   });
+
+  it('relative mode only rewrites changed suffix lines instead of the unchanged prefix', () => {
+    const prev = ['header', 'body 1', 'body 2', 'status: idle'];
+    const next = ['header', 'body 1', 'body 2', 'status: running'];
+    const patch = diffLines(prev, next, { relative: true, syncOutput: false, maxVisibleRows: 24 });
+    assert.equal(patch, '\x1b[1F\x1b[2Kstatus: running\n');
+    assert.ok(!patch.includes('header'));
+    assert.ok(!patch.includes('body 1'));
+  });
+
+  it('completeFrame reconstructs virtual screen when synchronized output markers are absent', async () => {
+    const { completeFrame } = await import('./helpers/frames.ts');
+    const prev = ['header', 'old line 2', 'footer'];
+    const next = ['header', 'new line 2', 'footer'];
+    const f1 = diffLines([], prev, { relative: true, syncOutput: false });
+    const f2 = diffLines(prev, next, { relative: true, syncOutput: false });
+    const screen = completeFrame(f1 + f2);
+    assert.ok(screen.includes('new line 2'));
+    assert.ok(!screen.includes('old line 2'));
+  });
 });

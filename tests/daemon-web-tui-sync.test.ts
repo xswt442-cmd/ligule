@@ -375,4 +375,154 @@ describe('Real Daemon + Web + TUI cross-end synchronization', () => {
       }
     }
   });
+
+  it('F10: real Run approval allows once from TUI, rejects duplicate Web reply, and blocks write when Web denies', async () => {
+    const { readFile, mkdir, mkdtemp, writeFile } = await import('node:fs/promises');
+    const { existsSync } = await import('node:fs');
+    const tempRoot = await mkdtemp(join(tmpdir(), 'ligule-f10-real-run-'));
+    const homeDir = join(tempRoot, 'home');
+    const workspaceRoot = join(tempRoot, 'workspace');
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(workspaceRoot, { recursive: true });
+    await mkdir(join(workspaceRoot, '.ligule'), { recursive: true });
+    const targetAllow = join(workspaceRoot, 'allowed.txt');
+    const targetDeny = join(workspaceRoot, 'denied.txt');
+
+    let modelCall = 0;
+    const modelServer = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk.toString(); });
+      req.on('end', () => {
+        modelCall += 1;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const parsedBody = JSON.parse(body) as { messages?: { role?: string; content?: unknown }[] };
+        const msgs = parsedBody.messages ?? [];
+        const lastUserIdx = msgs.findLastIndex((m) => m.role === 'user' && typeof m.content === 'string');
+        const hasToolResult = msgs.slice(lastUserIdx + 1).some((m) => Array.isArray(m.content) && m.content.some((b) => (b as { type?: string }).type === 'tool_result'));
+        const target = body.includes('MAKE_DENY') ? 'denied.txt' : 'allowed.txt';
+        if (!hasToolResult) {
+          res.write(`data: ${JSON.stringify({ type: 'message_start', message: { id: `m-${modelCall}`, role: 'assistant', model: 'stub', usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `call-${modelCall}`, name: 'create', input: {} } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ path: target, content: 'F10_APPROVED_CONTENT' }) } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ type: 'message_start', message: { id: `m-${modelCall}`, role: 'assistant', model: 'stub', usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'finished' } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        }
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => modelServer.listen(0, '127.0.0.1', resolve));
+    const modelPort = (modelServer.address() as { port: number }).port;
+
+    await writeFile(join(homeDir, 'config.toml'), [
+      '[model]',
+      'api = "messages"',
+      `baseURL = "http://127.0.0.1:${modelPort}"`,
+      'model = "stub"',
+      'apiKeyEnv = "LIGULE_F10_KEY"',
+      '[policy]',
+      'mode = "ask"',
+    ].join('\n'), 'utf8');
+
+    const previousHome = process.env.LIGULE_HOME;
+    const previousKey = process.env.LIGULE_F10_KEY;
+    process.env.LIGULE_HOME = homeDir;
+    process.env.LIGULE_F10_KEY = 'f10-dummy-key';
+
+    const daemon = await createDaemonServer({ idleExitMs: 60_000 });
+    const desc = await daemon.start();
+    const tuiClient = await connectDaemonClient(desc, 'tui', { token: desc.token });
+    const webClient = await connectDaemonClient(desc, 'web', { token: desc.token });
+
+    try {
+      await tuiClient.request('workspace.register', { workspace: workspaceRoot });
+      await webClient.request('workspace.register', { workspace: workspaceRoot });
+      const created = await tuiClient.request<{ sessionId: string }>('session.create', {
+        projectRoot: workspaceRoot,
+        confirmInitialWorkspaceTrust: true,
+        initialPermissionProfile: 'workspace-write',
+        initialNetwork: 'disabled',
+        confirmInitialPartialWorkspaceWrite: true,
+        initialPolicy: 'ask',
+      });
+      const sessionId = created.sessionId;
+      await tuiClient.request('session.attach', { projectRoot: workspaceRoot, sessionId, afterCursor: 0 });
+      await webClient.request('session.attach', { projectRoot: workspaceRoot, sessionId, afterCursor: 0 });
+
+      const approvalEvents: { sessionId: string; requestId: string }[] = [];
+      const allNotifies: string[] = [];
+      const stopTui = tuiClient.onNotification((n) => {
+        const inner = typeof n.payload?.notify === 'string' ? n.payload.notify : n.notify;
+        allNotifies.push(inner);
+        if (inner === 'approval.request' && typeof n.payload?.requestId === 'string') {
+          approvalEvents.push({ sessionId: n.sessionId, requestId: n.payload.requestId });
+        }
+      });
+
+      const runErrors: string[] = [];
+      let run1Done = false;
+      const runPromise1 = tuiClient.request('run.start', { projectRoot: workspaceRoot, sessionId, input: 'MAKE_ALLOW' }, 30_000)
+        .then((r) => { run1Done = true; return r; }, (err: unknown) => { run1Done = true; runErrors.push(String((err as { code?: string; message?: string }).code ?? err)); });
+      await waitUntil(() => approvalEvents.length >= 1 || runErrors.length > 0 || run1Done, 10_000, 'approval.request 1');
+      const sessEvents = await tuiClient.request<{ events?: unknown[] }>('session.read', { projectRoot: workspaceRoot, sessionId });
+      assert.ok(approvalEvents.length >= 1, `no approval.request (run1Done=${run1Done}, modelCall=${modelCall}, events=${JSON.stringify((sessEvents.events ?? []).slice(-4))})`);
+      const req1 = approvalEvents[0]!;
+      const tuiReply = await tuiClient.request<{ ok?: boolean; settled?: boolean; winner?: boolean; status?: string }>('approval.respond', {
+        sessionId: req1.sessionId,
+        requestId: req1.requestId,
+        response: { decision: 'allow' },
+      });
+      const webDup = await webClient.request<{ ok?: boolean; settled?: boolean; winner?: boolean; status?: string }>('approval.respond', {
+        sessionId: req1.sessionId,
+        requestId: req1.requestId,
+        response: { decision: 'deny' },
+      }).then((r) => r, (err: unknown) => ({ error: (err as { code?: string }).code ?? 'err' }));
+      assert.equal(tuiReply.ok === true || tuiReply.settled === true || tuiReply.status === 'settled', true, `tuiReply=${JSON.stringify(tuiReply)}`);
+      assert.equal((webDup as { ok?: boolean; status?: string }).ok === true && (webDup as { status?: string }).status !== 'already_settled', false, `webDup=${JSON.stringify(webDup)}`);
+      await runPromise1;
+      assert.equal(existsSync(targetAllow), true);
+      assert.equal(await readFile(targetAllow, 'utf8'), 'F10_APPROVED_CONTENT');
+
+      const runPromise2 = tuiClient.request('run.start', { projectRoot: workspaceRoot, sessionId, input: 'MAKE_DENY' }, 30_000);
+      await waitUntil(() => approvalEvents.length >= 2, 10_000, 'approval.request 2');
+      const req2 = approvalEvents[1]!;
+      const webDeny = await webClient.request<{ ok?: boolean; settled?: boolean; winner?: boolean; status?: string }>('approval.respond', {
+        sessionId: req2.sessionId,
+        requestId: req2.requestId,
+        response: { decision: 'deny' },
+      });
+      const tuiDup = await tuiClient.request<{ ok?: boolean; settled?: boolean; winner?: boolean; status?: string }>('approval.respond', {
+        sessionId: req2.sessionId,
+        requestId: req2.requestId,
+        response: { decision: 'allow' },
+      }).then((r) => r, (err: unknown) => ({ error: (err as { code?: string }).code ?? 'err' }));
+      assert.equal(webDeny.ok === true || webDeny.settled === true || webDeny.status === 'settled', true, `webDeny=${JSON.stringify(webDeny)}`);
+      assert.equal((tuiDup as { ok?: boolean; status?: string }).ok === true && (tuiDup as { status?: string }).status !== 'already_settled', false, `tuiDup=${JSON.stringify(tuiDup)}`);
+      await runPromise2;
+      assert.equal(existsSync(targetDeny), false);
+
+      stopTui();
+    } finally {
+      tuiClient.close();
+      webClient.close();
+      await daemon.stop();
+      await new Promise<void>((resolve) => modelServer.close(() => resolve()));
+      if (previousHome === undefined) delete process.env.LIGULE_HOME;
+      else process.env.LIGULE_HOME = previousHome;
+      if (previousKey === undefined) delete process.env.LIGULE_F10_KEY;
+      else process.env.LIGULE_F10_KEY = previousKey;
+      try {
+        rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Windows NTFS may briefly hold a released SQLite lock handle.
+      }
+    }
+  });
 });

@@ -119,11 +119,17 @@ function packInfo(output, label) {
 }
 
 export async function packRelease(destination) {
-  // Build the runtime from the current checkout before packing so the recorded source SHA
-  // cannot describe a dist/ produced by a different commit.
+  // Build the runtime and shared Web frontend from the current checkout before packing so
+  // the recorded source SHA cannot describe a dist/ produced by a different commit.
   process.stdout.write('building the workspace before packing\n');
   execPnpm(['run', 'build'], { cwd: root, stdio: 'inherit' });
+  execPnpm(['--filter', 'ligule-desktop-frontend', 'run', 'build'], { cwd: root, stdio: 'inherit' });
+  const webDistDir = join(root, 'desktop', 'frontend', 'dist');
+  if (!existsSync(join(webDistDir, 'index.html'))) {
+    throw new Error('desktop/frontend/dist/index.html is missing after building ligule-desktop-frontend');
+  }
   const finalManifest = releaseManifest();
+  finalManifest.files = [...new Set([...(finalManifest.files ?? []), 'web'])];
   const destinationDirectory = resolve(root, destination);
   await mkdir(join(root, 'testplace', 'tmp'), { recursive: true });
   const temporaryRoot = await mkdtemp(join(root, 'testplace', 'tmp', 'release-pack-'));
@@ -131,6 +137,7 @@ export async function packRelease(destination) {
   try {
     deployTui(stagedPackage);
     await stagePublishedDocs(stagedPackage);
+    await cp(webDistDir, join(stagedPackage, 'web'), { recursive: true, dereference: true, force: true });
     await assertSymlinksInside(stagedPackage);
     await assertCoreRuntimeMatches(join(root, 'core'), join(stagedPackage, 'node_modules', '@ligule', 'core'));
     // The public manifest installs external dependencies for the consumer's platform.
@@ -156,6 +163,9 @@ export async function packRelease(destination) {
     if (!included.has('package.json')) throw new Error('deployed package is missing package.json');
     for (const name of PUBLISHED_DOCUMENTS) {
       if (!included.has(`docs/${name}`)) throw new Error(`the published package is missing docs/${name}`);
+    }
+    if (!included.has('web/index.html')) {
+      throw new Error('the published package is missing web/index.html');
     }
     if (sourceInfo.files.some(({ path }) => path.startsWith(`node_modules/${BUNDLED_SPREADSHEET}/`)
       && /\.(?:node|dll|exe|so|dylib)$/iu.test(path))) throw new Error('the bundled spreadsheet parser must not contain platform-native binaries');

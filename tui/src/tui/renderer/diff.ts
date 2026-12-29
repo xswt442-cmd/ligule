@@ -41,11 +41,21 @@ export function diffLines(
     if (!forceFull && prev.length === next.length && prev.every((line, i) => line === next[i])) {
       return '';
     }
+    let firstDiff = 0;
+    if (!forceFull) {
+      const commonLimit = Math.min(prev.length, next.length);
+      while (firstDiff < commonLimit && prev[firstDiff] === next[firstDiff]) {
+        firstDiff += 1;
+      }
+      if (options.maxVisibleRows !== undefined && options.maxVisibleRows > 0 && prev.length - firstDiff > options.maxVisibleRows) {
+        firstDiff = prev.length - options.maxVisibleRows;
+      }
+    }
     const moveRows = options.maxVisibleRows !== undefined && options.maxVisibleRows > 0
-      ? Math.min(prev.length, options.maxVisibleRows)
-      : prev.length;
+      ? Math.min(prev.length - firstDiff, options.maxVisibleRows)
+      : prev.length - firstDiff;
     const moveUp = moveRows > 0 ? `\x1b[${moveRows}F` : '';
-    const body = next.map((line) => `\x1b[2K${line}\n`).join('');
+    const body = next.slice(firstDiff).map((line) => `\x1b[2K${line}\n`).join('');
     const clearBelow = prev.length > next.length ? '\x1b[J' : '';
     const payload = `${moveUp}${body}${clearBelow}`;
     return sync ? `${SYNC_OUTPUT_BEGIN}${payload}${SYNC_OUTPUT_END}` : payload;
