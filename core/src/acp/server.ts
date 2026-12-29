@@ -175,6 +175,16 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
     resolve(result: unknown): void;
     reject(error: Error): void;
   }>();
+  const settledClientRequests = new Set<string>();
+  const MAX_SETTLED_CLIENT_REQUESTS = 256;
+  function rememberSettledClientRequest(rpcId: string): void {
+    settledClientRequests.add(rpcId);
+    while (settledClientRequests.size > MAX_SETTLED_CLIENT_REQUESTS) {
+      const oldest = settledClientRequests.values().next().value;
+      if (oldest === undefined) break;
+      settledClientRequests.delete(oldest);
+    }
+  }
   const inFlight = new Set<Promise<void>>();
 
   function writeFrame(payload: Record<string, unknown>): void {
@@ -235,6 +245,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         for (const [rpcId, pending] of [...pendingClientRequests.entries()]) {
           if (pending.operationId === event.operationId) {
             pendingClientRequests.delete(rpcId);
+            rememberSettledClientRequest(rpcId);
             pending.reject(new KernelError('control_operation_finished'));
           }
         }
@@ -489,6 +500,10 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
       } else {
         pending.resolve(parsed.result);
       }
+      return;
+    }
+    if (typeof parsed.method !== 'string' && typeof parsed.id === 'string' && settledClientRequests.has(parsed.id)) {
+      settledClientRequests.delete(parsed.id);
       return;
     }
 

@@ -127,12 +127,14 @@ export function createImService(options: ImServiceOptions = {}): ImService {
 
   function trackOperation<T>(fn: () => Promise<T>): Promise<T> {
     if (closed) return Promise.reject(new KernelError('im_service_closed'));
-    const promise = fn();
-    const tracked = promise.then(
-      () => { activeOperations.delete(tracked); },
-      () => { activeOperations.delete(tracked); },
-    );
+    let resolveTracked!: () => void;
+    const tracked = new Promise<void>((resolve) => { resolveTracked = resolve; });
     activeOperations.add(tracked);
+    const promise = Promise.resolve().then(fn);
+    promise.then(
+      () => { activeOperations.delete(tracked); resolveTracked(); },
+      () => { activeOperations.delete(tracked); resolveTracked(); },
+    );
     return promise;
   }
 
@@ -179,26 +181,37 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         };
       }
 
-      const inserted = database.transaction((tx) => {
-        const existing = tx.prepare('SELECT message_key FROM im_messages WHERE message_key = ?;').get(message.messageKey);
-        if (existing !== undefined) return false;
-        tx.prepare(`
-          INSERT INTO im_messages (
-            message_key, chat_key, seq, source_id, sender_id, addressed, dispatch_state, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?);
-        `).run(
-          message.messageKey,
-          message.chatKey,
-          message.seq,
-          message.sourceId,
-          message.senderId,
-          message.addressed ? 1 : 0,
-          now(),
-        );
-        return true;
+      const canDispatch = options.onDispatch !== undefined;
+      const claimed = database.transaction((tx) => {
+        const existing = tx.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?;')
+          .get(message.messageKey) as unknown as { dispatch_state: string } | undefined;
+        if (existing === undefined) {
+          tx.prepare(`
+            INSERT INTO im_messages (
+              message_key, chat_key, seq, source_id, sender_id, addressed, dispatch_state, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+          `).run(
+            message.messageKey,
+            message.chatKey,
+            message.seq,
+            message.sourceId,
+            message.senderId,
+            message.addressed ? 1 : 0,
+            canDispatch ? 'dispatching' : 'pending',
+            now(),
+          );
+          return true;
+        }
+        if (existing.dispatch_state === 'pending' && canDispatch) {
+          const updated = tx.prepare(
+            "UPDATE im_messages SET dispatch_state = 'dispatching' WHERE message_key = ? AND dispatch_state = 'pending';",
+          ).run(message.messageKey);
+          return Number(updated.changes) > 0;
+        }
+        return false;
       });
 
-      if (!inserted) {
+      if (!claimed) {
         return {
           accepted: false,
           deduplicated: true,
@@ -209,8 +222,13 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       }
 
       if (options.onDispatch !== undefined) {
-        await options.onDispatch({ ...message, source: 'im' });
-        database.prepare("UPDATE im_messages SET dispatch_state = 'dispatched' WHERE message_key = ?;").run(message.messageKey);
+        try {
+          await options.onDispatch({ ...message, source: 'im' });
+        } catch (error) {
+          database.prepare("UPDATE im_messages SET dispatch_state = 'pending' WHERE message_key = ? AND dispatch_state = 'dispatching';").run(message.messageKey);
+          throw error;
+        }
+        database.prepare("UPDATE im_messages SET dispatch_state = 'dispatched' WHERE message_key = ? AND dispatch_state = 'dispatching';").run(message.messageKey);
       }
 
       return {
@@ -319,7 +337,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       };
       let pendingMessages = 0;
       if (db) {
-        const pendingRow = db.prepare("SELECT COUNT(*) AS count FROM im_messages WHERE dispatch_state = 'pending';").get() as { count?: number } | undefined;
+        const pendingRow = db.prepare("SELECT COUNT(*) AS count FROM im_messages WHERE dispatch_state IN ('pending', 'dispatching');").get() as { count?: number } | undefined;
         pendingMessages = typeof pendingRow?.count === 'number' ? pendingRow.count : 0;
         const receiptRows = db.prepare('SELECT status, COUNT(*) AS count FROM im_receipts GROUP BY status;').all() as unknown as { status: ImReceiptStatus; count: number }[];
         for (const row of receiptRows) {
@@ -335,6 +353,9 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         pendingMessages,
         receiptsByStatus,
       };
+    },
+    open(): void {
+      closed = false;
     },
     async close(): Promise<void> {
       closed = true;

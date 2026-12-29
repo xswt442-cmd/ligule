@@ -524,12 +524,12 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
           if (Number(updated.changes) > 0) {
             ensureDurableTask(latest, nextRunAt);
           }
-        } else if (latest !== undefined && latest.nextRunAt === scheduledFor) {
+        } else if (latest !== undefined && (!latest.enabled || latest.nextRunAt === scheduledFor)) {
           db.prepare(`
             UPDATE automations
             SET last_run_at = ?, last_status = ?, updated_at = ?
-            WHERE id = ? AND next_run_at = ?;
-          `).run(finishedAt, status, finishedAt, automation.id, scheduledFor);
+            WHERE id = ?;
+          `).run(finishedAt, status, finishedAt, automation.id);
         }
       } catch (persistError) {
         process.stderr.write(`cron_persist_failed (${automation.id}): ${persistError instanceof Error ? persistError.message : String(persistError)}\n`);

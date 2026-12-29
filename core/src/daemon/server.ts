@@ -497,6 +497,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       } finally {
         try {
           if (grantControl !== undefined) await grantControl.release();
+          else if (grantHost !== undefined) await grantHost.release();
         } finally {
           grantScope.dispose();
         }
@@ -1397,6 +1398,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       reconcileRetryTimer.unref();
     };
     try {
+      imService.open();
       cronScheduler.start();
       cronReconcileTimer = setInterval(() => {
         try { cronScheduler.reconcile(); } catch { /* logged inside reconcile */ }
