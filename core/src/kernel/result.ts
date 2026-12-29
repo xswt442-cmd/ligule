@@ -22,9 +22,24 @@ export function resultOf(
   extra?: object,
 ): ToolResultShape<'result', false, EmptyExtra> {
   if (isImageToolResult(content)) {
-    if (typeof content.text !== 'string' || Object.keys(content).length !== 3) throw new TypeError('an image tool result needs text and images only');
-    return { kind: 'result', failed: false, code: undefined, reason: undefined, content: content.text,
-      images: checkedImageReferences(content.images), ...extra };
+    const keys = Object.keys(content);
+    const hasCallsSummary = Object.hasOwn(content, 'callsSummary');
+    if (typeof content.text !== 'string' || (keys.length !== 3 && !(keys.length === 4 && hasCallsSummary))) {
+      throw new TypeError('an image tool result needs text and images only');
+    }
+    const callsSummary = hasCallsSummary
+      ? (content as unknown as { callsSummary?: unknown }).callsSummary
+      : undefined;
+    return {
+      kind: 'result',
+      failed: false,
+      code: undefined,
+      reason: undefined,
+      content: content.text,
+      images: checkedImageReferences(content.images),
+      ...(callsSummary === undefined ? {} : { callsSummary }),
+      ...extra,
+    };
   }
   return { kind: 'result', failed: false, code: undefined, reason: undefined, content, ...extra };
 }

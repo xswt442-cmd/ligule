@@ -9,6 +9,8 @@ import { DEFAULT_MEMORY_CONFIG } from '../dist/memory/config.js';
 import { createPromptAssembly } from '../dist/kernel/prompt.js';
 import { DEFAULT_CODEMODE_CONFIG } from '../dist/codemode/config.js';
 import { createConfig } from '../dist/config.js';
+import { resultOf } from '../dist/kernel/result.js';
+import { createMemoryTool } from '../dist/tools/memory.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -82,4 +84,58 @@ test('codemode config merge reuses DEFAULT_CODEMODE_CONFIG limits', () => {
     }),
     (err: unknown) => (err as { code?: string }).code === 'codemode_config_untrusted_layer',
   );
+});
+
+test('S4: resultOf preserves top-level images and callsSummary for code-mode image_result', () => {
+  const ref = {
+    kind: 'image' as const,
+    version: 1 as const,
+    id: '11111111-1111-4111-8111-111111111111',
+    workspace: 'ws-a',
+    sessionId: 'sess-1',
+    source: 'file' as const,
+    mimeType: 'image/png' as const,
+    bytes: 67,
+    width: 1,
+    height: 1,
+    sha256: 'a'.repeat(64),
+    createdAt: '2026-12-29T00:00:00.000Z',
+  };
+  const summary = { totalCalls: 1, okCalls: 1, failedCalls: 0, deniedCalls: 0, tools: [] };
+  const result = resultOf({
+    kind: 'image_result',
+    text: 'rendered png',
+    images: [ref],
+    callsSummary: summary,
+  }) as Record<string, unknown>;
+  assert.equal(result.content, 'rendered png');
+  assert.deepEqual(result.images, [ref]);
+  assert.deepEqual(result.callsSummary, summary);
+});
+
+test('S3: memory tool reads live config getter and disables immediately after reload', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p3-memtool-'));
+  try {
+    const db = openSqliteDatabase({ path: join(root, 'state.sqlite') });
+    try {
+      applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+      let enabled = true;
+      const tool = createMemoryTool({
+        config: () => ({ ...DEFAULT_MEMORY_CONFIG, enabled }),
+        sqlite: db,
+        workspaceIdentity: 'ws-a',
+        memoriesDir: root,
+        currentPermission: () => ({ profile: 'read-only', network: 'disabled', boundary: root } as never),
+      } as unknown as Parameters<typeof createMemoryTool>[0]);
+      const onRes = await tool.run({ action: 'status' });
+      assert.equal(onRes.text.includes('memory enabled: true'), true);
+      enabled = false;
+      const offRes = await tool.run({ action: 'status' });
+      assert.equal(offRes.text.includes('disabled'), true);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

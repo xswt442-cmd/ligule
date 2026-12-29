@@ -20,7 +20,7 @@ import type { SqliteDatabase } from '../storage/sqlite.js';
 const MEMORY_ACTIONS = ['status', 'search', 'read', 'pin', 'forget'] as const;
 
 export interface MemoryToolDeps {
-  readonly config: MemoryConfig;
+  readonly config: MemoryConfig | (() => MemoryConfig);
   readonly sqlite?: SqliteDatabase;
   readonly workspaceIdentity: string;
   readonly memoriesDir?: string;
@@ -29,6 +29,7 @@ export interface MemoryToolDeps {
 
 export function createMemoryTool(deps: MemoryToolDeps) {
   const memoriesDir = deps.memoriesDir ?? defaultMemoriesRoot();
+  const currentConfig = (): MemoryConfig => (typeof deps.config === 'function' ? deps.config() : deps.config);
   return {
     name: 'memory',
     access: 'read' as const,
@@ -53,7 +54,7 @@ export function createMemoryTool(deps: MemoryToolDeps) {
       if (typeof action !== 'string' || !(MEMORY_ACTIONS as readonly string[]).includes(action)) {
         throw new KernelError('memory_action_invalid', { detail: `action must be one of ${MEMORY_ACTIONS.join(', ')}` });
       }
-      if (!deps.config.enabled || deps.sqlite === undefined) {
+      if (!currentConfig().enabled || deps.sqlite === undefined) {
         return { text: 'long-term memory is disabled for this session' };
       }
       const db = deps.sqlite;

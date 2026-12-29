@@ -2491,7 +2491,7 @@ export function createHost({
       supportsImages: () => live.imageInput === true,
       compaction: () => state.compaction ?? null,
       ...(sqlite === undefined ? {} : { sqlite }),
-      memoryConfig: memoryConfigOf(env.config),
+      memoryConfig: () => memoryConfigOf(state.environment.config),
       codemodeConfig: codemodeConfigOf(env.config),
       lspService,
       lspConfig: lspConfigOf(env.config),

@@ -65,7 +65,7 @@ interface SessionPluginContext {
   compaction(): NonNullable<HostSessionBase['compaction']> | null;
   readonly sqlite?: SqliteDatabase;
   readonly cacheHealth?: () => CacheHealthSummary;
-  readonly memoryConfig?: MemoryConfig;
+  readonly memoryConfig?: MemoryConfig | (() => MemoryConfig);
   readonly codemodeConfig?: CodemodeConfig;
   readonly lspService?: LspService;
   readonly lspConfig?: LspConfig;
@@ -118,7 +118,7 @@ export function assembleSessionPlugins({
     ...(deferredTools !== undefined && (deferThreshold ?? 0) > 0
       ? [createToolSearchPlugin({ kernel, state: deferredTools, session })]
       : []),
-    ...(memoryConfig?.enabled === true && sqlite !== undefined
+    ...(memoryConfig !== undefined && (typeof memoryConfig === 'function' ? memoryConfig().enabled : memoryConfig.enabled) === true && sqlite !== undefined
       ? [createMemoryPlugin({
           config: memoryConfig,
           sqlite,

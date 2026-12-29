@@ -393,10 +393,17 @@ export function createCodeModeTool(deps: CodeModeToolDeps): ToolDefinition {
         await commitStoreWrites(deps.sessionDirectory, effectiveSessionId, storeSnapshot, result.storeWrites);
       }
 
+      if (persistedImages !== undefined && persistedImages.length > 0) {
+        return {
+          kind: 'image_result',
+          text,
+          images: persistedImages,
+          callsSummary,
+        };
+      }
       return {
         text,
         callsSummary,
-        ...(persistedImages === undefined ? {} : { images: persistedImages }),
       };
     },
   };
