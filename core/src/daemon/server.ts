@@ -68,6 +68,17 @@ export interface DaemonServerOptions {
     readonly sqlite: SqliteDatabase;
     readonly durable: DurableEngine;
   }) => Promise<Host> | Host;
+  readonly grantHostFactory?: (workspaceRoot: string, runtime: RuntimeContainer, shared: {
+    readonly sqlite: SqliteDatabase;
+    readonly durable: DurableEngine;
+    readonly permission: ReturnType<typeof createPermissionContext>;
+    readonly agentControl: {
+      readonly grantId: string;
+      readonly storePath: string;
+      readonly operator: false;
+      readonly validate: () => Promise<Awaited<ReturnType<typeof requireDelegationGrant>>>;
+    };
+  }) => Promise<Host> | Host;
   readonly idleExitMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly clientIdleTimeoutMs?: number;
@@ -414,25 +425,33 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         partialWorkspaceWriteConfirmationRequired: capabilities.partialWorkspaceWriteConfirmationRequired,
         partialWorkspaceWriteConfirmed: grant.confirmedPartialWorkspaceWrite,
       });
+      const agentControl = {
+        grantId: grant.id,
+        storePath: grantStorePath,
+        operator: false as const,
+        validate: () => requireDelegationGrant(grantStorePath, grant.id, grant.projectRoot),
+      };
       const grantScope = runtime.createChild('workspace');
       try {
-        grantHost = createHost({
-          ...environment,
-          permission,
-          loadEnvironment: loadEnv,
-          interactive: true,
-          configLayers: layers,
-          configStoreFor: (root, ownLayers) => createConfigStore({ projectRoot: root, layers: ownLayers }),
-          runtime: grantScope,
-          sqlite,
-          durable,
-          agentControl: {
-            grantId: grant.id,
-            storePath: grantStorePath,
-            operator: false,
-            validate: () => requireDelegationGrant(grantStorePath, grant.id, grant.projectRoot),
-          },
-        });
+        grantHost = options.grantHostFactory !== undefined
+          ? await options.grantHostFactory(grant.projectRoot, grantScope, {
+              sqlite,
+              durable,
+              permission,
+              agentControl,
+            })
+          : createHost({
+              ...environment,
+              permission,
+              loadEnvironment: loadEnv,
+              interactive: true,
+              configLayers: layers,
+              configStoreFor: (root, ownLayers) => createConfigStore({ projectRoot: root, layers: ownLayers }),
+              runtime: grantScope,
+              sqlite,
+              durable,
+              agentControl,
+            });
         await recordDelegationEvent(grantStorePath, { kind: 'grant.used', grantId: grant.id });
         grantControl = createControl(grantHost, grant.projectRoot, {
           operator: false,
@@ -1430,6 +1449,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         webhookServer = undefined;
         await activeWebhook.close();
       }
+      await imService.close();
       const activeServer = server;
       server = undefined;
       if (activeServer !== undefined) {
@@ -1480,6 +1500,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         webhookServer = undefined;
         await activeWebhook.close();
       }
+      await imService.close();
       if (inFlightWorkspaces.size > 0) {
         await Promise.allSettled([...inFlightWorkspaces.values()]);
       }

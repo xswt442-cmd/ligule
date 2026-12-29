@@ -67,7 +67,11 @@ function isIdentChar(code: number): boolean {
 }
 
 function skipSpaces(text: string, idx: number): number {
-  while (idx < text.length && (text.charCodeAt(idx) === 32 || text.charCodeAt(idx) === 9)) idx += 1;
+  while (idx < text.length) {
+    const code = text.charCodeAt(idx);
+    if (code === 32 || code === 9 || code === 13) idx += 1;
+    else break;
+  }
   return idx;
 }
 

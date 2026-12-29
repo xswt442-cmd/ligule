@@ -75,4 +75,5 @@ export interface ImService {
   fetchMedia(rawUrl: string, timeoutMs?: number): Promise<{ readonly url: string; readonly contentType: string; readonly bytes: Uint8Array }>;
   assertApprovalBoundary(request: ImApprovalReplyRequest): void;
   status(): ImServiceStatus;
+  close(): Promise<void>;
 }

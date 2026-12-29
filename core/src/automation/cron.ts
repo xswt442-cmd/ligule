@@ -381,7 +381,10 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
       let sessionId: string | undefined;
       let runId: string | undefined;
       let lastError: string | undefined;
-      let claimed = false;
+      let claimResult: { readonly claimed: true } | { readonly claimed: false; readonly resolvedStatus: string } = {
+        claimed: false,
+        resolvedStatus: 'unknown',
+      };
 
       try {
         await validateGrant(automation);
@@ -393,20 +396,35 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
           const latest = getAutomation(db, automation.id);
           if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.nextRunAt === scheduledFor) {
             const finishedAt = durable.clock.now();
-            db.prepare(`
-              INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
-              VALUES (?, ?, NULL, NULL, 'failed', ?)
-              ON CONFLICT(automation_id, event_id) DO UPDATE SET
-                status = excluded.status;
-            `).run(eventId, automation.id, finishedAt);
+            const resolvedStatus = db.transaction((tx) => {
+              const existing = tx.prepare(
+                'SELECT status FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
+              ).get(automation.id, eventId) as unknown as { status: string } | undefined;
+              if (existing !== undefined) {
+                if (existing.status === 'dispatched') {
+                  tx.prepare(
+                    "UPDATE automation_deliveries SET status = 'unknown' WHERE automation_id = ? AND event_id = ?;",
+                  ).run(automation.id, eventId);
+                  return 'unknown';
+                }
+                return existing.status;
+              }
+              tx.prepare(`
+                INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at)
+                VALUES (?, ?, NULL, NULL, 'failed', ?);
+              `).run(eventId, automation.id, finishedAt);
+              return 'failed';
+            });
             if (latest.scheduleExpr) {
               const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(finishedAt, scheduledFor));
-              db.prepare(`
+              const updated = db.prepare(`
                 UPDATE automations
-                SET last_run_at = ?, last_status = 'failed', next_run_at = ?, updated_at = ?
-                WHERE id = ? AND enabled = 1;
-              `).run(finishedAt, nextRunAt, finishedAt, automation.id);
-              ensureDurableTask(latest, nextRunAt);
+                SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
+                WHERE id = ? AND enabled = 1 AND next_run_at = ?;
+              `).run(finishedAt, resolvedStatus, nextRunAt, finishedAt, automation.id, scheduledFor);
+              if (Number(updated.changes) > 0) {
+                ensureDurableTask(latest, nextRunAt);
+              }
             }
           }
         } catch (persistError) {
@@ -429,7 +447,7 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
       // Atomically claim (automationId, eventId) before invoking onTrigger so a
       // crash between dispatch and receipt update never re-dispatches the window.
       try {
-        claimed = db.transaction((tx) => {
+        claimResult = db.transaction((tx) => {
           const existing = tx.prepare(
             'SELECT status FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
           ).get(automation.id, eventId) as unknown as { status: string } | undefined;
@@ -438,31 +456,34 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
               tx.prepare(
                 "UPDATE automation_deliveries SET status = 'unknown' WHERE automation_id = ? AND event_id = ?;",
               ).run(automation.id, eventId);
+              return { claimed: false, resolvedStatus: 'unknown' } as const;
             }
-            return false;
+            return { claimed: false, resolvedStatus: existing.status } as const;
           }
           tx.prepare(
             "INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at) VALUES (?, ?, NULL, NULL, 'dispatched', ?);",
           ).run(eventId, automation.id, startedAt);
-          return true;
+          return { claimed: true } as const;
         });
       } catch (claimError) {
         process.stderr.write(`cron_claim_failed (${automation.id}): ${claimError instanceof Error ? claimError.message : String(claimError)}\n`);
         return;
       }
 
-      if (!claimed) {
+      if (!claimResult.claimed) {
         process.stderr.write(`cron_window_already_claimed (${automation.id}): ${scheduledFor}\n`);
         try {
           const nowAfterClaim = durable.clock.now();
           if (latestBefore.scheduleExpr) {
             const nextRunAt = nextCronTime(latestBefore.scheduleExpr, Math.max(nowAfterClaim, scheduledFor));
-            db.prepare(`
+            const updated = db.prepare(`
               UPDATE automations
-              SET last_run_at = ?, last_status = 'unknown', next_run_at = ?, updated_at = ?
-              WHERE id = ? AND enabled = 1;
-            `).run(nowAfterClaim, nextRunAt, nowAfterClaim, automation.id);
-            ensureDurableTask(latestBefore, nextRunAt);
+              SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
+              WHERE id = ? AND enabled = 1 AND next_run_at = ?;
+            `).run(nowAfterClaim, claimResult.resolvedStatus, nextRunAt, nowAfterClaim, automation.id, scheduledFor);
+            if (Number(updated.changes) > 0) {
+              ensureDurableTask(latestBefore, nextRunAt);
+            }
           }
         } catch (persistError) {
           process.stderr.write(`cron_persist_failed (${automation.id}): ${persistError instanceof Error ? persistError.message : String(persistError)}\n`);
@@ -493,20 +514,22 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
           WHERE automation_id = ? AND event_id = ?;
         `).run(sessionId ?? null, runId ?? null, status, automation.id, eventId);
         const latest = getAutomation(db, automation.id);
-        if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.scheduleExpr) {
+        if (latest !== undefined && latest.enabled && latest.kind === 'cron' && latest.scheduleExpr && latest.nextRunAt === scheduledFor) {
           const nextRunAt = nextCronTime(latest.scheduleExpr, Math.max(finishedAt, scheduledFor));
-          db.prepare(`
+          const updated = db.prepare(`
             UPDATE automations
             SET last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
-            WHERE id = ? AND enabled = 1;
-          `).run(finishedAt, status, nextRunAt, finishedAt, automation.id);
-          ensureDurableTask(latest, nextRunAt);
-        } else if (latest !== undefined) {
+            WHERE id = ? AND enabled = 1 AND next_run_at = ?;
+          `).run(finishedAt, status, nextRunAt, finishedAt, automation.id, scheduledFor);
+          if (Number(updated.changes) > 0) {
+            ensureDurableTask(latest, nextRunAt);
+          }
+        } else if (latest !== undefined && latest.nextRunAt === scheduledFor) {
           db.prepare(`
             UPDATE automations
             SET last_run_at = ?, last_status = ?, updated_at = ?
-            WHERE id = ?;
-          `).run(finishedAt, status, finishedAt, automation.id);
+            WHERE id = ? AND next_run_at = ?;
+          `).run(finishedAt, status, finishedAt, automation.id, scheduledFor);
         }
       } catch (persistError) {
         process.stderr.write(`cron_persist_failed (${automation.id}): ${persistError instanceof Error ? persistError.message : String(persistError)}\n`);

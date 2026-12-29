@@ -171,6 +171,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
   let nextPermissionId = 1;
   const activeOperations = new Map<string, string>();
   const pendingClientRequests = new Map<string, {
+    readonly operationId: string;
     resolve(result: unknown): void;
     reject(error: Error): void;
   }>();
@@ -207,7 +208,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
   ): Promise<unknown> {
     const rpcId = `acp-perm-${nextPermissionId++}`;
     return new Promise<unknown>((resolve, reject) => {
-      pendingClientRequests.set(rpcId, { resolve, reject });
+      pendingClientRequests.set(rpcId, { operationId, resolve, reject });
       writeFrame({
         jsonrpc: '2.0',
         id: rpcId,
@@ -227,9 +228,16 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
     operator: operatorEnabled,
     denyInteractionsWithoutOperator: true,
     onEvent(event) {
-      if ((event.kind === 'run.completed' || event.kind === 'run.cancelled' || event.kind === 'run.failed')
-        && activeOperations.get(event.sessionId) === event.operationId) {
-        activeOperations.delete(event.sessionId);
+      if (event.kind === 'run.completed' || event.kind === 'run.cancelled' || event.kind === 'run.failed') {
+        if (activeOperations.get(event.sessionId) === event.operationId) {
+          activeOperations.delete(event.sessionId);
+        }
+        for (const [rpcId, pending] of [...pendingClientRequests.entries()]) {
+          if (pending.operationId === event.operationId) {
+            pendingClientRequests.delete(rpcId);
+            pending.reject(new KernelError('control_operation_finished'));
+          }
+        }
       }
       sendNotification('session/update', {
         sessionId: event.sessionId,
@@ -270,7 +278,10 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
             }
             errorOutput.write(`acp_interaction_reply_failed: ${controlErrorCode(error)}\n`);
           }
-        }, () => {
+        }, (error: unknown) => {
+          if (error instanceof KernelError && error.code === 'control_operation_finished') {
+            return;
+          }
           try {
             if (interactionType === 'approval') {
               control.replyInteraction({ sessionId, requestId, type: 'approval', decision: 'deny' });
@@ -393,7 +404,8 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           : 60_000;
         const started = await control.submit(sessionId, promptText, undefined, requestKey);
         const opId = typeof started.operationId === 'string' ? started.operationId : undefined;
-        if (opId !== undefined) activeOperations.set(sessionId, opId);
+        const isOwnActive = opId !== undefined && started.state === 'running';
+        if (isOwnActive) activeOperations.set(sessionId, opId);
         let stillRunning = false;
         try {
           const outcome = opId === undefined ? started : await control.await(opId, timeoutMs);
@@ -424,7 +436,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
             ...(outcome.result === undefined ? {} : { result: outcome.result }),
           };
         } finally {
-          if (!stillRunning && opId !== undefined && activeOperations.get(sessionId) === opId) {
+          if (isOwnActive && !stillRunning && activeOperations.get(sessionId) === opId) {
             activeOperations.delete(sessionId);
           }
         }

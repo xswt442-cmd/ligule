@@ -122,12 +122,27 @@ export function createImService(options: ImServiceOptions = {}): ImService {
     }
   }
 
+  let closed = false;
+  const activeOperations = new Set<Promise<unknown>>();
+
+  function trackOperation<T>(fn: () => Promise<T>): Promise<T> {
+    if (closed) return Promise.reject(new KernelError('im_service_closed'));
+    const promise = fn();
+    const tracked = promise.then(
+      () => { activeOperations.delete(tracked); },
+      () => { activeOperations.delete(tracked); },
+    );
+    activeOperations.add(tracked);
+    return promise;
+  }
+
   return {
     allowlist,
     registerAdapter(adapter: ImAdapter): void {
       adapters.set(adapter.id, adapter);
     },
-    async ingestInbound(message: ImInboundMessage): Promise<ImInboundResult> {
+    ingestInbound(message: ImInboundMessage): Promise<ImInboundResult> {
+      return trackOperation(async () => {
       const database = requireDb();
       if (!message.grantId || message.grantId.trim().length === 0) {
         return {
@@ -194,12 +209,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       }
 
       if (options.onDispatch !== undefined) {
-        try {
-          await options.onDispatch({ ...message, source: 'im' });
-        } catch (error) {
-          database.prepare("UPDATE im_messages SET dispatch_state = 'dispatch_failed' WHERE message_key = ?;").run(message.messageKey);
-          throw error;
-        }
+        await options.onDispatch({ ...message, source: 'im' });
         database.prepare("UPDATE im_messages SET dispatch_state = 'dispatched' WHERE message_key = ?;").run(message.messageKey);
       }
 
@@ -210,8 +220,10 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         messageKey: message.messageKey,
         grantId: message.grantId,
       };
+      });
     },
-    async sendOutbound(adapterId: string, message: ImOutboundMessage): Promise<ImReceipt> {
+    sendOutbound(adapterId: string, message: ImOutboundMessage): Promise<ImReceipt> {
+      return trackOperation(async () => {
       const database = requireDb();
       const adapter = adapters.get(adapterId);
       if (!adapter) throw new KernelError('im_adapter_not_found', { detail: adapterId });
@@ -271,6 +283,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         const uncertainRow = database.prepare('SELECT * FROM im_receipts WHERE operation_id = ?;').get(message.operationId) as unknown as RawReceiptRow;
         return receiptFromRow(uncertainRow, false);
       }
+      });
     },
     async fetchMedia(rawUrl: string, timeoutMs = DEFAULT_MEDIA_TIMEOUT_MS) {
       const target = await resolveSafeMediaTarget(rawUrl);
@@ -322,6 +335,12 @@ export function createImService(options: ImServiceOptions = {}): ImService {
         pendingMessages,
         receiptsByStatus,
       };
+    },
+    async close(): Promise<void> {
+      closed = true;
+      if (activeOperations.size > 0) {
+        await Promise.allSettled([...activeOperations]);
+      }
     },
   };
 }
