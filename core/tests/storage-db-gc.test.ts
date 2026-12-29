@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { openSqliteDatabase } from '../dist/storage/sqlite.js';
+import { applyMigrations, CORE_SCHEMA_MIGRATIONS } from '../dist/storage/migrations.js';
+import {
+  applyStorageDatabaseCleanup,
+  inspectStorageDatabase,
+  previewStorageDatabaseCleanup,
+} from '../dist/host/storage-db-gc.js';
+import {
+  applyStorageCleanup,
+  inspectStorage,
+  previewStorageCleanup,
+  type StorageState,
+} from '../dist/host/storage-service.js';
+import { workspaceIdentity } from '../dist/kernel/workspace.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+test('SQLite migration matrix upgrades sequentially from versions 1..6 and rejects newer schemas', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p2-mig-'));
+  try {
+    for (let startVersion = 1; startVersion <= CORE_SCHEMA_MIGRATIONS.length; startVersion += 1) {
+      const dbPath = join(root, `v${startVersion}.sqlite`);
+      const db = openSqliteDatabase({ path: dbPath });
+      try {
+        const subset = CORE_SCHEMA_MIGRATIONS.slice(0, startVersion);
+        const initial = applyMigrations(db, subset);
+        assert.equal(initial.currentVersion, startVersion);
+        const upgraded = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+        assert.equal(upgraded.currentVersion, CORE_SCHEMA_MIGRATIONS.length);
+        assert.deepEqual(
+          upgraded.appliedVersions,
+          CORE_SCHEMA_MIGRATIONS.slice(startVersion).map((m) => m.version),
+        );
+        // Second startup is idempotent
+        const second = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+        assert.deepEqual(second.appliedVersions, []);
+      } finally {
+        db.close();
+      }
+    }
+
+    // Future version must be rejected with sqlite_schema_version_too_new
+    const futurePath = join(root, 'future.sqlite');
+    const futureDb = openSqliteDatabase({ path: futurePath });
+    try {
+      applyMigrations(futureDb, CORE_SCHEMA_MIGRATIONS);
+      futureDb.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);').run(
+        CORE_SCHEMA_MIGRATIONS.length + 1,
+        'future_v999',
+        new Date().toISOString(),
+      );
+      assert.throws(
+        () => applyMigrations(futureDb, CORE_SCHEMA_MIGRATIONS),
+        (err: unknown) => (err as { code?: string }).code === 'sqlite_schema_version_too_new',
+      );
+    } finally {
+      futureDb.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('storage-db-gc protects dedup keys, unreconciled unknown outcomes, tombstones, and eval tables', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p2-gc-'));
+  try {
+    const db = openSqliteDatabase({ path: join(root, 'state.sqlite') });
+    try {
+      applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+      const workspace = workspaceIdentity(root);
+      const now = 1_800_000_000_000;
+      const oldTs = now - 40 * DAY_MS;
+      const recentTs = now - 2 * DAY_MS;
+
+      db.prepare(`
+        INSERT INTO sessions (id, workspace_identity, project_root, format_version, created_at, updated_at, last_seq)
+        VALUES (?, ?, ?, 5, ?, ?, 1);
+      `).run('sess-old', workspace, root, new Date(oldTs).toISOString(), new Date(oldTs).toISOString());
+
+      // Durable tasks:
+      // 1. expired terminal with unexpired submission -> MUST be protected (avoid ON DELETE CASCADE dedup loss)
+      // 2. expired terminal with unreconciled tool_outcome_unknown -> MUST be protected
+      // 3. expired terminal with expired submission and reconciled -> MAY be deleted
+      db.prepare(`
+        INSERT INTO durable_tasks (id, kind, owner_session_id, status, phase, checkpoint_json, side_effect_class, dispatched, attempt, max_attempts, outcome_json, reconciled_at, created_at, updated_at)
+        VALUES
+          ('t-dedup', 'tool', 'sess-old', 'completed', 'done', '{}', 'external_write', 1, 1, 1, '{"code":"ok"}', ?, ?, ?),
+          ('t-unknown', 'tool', 'sess-old', 'failed', 'failed', '{}', 'external_write', 1, 1, 1, '{"code":"tool_outcome_unknown","unknown":true}', NULL, ?, ?),
+          ('t-clean', 'tool', 'sess-old', 'completed', 'done', '{}', 'read_only', 1, 1, 1, '{"code":"ok"}', ?, ?, ?);
+      `).run(oldTs, oldTs, oldTs, oldTs, oldTs, oldTs, oldTs, oldTs);
+
+      db.prepare(`
+        INSERT INTO durable_submissions (request_id, session_id, task_id, payload_json, created_at)
+        VALUES
+          ('req-recent', 'sess-old', 't-dedup', '{}', ?),
+          ('req-expired', 'sess-old', 't-clean', '{}', ?);
+      `).run(recentTs, oldTs);
+
+      // Memory extractions: one referenced by tombstone, one unreferenced & expired
+      db.prepare(`
+        INSERT INTO memory_extractions (id, session_id, workspace_identity, status, scope, created_at, updated_at)
+        VALUES
+          ('ext-tomb', 'sess-old', ?, 'succeeded', 'global', ?, ?),
+          ('ext-free', 'sess-old', ?, 'succeeded', 'global', ?, ?);
+      `).run(workspace, oldTs, oldTs, workspace, oldTs, oldTs);
+      db.prepare(`
+        INSERT INTO memory_tombstones (scope, slug, forgotten_at, forgotten_extraction_ids_json)
+        VALUES ('global', 'forgotten-item', ?, ?);
+      `).run(now, JSON.stringify(['ext-tomb']));
+
+      // Automation deliveries: one settled expired, one inflight
+      db.prepare(`
+        INSERT INTO automations (id, kind, name, workspace_identity, grant_id, prompt_template, enabled, created_at, updated_at)
+        VALUES ('auto-1', 'webhook', 'hook', ?, 'g-1', 'hi', 1, ?, ?);
+      `).run(workspace, oldTs, oldTs);
+      db.prepare(`
+        INSERT INTO automation_deliveries (event_id, automation_id, status, created_at)
+        VALUES
+          ('ev-old', 'auto-1', 'completed', ?),
+          ('ev-pending', 'auto-1', 'pending', ?);
+      `).run(oldTs, oldTs);
+
+      // IM receipts: one uncertain expired (protected), one confirmed expired (cleanable)
+      db.prepare(`
+        INSERT INTO im_receipts (operation_id, chat_key, content_hash, status, created_at, updated_at)
+        VALUES
+          ('op-uncertain', 'chat-1', 'h1', 'uncertain', ?, ?),
+          ('op-confirmed', 'chat-1', 'h2', 'confirmed', ?, ?);
+      `).run(oldTs, oldTs, oldTs, oldTs);
+
+      // Eval tables: all 4 excluded
+      db.prepare(`
+        INSERT INTO harness_eval_candidates (id, content_hash, label, config_json, created_at)
+        VALUES ('cand-1', 'hash-1', 'baseline', '{}', ?);
+      `).run(oldTs);
+      db.prepare(`
+        INSERT INTO harness_eval_active (slot, candidate_id, updated_at)
+        VALUES ('default', 'cand-1', ?);
+      `).run(oldTs);
+
+      // Cache ledger: one expired
+      db.prepare(`
+        INSERT INTO cache_ledger (id, session_id, purpose, provider, model, prefix_hash, tools_hash, history_head_hash, attribution, created_at)
+        VALUES ('cl-old', 'sess-old', 'primary', 'p', 'm', 'a', 'b', 'c', 'cold', ?);
+      `).run(oldTs);
+
+      const inspected = inspectStorageDatabase(db);
+      assert.equal(inspected.schemaVersion, CORE_SCHEMA_MIGRATIONS.length);
+      assert.equal(inspected.tables.find((t) => t.table === 'harness_eval_active')?.autoCleanable, false);
+      assert.equal(inspected.tables.find((t) => t.table === 'durable_submissions')?.autoCleanable, false);
+
+      const preview = previewStorageDatabaseCleanup(db, workspace, new Set(), now);
+      const keys = preview.candidates.map((c) => `${c.table}:${c.id}${c.secondaryId ? `:${c.secondaryId}` : ''}`).sort();
+      assert.deepEqual(keys, [
+        'automation_deliveries:auto-1:ev-old',
+        'cache_ledger:cl-old',
+        'durable_tasks:t-clean',
+        'im_receipts:op-confirmed',
+        'memory_extractions:ext-free',
+      ]);
+
+      // Apply with session becoming active for sess-old -> cache_ledger & durable_tasks must be skipped
+      const applied = applyStorageDatabaseCleanup(db, preview.candidates, new Set(['sess-old']), now);
+      assert.equal(applied.skipped.some((s) => s.table === 'cache_ledger' && s.id === 'cl-old' && s.reason === 'session_active'), true);
+      assert.equal(applied.skipped.some((s) => s.table === 'durable_tasks' && s.id === 't-clean' && s.reason === 'session_active'), true);
+
+      // Protected records remain untouched
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_submissions WHERE request_id = 'req-recent';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_tasks WHERE id = 't-unknown';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM memory_extractions WHERE id = 'ext-tomb';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM im_receipts WHERE operation_id = 'op-uncertain';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM automation_deliveries WHERE event_id = 'ev-pending';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare('SELECT COUNT(*) AS c FROM harness_eval_candidates;').get() as { c: number }).c, 1);
+      assert.equal((db.prepare('SELECT COUNT(*) AS c FROM harness_eval_active;').get() as { c: number }).c, 1);
+
+      // Re-run with no active session -> t-clean and cl-old deleted; req-recent still preserved
+      const preview2 = previewStorageDatabaseCleanup(db, workspace, new Set(), now);
+      const applied2 = applyStorageDatabaseCleanup(db, preview2.candidates, new Set(), now);
+      assert.deepEqual(applied2.ids.sort(), ['cache_ledger:cl-old', 'durable_tasks:t-clean']);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_submissions WHERE request_id = 'req-recent';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_submissions WHERE request_id = 'req-expired';").get() as { c: number }).c, 0);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('storage-service integrates sqlite inspection and preview/apply cleanly', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p2-svc-'));
+  const home = join(root, 'home');
+  const project = join(root, 'project');
+  const sessions = join(project, '.ligule', 'sessions');
+  await mkdir(home, { recursive: true });
+  await mkdir(sessions, { recursive: true });
+  const prevHome = process.env.LIGULE_HOME;
+  process.env.LIGULE_HOME = home;
+  const db = openSqliteDatabase({ path: join(home, 'state.sqlite') });
+  try {
+    applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const now = 1_800_000_000_000;
+    const oldTs = now - 40 * DAY_MS;
+    const workspace = workspaceIdentity(project);
+    db.prepare(`
+      INSERT INTO sessions (id, workspace_identity, project_root, format_version, created_at, updated_at, last_seq)
+      VALUES ('s1', ?, ?, 5, ?, ?, 0);
+    `).run(workspace, project, new Date(oldTs).toISOString(), new Date(oldTs).toISOString());
+    db.prepare(`
+      INSERT INTO cache_ledger (id, session_id, purpose, provider, model, prefix_hash, tools_hash, history_head_hash, attribution, created_at)
+      VALUES ('c1', 's1', 'primary', 'p', 'm', 'a', 'b', 'c', 'cold', ?);
+    `).run(oldTs);
+    await writeFile(join(sessions, 's1.jsonl'), '', 'utf8');
+
+    const env = {
+      projectRoot: project,
+      directory: sessions,
+      config: { boundary: project, workspaceRoot: project },
+      sqlite: db,
+      activeSessionIds: new Set<string>(),
+      now: () => now,
+    };
+    const state: StorageState = { scans: new Map(), plans: new Map() };
+    const inspected = await inspectStorage(env);
+    assert.equal(inspected.database?.schemaVersion, CORE_SCHEMA_MIGRATIONS.length);
+    const preview = await previewStorageCleanup(env, {}, state) as Record<string, unknown>;
+    assert.equal(preview.complete, true);
+    assert.equal((preview.databaseCandidates as unknown[]).length, 1);
+    const applied = await applyStorageCleanup(env, { confirm: true, planId: preview.planId as string }, state);
+    assert.equal(applied.databaseRemoved, 1);
+  } finally {
+    db.close();
+    if (prevHome === undefined) delete process.env.LIGULE_HOME;
+    else process.env.LIGULE_HOME = prevHome;
+    await rm(root, { recursive: true, force: true });
+  }
+});

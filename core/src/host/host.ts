@@ -3786,7 +3786,12 @@ export function createHost({
         case 'storage.cleanup.preview':
         case 'storage.cleanup.apply': {
           // 存储盘点与媒体清理在 storage-service.ts；入口只解析环境并传递短期扫描/计划状态。
-          const env = await environmentFor(requiredString(message.params.projectRoot, 'projectRoot'));
+          const baseEnv = await environmentFor(requiredString(message.params.projectRoot, 'projectRoot'));
+          const env = {
+            ...baseEnv,
+            ...(sqlite === undefined ? {} : { sqlite }),
+            activeSessionIds: new Set(sessions.keys()),
+          };
           const state = { scans: storageScans, plans: storagePlans };
           if (message.method === 'storage.inspect') return await inspectStorage(env);
           if (message.method === 'storage.cleanup.preview') {

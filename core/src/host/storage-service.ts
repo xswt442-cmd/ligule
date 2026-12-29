@@ -10,11 +10,23 @@ import type { SessionDirectoryConfig } from '../session/list.js';
 import type { SessionMediaScan } from '../capability/media.js';
 import { createMediaStore } from '../session/media-store.js';
 import { applyStorageGarbage, previewStorageGarbage, type StorageGcCandidate } from '../capability/storage-gc.js';
+import type { SqliteDatabase } from '../storage/sqlite.js';
+import {
+  applyStorageDatabaseCleanup,
+  inspectStorageDatabase,
+  previewStorageDatabaseCleanup,
+  type StorageDatabaseCandidate,
+  type StorageDatabaseRetention,
+} from './storage-db-gc.js';
 
 export type StorageEnvironment = {
   readonly projectRoot: string;
   readonly directory: string;
   readonly config: SessionDirectoryConfig;
+  readonly sqlite?: SqliteDatabase;
+  readonly activeSessionIds?: ReadonlySet<string>;
+  readonly now?: () => number;
+  readonly retention?: Partial<StorageDatabaseRetention>;
 };
 
 export type StorageScanState = { workspace: string; createdAt: number; scan: SessionMediaScan; busy: boolean };
@@ -25,6 +37,7 @@ export type StoragePlanState = {
   fingerprints: Readonly<Record<string, string>>;
   sessionScan: SessionMediaScan;
   garbage: StorageGcCandidate[];
+  databaseCandidates: StorageDatabaseCandidate[];
 };
 
 export type StorageState = {
@@ -104,7 +117,13 @@ export async function inspectStorage(env: StorageEnvironment) {
     }
     folders.push({ kind, bytes, entries, complete });
   }
-  return { projectRoot: env.projectRoot, workspace, folders };
+  const database = env.sqlite === undefined ? undefined : inspectStorageDatabase(env.sqlite);
+  return {
+    projectRoot: env.projectRoot,
+    workspace,
+    folders,
+    ...(database === undefined ? {} : { database }),
+  };
 }
 
 export async function previewStorageCleanup(env: StorageEnvironment, params: { limit?: number; cursor?: string }, state: StorageState) {
@@ -155,14 +174,36 @@ export async function previewStorageCleanup(env: StorageEnvironment, params: { l
   }
   const reclaim = await previewStorageGarbage(root, workspace, scan.sessions);
   const garbage = reclaim.candidates.slice(0, Math.max(0, limit - candidates.ids.length));
+  const dbPreview = env.sqlite === undefined
+    ? undefined
+    : previewStorageDatabaseCleanup(
+      env.sqlite,
+      workspace,
+      env.activeSessionIds ?? new Set<string>(),
+      (env.now ?? Date.now)(),
+      env.retention,
+      limit,
+    );
+  const databaseCandidates = dbPreview?.candidates ?? [];
   const planId = randomUUID();
   const { fingerprints, ...visible } = candidates;
-  state.plans.set(planId, { workspace, createdAt: Date.now(), ids: candidates.ids,
-    fingerprints: fingerprints ?? {}, sessionScan: scan, garbage });
+  state.plans.set(planId, { workspace, createdAt: (env.now ?? Date.now)(), ids: candidates.ids,
+    fingerprints: fingerprints ?? {}, sessionScan: scan, garbage, databaseCandidates });
   return { planId, expiresInMs: 300_000, ...visible, complete: true,
     scannedSessions: scan.position, totalSessions: progress.totalSessions, nextCursor: null,
     garbage: garbage.map(({ id, kind, bytes }) => ({ id, kind, bytes })),
-    garbageScanned: reclaim.scannedEntries };
+    garbageScanned: reclaim.scannedEntries,
+    ...(dbPreview === undefined ? {} : {
+      databaseCandidates: databaseCandidates.map(({ table, id, secondaryId, updatedAt, reason }) => ({
+        table,
+        id,
+        ...(secondaryId === undefined ? {} : { secondaryId }),
+        updatedAt,
+        reason,
+      })),
+      databaseProtected: dbPreview.protected,
+      databaseRetentionMs: dbPreview.retentionMs,
+    }) };
 }
 
 export async function applyStorageCleanup(env: StorageEnvironment, params: { confirm?: boolean; planId?: string }, state: StorageState) {
@@ -173,7 +214,8 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
   if (params.confirm !== true) throw new KernelError('storage_cleanup_confirmation_required');
   const planId = requiredString(params.planId, 'planId');
   const plan = state.plans.get(planId);
-  if (plan === undefined || plan.workspace !== workspace || Date.now() - plan.createdAt > 300_000) {
+  const now = (env.now ?? Date.now)();
+  if (plan === undefined || plan.workspace !== workspace || now - plan.createdAt > 300_000) {
     throw new KernelError('storage_cleanup_plan_invalid');
   }
   state.plans.delete(planId);
@@ -193,8 +235,22 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
       allowedIds: plan.ids, expectedFingerprints: plan.fingerprints, sessionScan: checkedScan });
   const garbage = await applyStorageGarbage(root, workspace, checkedScan.sessions, plan.garbage,
     () => media.verifySessionScan(checkedScan));
+  const dbResult = env.sqlite === undefined || plan.databaseCandidates.length === 0
+    ? undefined
+    : applyStorageDatabaseCleanup(
+      env.sqlite,
+      plan.databaseCandidates,
+      env.activeSessionIds ?? new Set<string>(),
+      now,
+      env.retention,
+    );
   return { planId, ...cleaned,
     removed: cleaned.removed + garbage.removed, bytesFreed: cleaned.bytesFreed + garbage.bytesFreed,
     ids: [...cleaned.ids, ...garbage.ids], skipped: [...(cleaned.skipped ?? []), ...garbage.skipped],
-    garbageRemoved: garbage.removed };
+    garbageRemoved: garbage.removed,
+    ...(dbResult === undefined ? {} : {
+      databaseRemoved: dbResult.removed,
+      databaseIds: dbResult.ids,
+      databaseSkipped: dbResult.skipped,
+    }) };
 }
