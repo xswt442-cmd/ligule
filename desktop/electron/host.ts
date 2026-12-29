@@ -375,6 +375,48 @@ export class HostController {
           continue;
         }
         if (message.ok === true && 'id' in message) {
+          // Register pending interactions recovered via session.attach/replay so responses after reconnect map back.
+          if (typeof message.result === 'object' && message.result !== null && !Array.isArray(message.result)) {
+            const res = message.result as {
+              sessionId?: unknown;
+              frames?: unknown;
+              pendingInteractions?: unknown;
+            };
+            const sid = typeof res.sessionId === 'string' ? res.sessionId : '';
+            const settledIds = new Set<string>();
+            if (Array.isArray(res.frames)) {
+              for (const raw of res.frames) {
+                if (typeof raw !== 'object' || raw === null) continue;
+                const frame = raw as { kind?: unknown; payload?: Record<string, unknown> };
+                const payload = frame.payload ?? {};
+                const inner = typeof payload.notify === 'string' ? payload.notify : String(frame.kind ?? '');
+                if ((inner === 'approval.settled' || inner === 'question.settled') && typeof payload.requestId === 'string') {
+                  settledIds.add(payload.requestId);
+                }
+              }
+              for (const raw of res.frames) {
+                if (typeof raw !== 'object' || raw === null) continue;
+                const frame = raw as { kind?: unknown; payload?: Record<string, unknown> };
+                const payload = frame.payload ?? {};
+                const inner = typeof payload.notify === 'string' ? payload.notify : String(frame.kind ?? '');
+                if (inner !== 'approval.request' && inner !== 'question.request') continue;
+                const reqId = typeof payload.requestId === 'string' ? payload.requestId : '';
+                if (reqId === '' || settledIds.has(reqId)) continue;
+                const owner = typeof payload.sessionId === 'string' && payload.sessionId !== '' ? payload.sessionId : sid;
+                this.pendingDaemonInteractions.set(reqId, { sessionId: owner, kind: inner === 'question.request' ? 'question' : 'approval' });
+              }
+            }
+            if (Array.isArray(res.pendingInteractions)) {
+              for (const raw of res.pendingInteractions) {
+                if (typeof raw !== 'object' || raw === null) continue;
+                const item = raw as Record<string, unknown>;
+                const reqId = typeof item.requestId === 'string' ? item.requestId : '';
+                if (reqId === '' || settledIds.has(reqId)) continue;
+                const owner = typeof item.sessionId === 'string' && item.sessionId !== '' ? item.sessionId : sid;
+                this.pendingDaemonInteractions.set(reqId, { sessionId: owner, kind: item.kind === 'question' ? 'question' : 'approval' });
+              }
+            }
+          }
           this.options.onFrame(JSON.stringify({ id: message.id, result: message.result }));
         } else if (message.ok === false && 'id' in message) {
           this.options.onFrame(JSON.stringify({ id: message.id, error: message.error }));

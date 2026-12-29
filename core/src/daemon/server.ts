@@ -36,6 +36,7 @@ import { ENTRY_TRUSTED_UI } from '../host/entry.js';
 import { loadHostEnvironment } from '../host/environment.js';
 import { createHost } from '../host/host.js';
 import { HOST_CONNECTION_TRUST } from '../host/types.js';
+import { METHODS as HOST_METHODS } from '../host/protocol.js';
 import type { Host, HostClientConnection } from '../host/types.js';
 import { claimDaemonDescriptor, releaseDaemonDescriptor } from './lifecycle.js';
 import { createSessionReplayBuffer, type SessionReplayBuffer } from './replay.js';
@@ -109,6 +110,7 @@ interface ConnectedClient {
   readonly tokenKind: 'ui' | 'control';
   readonly socket: Socket;
   readonly attachedSessions: Set<string>;
+  readonly registeredWorkspaces: string[];
   readonly diskReplayCursors: Map<string, { readonly cursor: number; readonly eventSeq: number }>;
   lastActivityAt: number;
 }
@@ -882,6 +884,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             return;
           }
           await ensureWorkspace(ws);
+          const idx = client.registeredWorkspaces.indexOf(ws);
+          if (idx >= 0) client.registeredWorkspaces.splice(idx, 1);
+          client.registeredWorkspaces.push(ws);
           replyOk({ workspace: ws, workspaceCount: managedWorkspaces.size });
           return;
         }
@@ -1062,11 +1067,41 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             replyErr('daemon_trusted_ui_required', `${method} requires a trusted local UI connection`);
             return;
           }
-          const projectRoot = typeof params.projectRoot === 'string' ? params.projectRoot : undefined;
-          const targetWs = projectRoot !== undefined
-            ? await ensureWorkspace(projectRoot)
-            : managedWorkspaces.values().next().value;
+          const explicitRoot = typeof params.projectRoot === 'string' && params.projectRoot.trim() !== ''
+            ? params.projectRoot
+            : undefined;
+          const sidParam = typeof params.sessionId === 'string' && params.sessionId !== ''
+            ? params.sessionId
+            : undefined;
+          const indexedSession = sidParam !== undefined ? sessionBridge.getIndexedSession(sidParam) : undefined;
+          const ownerRoot = indexedSession?.projectRoot && indexedSession.projectRoot !== ''
+            ? indexedSession.projectRoot
+            : undefined;
+          let targetWs: ManagedWorkspace | undefined;
+          if (explicitRoot !== undefined) {
+            targetWs = await ensureWorkspace(explicitRoot);
+          } else if (ownerRoot !== undefined) {
+            targetWs = await ensureWorkspace(ownerRoot);
+          } else if (client.registeredWorkspaces.length > 0) {
+            const clientRoot = client.registeredWorkspaces[client.registeredWorkspaces.length - 1]!;
+            targetWs = managedWorkspaces.get(workspaceIdentity(clientRoot)) ?? await ensureWorkspace(clientRoot);
+          } else if (managedWorkspaces.size === 1) {
+            targetWs = managedWorkspaces.values().next().value;
+          } else if (managedWorkspaces.size > 1) {
+            replyErr('workspace_ambiguous', `projectRoot is required when multiple workspaces are open for ${method}`);
+            return;
+          }
           if (targetWs?.host !== undefined) {
+            const methodDef = (HOST_METHODS as Record<string, { parameters?: { properties?: Record<string, unknown> } }>)[method];
+            const declaresProjectRoot = methodDef?.parameters?.properties !== undefined
+              && Object.prototype.hasOwnProperty.call(methodDef.parameters.properties, 'projectRoot');
+            const forwardedParams = !declaresProjectRoot && Object.prototype.hasOwnProperty.call(params, 'projectRoot')
+              ? (() => {
+                const copy = { ...params };
+                delete copy.projectRoot;
+                return copy;
+              })()
+              : params;
             const tracksRun = RUN_TRACKING_METHODS.has(method);
             if (tracksRun) {
               targetWs.activeRuns += 1;
@@ -1074,7 +1109,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             }
             try {
               const response = await targetWs.host.handle(
-                { method, params },
+                { method, params: forwardedParams },
                 {
                   [HOST_CONNECTION_TRUST]: { permissionControl: client.role === 'human' },
                   notify: (payload) => {
@@ -1203,6 +1238,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           tokenKind: ack.tokenKind ?? 'control',
           socket,
           attachedSessions: new Set(),
+          registeredWorkspaces: [],
           diskReplayCursors: new Map(),
           lastActivityAt: Date.now(),
         };

@@ -108,52 +108,117 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
             },
             resolve: (result) => {
               if (result === null || typeof result !== 'object') return;
-              const attach = result as {
+              const dispatchAttachPage = (page: {
                 readonly frames?: readonly { readonly cursor: number; readonly kind: string; readonly payload?: Record<string, unknown> }[];
                 readonly pendingInteractions?: readonly Record<string, unknown>[];
-              };
-              const frames = Array.isArray(attach.frames) ? attach.frames : [];
-              const settledIds = new Set<string>();
-              for (const frame of frames) {
-                const payload = frame.payload ?? {};
-                const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
-                if ((inner === 'approval.settled' || inner === 'question.settled') && typeof payload.requestId === 'string') {
-                  settledIds.add(payload.requestId);
-                }
-              }
-              const seenReqIds = new Set<string>();
-              const emitSyntheticRequest = (kind: 'approval' | 'question', raw: Record<string, unknown>, fallbackId: string): void => {
-                const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : fallbackId;
-                if (reqId === '' || settledIds.has(reqId) || seenReqIds.has(reqId)) return;
-                seenReqIds.add(reqId);
-                const owner = typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : cursor.sessionId;
-                const method = kind === 'question' ? 'question.request' : 'approval.request';
-                const frame = JSON.stringify({
-                  id: reqId,
-                  method,
-                  params: { ...raw, sessionId: owner, requestId: reqId },
-                });
-                for (const handler of frameHandlers) handler(frame);
-              };
-              for (const frame of frames) {
-                const payload = frame.payload ?? {};
-                const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
-                if (inner === 'approval.request' || inner === 'question.request') {
-                  emitSyntheticRequest(inner === 'question.request' ? 'question' : 'approval', payload, `attach-${frame.cursor}`);
-                  continue;
-                }
-                const message: Frame = { ...payload, notify: inner, sessionId: cursor.sessionId, cursor: frame.cursor };
-                const raw = JSON.stringify(message);
-                for (const handler of frameHandlers) handler(raw);
-                for (const handler of notificationHandlers) handler(message);
-              }
-              if (Array.isArray(attach.pendingInteractions)) {
-                for (const item of attach.pendingInteractions) {
-                  if (item !== null && typeof item === 'object') {
-                    emitSyntheticRequest(item.kind === 'question' ? 'question' : 'approval', item, '');
+                readonly truncated?: boolean;
+                readonly nextEventSeq?: number | null;
+                readonly recoveredFromDisk?: boolean;
+                readonly provisionalOutput?: unknown;
+              }): void => {
+                const frames = Array.isArray(page.frames) ? page.frames : [];
+                const settledIds = new Set<string>();
+                for (const frame of frames) {
+                  const payload = frame.payload ?? {};
+                  const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
+                  if ((inner === 'approval.settled' || inner === 'question.settled') && typeof payload.requestId === 'string') {
+                    settledIds.add(payload.requestId);
                   }
                 }
-              }
+                const seenReqIds = new Set<string>();
+                const emitSyntheticRequest = (kind: 'approval' | 'question', raw: Record<string, unknown>, fallbackId: string): void => {
+                  const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : fallbackId;
+                  if (reqId === '' || settledIds.has(reqId) || seenReqIds.has(reqId)) return;
+                  seenReqIds.add(reqId);
+                  const owner = typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : cursor.sessionId;
+                  const method = kind === 'question' ? 'question.request' : 'approval.request';
+                  const frame = JSON.stringify({
+                    id: reqId,
+                    method,
+                    params: { ...raw, sessionId: owner, requestId: reqId },
+                  });
+                  for (const handler of frameHandlers) handler(frame);
+                };
+                for (const frame of frames) {
+                  const payload = frame.payload ?? {};
+                  const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
+                  if (inner === 'approval.request' || inner === 'question.request') {
+                    emitSyntheticRequest(inner === 'question.request' ? 'question' : 'approval', payload, `attach-${frame.cursor}`);
+                    continue;
+                  }
+                  const isRawDiskEvent = page.recoveredFromDisk === true || (frame.kind === 'event' && payload.notify === undefined && typeof payload.kind === 'string');
+                  const message: Frame = isRawDiskEvent
+                    ? { notify: 'event', sessionId: cursor.sessionId, cursor: frame.cursor, event: payload }
+                    : { ...payload, notify: inner, sessionId: cursor.sessionId, cursor: frame.cursor };
+                  const raw = JSON.stringify(message);
+                  for (const handler of frameHandlers) handler(raw);
+                  for (const handler of notificationHandlers) handler(message);
+                }
+                if (Array.isArray(page.pendingInteractions)) {
+                  for (const item of page.pendingInteractions) {
+                    if (item !== null && typeof item === 'object') {
+                      emitSyntheticRequest(item.kind === 'question' ? 'question' : 'approval', item, '');
+                    }
+                  }
+                }
+                if (page.provisionalOutput !== undefined && page.provisionalOutput !== null) {
+                  const draftMsg: Frame = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: page.provisionalOutput };
+                  const raw = JSON.stringify(draftMsg);
+                  for (const handler of frameHandlers) handler(raw);
+                  for (const handler of notificationHandlers) handler(draftMsg);
+                }
+              };
+              const initial = result as {
+                readonly frames?: readonly { readonly cursor: number; readonly kind: string; readonly payload?: Record<string, unknown> }[];
+                readonly pendingInteractions?: readonly Record<string, unknown>[];
+                readonly truncated?: boolean;
+                readonly nextEventSeq?: number | null;
+                readonly recoveredFromDisk?: boolean;
+                readonly provisionalOutput?: unknown;
+              };
+              dispatchAttachPage(initial);
+              // Drain remaining replay pages when truncated.
+              let pagesRemaining = 16;
+              let lastCursor = Array.isArray(initial.frames) && initial.frames.length > 0
+                ? initial.frames[initial.frames.length - 1]!.cursor
+                : cursor.afterCursor;
+              let lastEventSeq = typeof initial.nextEventSeq === 'number' ? initial.nextEventSeq : undefined;
+              const requestNextPage = (truncated: boolean | undefined): void => {
+                if (truncated !== true || pagesRemaining <= 0 || closed || socket !== ws) return;
+                pagesRemaining -= 1;
+                const replayId = `ws-replay-${nextId++}`;
+                const replayTimer = setTimeout(() => {
+                  pending.delete(replayId);
+                }, 15_000);
+                replayTimer.unref?.();
+                pending.set(replayId, {
+                  timer: replayTimer,
+                  reject: () => { emitFault('ws_replay_failed'); },
+                  resolve: (nextResult) => {
+                    if (nextResult === null || typeof nextResult !== 'object') return;
+                    const page = nextResult as typeof initial;
+                    const nextFrames = Array.isArray(page.frames) ? page.frames : [];
+                    if (nextFrames.length === 0) return;
+                    dispatchAttachPage(page);
+                    const advancedCursor = nextFrames[nextFrames.length - 1]!.cursor;
+                    const advancedSeq = typeof page.nextEventSeq === 'number' ? page.nextEventSeq : lastEventSeq;
+                    if (advancedCursor <= lastCursor && (advancedSeq === undefined || advancedSeq === lastEventSeq)) return;
+                    lastCursor = Math.max(lastCursor, advancedCursor);
+                    lastEventSeq = advancedSeq;
+                    requestNextPage(page.truncated);
+                  },
+                });
+                ws.send(JSON.stringify({
+                  id: replayId,
+                  method: 'session.replay',
+                  params: {
+                    sessionId: cursor.sessionId,
+                    afterCursor: lastCursor,
+                    ...(lastEventSeq === undefined ? {} : { afterEventSeq: lastEventSeq }),
+                  },
+                }));
+              };
+              requestNextPage(initial.truncated);
             },
           });
           ws.send(JSON.stringify({

@@ -4586,6 +4586,8 @@ export function createHost({
           };
         }
         case 'session.attach': {
+          const DEFAULT_ATTACH_LIMIT = 500;
+          const MAX_ATTACH_BYTES = 4 * 1024 * 1024;
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
           const sessionState = sessions.get(sid);
@@ -4601,21 +4603,49 @@ export function createHost({
             }
           }
           const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
-          const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : undefined;
-          const allFrames = events
-            .map((event, idx) => ({
-              cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
+          const limit = typeof message.params.limit === 'number' && message.params.limit > 0
+            ? Math.min(message.params.limit, DEFAULT_ATTACH_LIMIT)
+            : DEFAULT_ATTACH_LIMIT;
+          const frames: { cursor: number; kind: string; payload: Record<string, unknown> }[] = [];
+          let usedBytes = 0;
+          let truncated = false;
+          for (let idx = 0; idx < events.length; idx += 1) {
+            const event = events[idx]!;
+            const cursor = typeof event.seq === 'number' ? event.seq + 1 : idx + 1;
+            const evSeq = typeof event.seq === 'number' ? event.seq : cursor - 1;
+            const include = afterEventSeq !== undefined ? evSeq > afterEventSeq : cursor > afterCursor;
+            if (!include) continue;
+            if (frames.length >= limit) {
+              truncated = true;
+              break;
+            }
+            const frame = {
+              cursor,
               kind: 'event',
               payload: event as unknown as Record<string, unknown>,
-            }))
-            .filter((frame) => {
-              if (afterEventSeq !== undefined) {
-                const evSeq = typeof frame.payload.seq === 'number' ? frame.payload.seq : frame.cursor - 1;
-                return evSeq > afterEventSeq;
-              }
-              return frame.cursor > afterCursor;
-            });
-          const frames = limit === undefined ? allFrames : allFrames.slice(0, limit);
+            };
+            const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8') + 1;
+            if (frames.length > 0 && usedBytes + bytes > MAX_ATTACH_BYTES) {
+              truncated = true;
+              break;
+            }
+            if (bytes > MAX_ATTACH_BYTES) {
+              frames.push({
+                cursor,
+                kind: 'event',
+                payload: {
+                  seq: evSeq,
+                  kind: event.kind,
+                  truncated: true,
+                  truncatedBytes: bytes,
+                },
+              });
+              truncated = idx < events.length - 1;
+              break;
+            }
+            frames.push(frame);
+            usedBytes += bytes;
+          }
           const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
             ? (frames[frames.length - 1]!.payload.seq as number)
             : (afterEventSeq ?? null);
@@ -4642,7 +4672,7 @@ export function createHost({
             sessionId: sid,
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
-            truncated: allFrames.length > frames.length,
+            truncated,
             nextEventSeq: lastSeq,
             activeRunId: sessionState?.activeRunId ?? null,
             pendingInteractions,
