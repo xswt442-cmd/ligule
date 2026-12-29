@@ -222,7 +222,8 @@ test('requestNetworkBinaryTarget preserves non-UTF-8 binary media bytes and IM k
       /host_dispatch_boom/,
     );
     const row = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-fail-dispatch') as { dispatch_state: string } | undefined;
-    assert.equal(row?.dispatch_state, 'dispatch_failed');
+    assert.equal(row?.dispatch_state, 'pending');
+    assert.equal(im.status().pendingMessages, 1);
 
     // Cross-adapter operationId reuse must conflict instead of returning another adapter's confirmed receipt.
     im.registerAdapter({ id: 'adapter-a', sendMessage: async () => ({ platformRef: 'ref-a' }) });
@@ -234,6 +235,50 @@ test('requestNetworkBinaryTarget preserves non-UTF-8 binary media bytes and IM k
       () => im.sendOutbound('adapter-b', { operationId: 'shared-op', chatKey: 'c-1', text: 'hi' }),
       (err: unknown) => (err as { code?: string }).code === 'im_operation_conflict',
     );
+
+    // close() rejects new operations and waits for in-flight ingestInbound including final DB write.
+    let releaseInFlight!: () => void;
+    let startedInFlight = false;
+    const drainIm = createImService({
+      db,
+      allowlist: { allowedChatIds: ['c-1'], allowedSenderIds: ['u-1'] },
+      onDispatch: async () => {
+        startedInFlight = true;
+        await new Promise<void>((resolve) => { releaseInFlight = resolve; });
+      },
+    });
+    const inFlightPromise = drainIm.ingestInbound({
+      messageKey: 'm-drain',
+      chatKey: 'c-1',
+      seq: 2,
+      sourceId: 'feishu',
+      senderId: 'u-1',
+      addressed: true,
+      text: 'drain me',
+      grantId: 'grant-1',
+    });
+    while (!startedInFlight) await new Promise((resolve) => setTimeout(resolve, 5));
+    let closeFinished = false;
+    const closePromise = drainIm.close().then(() => { closeFinished = true; });
+    await assert.rejects(
+      () => drainIm.ingestInbound({
+        messageKey: 'm-after-close',
+        chatKey: 'c-1',
+        seq: 3,
+        sourceId: 'feishu',
+        senderId: 'u-1',
+        addressed: true,
+        text: 'too late',
+        grantId: 'grant-1',
+      }),
+      (err: unknown) => (err as { code?: string }).code === 'im_service_closed',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(closeFinished, false);
+    releaseInFlight();
+    await Promise.all([inFlightPromise, closePromise]);
+    const drainedRow = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-drain') as { dispatch_state: string } | undefined;
+    assert.equal(drainedRow?.dispatch_state, 'dispatched');
   } finally {
     mediaServer.close();
     db.close();

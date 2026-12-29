@@ -164,6 +164,16 @@ test('AgentShield blocks symlink escape and terminates cleanly on symlink direct
     const envRefReport = await scanSecurityTargets([envRefToml]);
     assert.equal(envRefReport.blocked, false);
     assert.equal(envRefReport.counts.critical, 0);
+
+    // Bare carriage return whitespace in JSON must still be detected and redacted.
+    const crJson = join(scanRoot, 'cr-secret.json');
+    writeFileSync(crJson, '{"MY_API_KEY"\r:"raw-cr-secret-123456","NODE_TLS_REJECT_UNAUTHORIZED":0}\n', 'utf8');
+    const crReport = await scanSecurityTargets([crJson]);
+    assert.equal(crReport.blocked, true);
+    assert.ok(crReport.findings.some((f) => f.ruleId === 'secret.mcp_env_literal'));
+    for (const f of crReport.findings) {
+      assert.equal(f.evidenceRedacted.includes('raw-cr-secret-123456'), false);
+    }
   } finally {
     rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

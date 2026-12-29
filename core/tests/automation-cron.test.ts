@@ -230,6 +230,60 @@ test('durable cron wakes on fake clock, recovers across DB reopen, coalesces mis
     releaseLong();
     await Promise.all([runPromise, closePromise]);
     assert.equal(getAutomation(db2, longAuto.id)?.nextRunAt, Date.UTC(2026, 0, 1, 12, 50, 0));
+
+    // Phase 6: revoked grant on an already-dispatched window preserves 'unknown' instead of overwriting with 'failed'.
+    const dispatchedRevoked = addAutomation(db2, {
+      kind: 'cron',
+      name: 'dispatched-then-revoked',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-revoked',
+      promptTemplate: 'was dispatched before revoke',
+      now: Date.UTC(2026, 0, 1, 12, 50, 0),
+    });
+    const drWindow = dispatchedRevoked.nextRunAt!;
+    db2.prepare(
+      "INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at) VALUES (?, ?, NULL, NULL, 'dispatched', ?);",
+    ).run(`cron:${dispatchedRevoked.id}:${drWindow}`, dispatchedRevoked.id, drWindow);
+    const scheduler6 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: () => { throw new Error('grant_revoked'); },
+      onTrigger: () => ({ status: 'succeeded' }),
+    });
+    closers.push(() => { void scheduler6.close(); });
+    clock2.advanceTo(drWindow);
+    await scheduler6.runDue();
+    const drRow = db2.prepare(
+      'SELECT status FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
+    ).get(dispatchedRevoked.id, `cron:${dispatchedRevoked.id}:${drWindow}`) as { status: string } | undefined;
+    assert.equal(drRow?.status, 'unknown');
+    assert.equal(getAutomation(db2, dispatchedRevoked.id)?.lastStatus, 'unknown');
+
+    // Phase 7: recovering a window whose delivery row is already 'succeeded' preserves lastStatus='succeeded'.
+    const alreadySucceeded = addAutomation(db2, {
+      kind: 'cron',
+      name: 'already-succeeded-window',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-valid',
+      promptTemplate: 'already done',
+      now: Date.UTC(2026, 0, 1, 12, 55, 0),
+    });
+    const asWindow = alreadySucceeded.nextRunAt!;
+    db2.prepare(
+      "INSERT INTO automation_deliveries (event_id, automation_id, session_id, run_id, status, created_at) VALUES (?, ?, 's-prev', 'r-prev', 'succeeded', ?);",
+    ).run(`cron:${alreadySucceeded.id}:${asWindow}`, alreadySucceeded.id, asWindow);
+    const scheduler7 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: () => {},
+      onTrigger: () => { throw new Error('must_not_retrigger'); },
+    });
+    closers.push(() => { void scheduler7.close(); });
+    clock2.advanceTo(asWindow);
+    await scheduler7.runDue();
+    assert.equal(getAutomation(db2, alreadySucceeded.id)?.lastStatus, 'succeeded');
   } finally {
     for (const close of closers.reverse()) {
       close();
