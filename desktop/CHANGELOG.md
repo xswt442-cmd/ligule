@@ -6,6 +6,40 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-29
+
+### 简体中文
+
+**新增（实验性）**
+
+- 随共享 Core 新增 ACP stdio 服务端接口（`core/src/acp/`），复用 `host/control.ts` 与 Grant 权限上限，默认拒绝审批操作。
+- 随共享 Core 新增 SQLite 迁移 `v0110_automation_im_eval`、Durable Cron 调度器与 HMAC-SHA256 Webhook 网关（`core/src/automation/`）。Cron 在触发前原子认领 `(automation_id, event_id)`，Webhook 按复合键去重。
+- 随共享 Core 新增 `IM_SERVICE` 接入层（`core/src/im/`），支持准入白名单、入站并发认领与失败重投、出站 `operationId` 幂等、防 SSRF 二进制媒体拉取及 Telegram/飞书适配器。
+- 随共享 Core 新增只增 SQLite 评测门禁（`core/src/eval-gate/`），支持 `recorded-v1` 配对评测、防溢出的均值计算以及原子晋升或回滚。
+- 随共享 Core 新增 AgentShield 静态安全扫描器（`core/src/security/shield.ts`），在扩展启用、热重载与 MCP 信任前阻断 `critical` 风险。
+
+**安全**
+
+- `project` 与 `local` 不可信配置层禁止配置 `[webhook]` 或 `[im]`；Daemon 仅从用户层加载并通过 Grant 隔离派发自动化任务。
+- SQLite 连接默认开启 `PRAGMA recursive_triggers = ON`，拦截针对 `eval-gate` 只增表的 `INSERT OR REPLACE` 覆盖写入。
+- AgentShield 修复 JSON 转义引号脱敏、裸回车空白漏检与符号链接越界读取，并豁免 `*Env` 与 `*_ENV` 变量引用字段。
+
+### English
+
+**Added (experimental)**
+
+- Added the ACP stdio server module (`core/src/acp/`) via shared Core, reusing `host/control.ts` and Grant ceilings while denying approval-required actions by default.
+- Added SQLite migration `v0110_automation_im_eval`, the Durable Cron scheduler, and the HMAC-SHA256 Webhook gateway (`core/src/automation/`) via shared Core, with atomic `(automation_id, event_id)` claiming and composite deduplication.
+- Added `IM_SERVICE` (`core/src/im/`) via shared Core with allowlist admission, atomic inbound claim/retry, outbound `operationId` idempotency, SSRF-safe binary media fetching, and Telegram/Feishu adapters.
+- Added the append-only `eval-gate` (`core/src/eval-gate/`) via shared Core with overflow-safe Welford mean deltas for deterministic `recorded-v1` paired evaluation promotion and rollback.
+- Added the AgentShield static security scanner (`core/src/security/shield.ts`) via shared Core, blocking `critical` findings before extension enablement, candidate hot reload, and MCP trust.
+
+**Security**
+
+- Blocked untrusted `project` and `local` config layers from setting `[webhook]` or `[im]`; the Daemon loads both from the user layer only and dispatches automation runs under Grant isolation.
+- Enabled `PRAGMA recursive_triggers = ON` on SQLite connections so `INSERT OR REPLACE` cannot overwrite `eval-gate` append-only tables.
+- Hardened AgentShield JSON escaped-quote redaction, bare carriage-return whitespace parsing, and handle-verified file reads while exempting `*Env` and `*_ENV` variable-name fields.
+
 ## [0.1.9] - 2026-12-28
 
 ### 简体中文

@@ -6,25 +6,39 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-29
+
 ### 简体中文
 
 **新增（实验性）**
 
-- 新增 ACP（Agent Client Protocol）stdio 服务端（`core/src/acp/`、`ligule acp --project <绝对目录> [--grant <ID>] [--operator]`），复用 `host/control.ts` 与 Grant 上限，默认拒绝需审批操作。
-- 新增 SQLite 迁移 `v0110_automation_im_eval`、Durable Cron 调度器与 HMAC-SHA256 Webhook 网关（`core/src/automation/`、`ligule schedule`）。
-- 新增 `IM_SERVICE` 自动化接入层（`core/src/im/`、`ligule im status`），支持准入白名单、入站去重、出站 `operationId` 幂等（`uncertain` 不重发）、防 SSRF 媒体拉取与 Telegram/飞书参考适配器。
-- 新增 Harness 自评回归门禁（`core/src/eval-gate/`、`ligule eval-gate`），依托只增 SQLite 触发器表执行 `recorded-v1` 配对评测并原子晋升或回滚。
-- 新增 AgentShield 静态安全扫描器（`core/src/security/shield.ts`、`ligule security scan`），在扩展启用与热重载前阻断 `critical` 风险（`security_shield_blocked`）。
+- 新增 ACP（Agent Client Protocol）stdio 服务端（`core/src/acp/`、`ligule acp --project <绝对目录> [--grant <ID>] [--operator]`），复用 `host/control.ts` 与 Grant 上限，默认拒绝审批操作。终态清理权限请求后忽略迟到回复，避免关闭会话服务。
+- 新增 SQLite 迁移 `v0110_automation_im_eval`、Durable Cron 调度器与 HMAC-SHA256 Webhook 网关（`core/src/automation/`、`ligule schedule`）。Cron 在触发前原子认领 `(automation_id, event_id)` 并支持周期对账，Webhook 按复合键去重并按历史状态返回 200、202 或 409。
+- 新增 `IM_SERVICE` 自动化接入层（`core/src/im/`、`ligule im status`），支持准入白名单、入站并发认领与失败重投、出站 `operationId` 幂等、防 SSRF 二进制媒体拉取与 Telegram/飞书适配器。
+- 新增 Harness 自评回归门禁（`core/src/eval-gate/`、`ligule eval-gate`），使用只增 SQLite 触发器表与防溢出的 Welford 均值执行 `recorded-v1` 配对评测，支持原子晋升或回滚。
+- 新增 AgentShield 静态安全扫描器（`core/src/security/shield.ts`、`ligule security scan`），在扩展启用、热重载与 MCP 信任前阻断 `critical` 风险（`security_shield_blocked`）。
+
+**安全**
+
+- `project` 与 `local` 不可信配置层禁止配置 `[webhook]` 或 `[im]`；Daemon 仅从用户层加载两者并通过 Grant 隔离派发自动化任务。
+- SQLite 连接默认开启 `PRAGMA recursive_triggers = ON`，拦截针对 `eval-gate` 只增表的 `INSERT OR REPLACE` 覆盖写入。
+- AgentShield 修复 JSON 转义引号脱敏、裸回车空白漏检与符号链接越界读取，同时豁免 `*Env` 与 `*_ENV` 变量引用字段。
 
 ### English
 
 **Added (experimental)**
 
-- Added the experimental ACP (Agent Client Protocol) stdio server (`core/src/acp/`, `ligule acp --project <absolute-root> [--grant <id>] [--operator]`), reusing `host/control.ts` and Grant ceilings while denying approval-required actions by default.
-- Added SQLite migration `v0110_automation_im_eval`, the Durable Cron scheduler, and the HMAC-SHA256 Webhook gateway (`core/src/automation/`, `ligule schedule`).
-- Added `IM_SERVICE` (`core/src/im/`, `ligule im status`) with allowlist admission, inbound deduplication, outbound `operationId` idempotency (`uncertain` never auto-retried), SSRF-safe media fetching, and reference Telegram/Feishu adapters.
-- Added the Harness eval-gate (`core/src/eval-gate/`, `ligule eval-gate`) with append-only SQLite trigger tables and deterministic `recorded-v1` paired evaluation promotion/rollback.
-- Added the AgentShield static security scanner (`core/src/security/shield.ts`, `ligule security scan`) blocking `critical` findings before extension enablement and hot reload (`security_shield_blocked`).
+- Added the experimental ACP (Agent Client Protocol) stdio server (`core/src/acp/`, `ligule acp --project <absolute-root> [--grant <id>] [--operator]`), reusing `host/control.ts` and Grant ceilings while denying approval-required actions by default and ignoring late replies to settled permission requests.
+- Added SQLite migration `v0110_automation_im_eval`, the Durable Cron scheduler, and the HMAC-SHA256 Webhook gateway (`core/src/automation/`, `ligule schedule`). Cron atomically claims `(automation_id, event_id)` before triggering with periodic reconciliation, and Webhook scopes deduplication to `(automation_id, event_id)` with status-accurate 200/202/409 responses.
+- Added `IM_SERVICE` (`core/src/im/`, `ligule im status`) with allowlist admission, atomic inbound claim/retry, outbound `operationId` idempotency (`uncertain` never auto-retried), SSRF-safe binary media fetching, and Telegram/Feishu adapters.
+- Added the Harness eval-gate (`core/src/eval-gate/`, `ligule eval-gate`) using append-only SQLite trigger tables and overflow-safe Welford mean deltas for deterministic `recorded-v1` paired evaluation promotion and rollback.
+- Added the AgentShield static security scanner (`core/src/security/shield.ts`, `ligule security scan`) blocking `critical` findings before extension enablement, candidate hot reload, and MCP trust (`security_shield_blocked`).
+
+**Security**
+
+- Blocked untrusted `project` and `local` config layers from setting `[webhook]` or `[im]`; the Daemon loads both from the user layer only and dispatches automation runs under Grant isolation.
+- Enabled `PRAGMA recursive_triggers = ON` on SQLite connections so `INSERT OR REPLACE` cannot overwrite `eval-gate` append-only tables.
+- Hardened AgentShield JSON escaped-quote redaction, bare carriage-return whitespace parsing, and handle-verified file reads while exempting `*Env` and `*_ENV` variable-name fields.
 
 ## [0.1.9] - 2026-12-28
 
