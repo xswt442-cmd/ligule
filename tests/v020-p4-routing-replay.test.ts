@@ -107,7 +107,8 @@ test('F3 & S6: direct Host session.attach bounds oversized single event and repo
     },
   });
   const host = createHost({
-    projectRoot: ws,
+    boundary: ws,
+    workspaceRoot: ws,
     config,
     provider: {
       name: 'stub',
@@ -134,7 +135,7 @@ test('F3 & S6: direct Host session.attach bounds oversized single event and repo
       layers,
       store: createConfigStore({ projectRoot: ws, userHome: home, layers }),
     }),
-  });
+  } as unknown as Parameters<typeof createHost>[0]);
   const conn = { notify() {}, request: async () => ({ decision: 'unavailable', code: 'test' }) };
   try {
     const page1 = await host.handle({
@@ -169,7 +170,7 @@ test('F3 & S6: direct Host session.attach bounds oversized single event and repo
     assert.equal(page2.frames[0]?.payload.text, 'tail message');
     assert.equal(page2.truncated, false);
   } finally {
-    await host.close?.();
+    await (host as unknown as { close?: () => Promise<void> }).close?.();
     if (prevHome === undefined) delete process.env.LIGULE_HOME;
     else process.env.LIGULE_HOME = prevHome;
     await rm(root, { recursive: true, force: true });

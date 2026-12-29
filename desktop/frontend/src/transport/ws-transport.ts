@@ -162,7 +162,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                   }
                 }
                 if (page.provisionalOutput !== undefined && page.provisionalOutput !== null) {
-                  const draftMsg: Frame = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: page.provisionalOutput };
+                  const draftMsg = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: page.provisionalOutput } as unknown as Frame;
                   const raw = JSON.stringify(draftMsg);
                   for (const handler of frameHandlers) handler(raw);
                   for (const handler of notificationHandlers) handler(draftMsg);
@@ -181,7 +181,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
               let pagesRemaining = 16;
               let lastCursor = Array.isArray(initial.frames) && initial.frames.length > 0
                 ? initial.frames[initial.frames.length - 1]!.cursor
-                : cursor.afterCursor;
+                : cursor.cursor;
               let lastEventSeq = typeof initial.nextEventSeq === 'number' ? initial.nextEventSeq : undefined;
               const requestNextPage = (truncated: boolean | undefined): void => {
                 if (truncated !== true || pagesRemaining <= 0 || closed || socket !== ws) return;
