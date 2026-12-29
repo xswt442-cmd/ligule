@@ -3,6 +3,7 @@
  * SQLite inbound deduplication, idempotent outbound receipts (`uncertain` never
  * auto-retried), SSRF-safe media fetching, and `source = 'im'` permission isolation.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { classifyAddress, requestNetworkBinaryTarget, resolveTarget } from '../capability/network.js';
 import { KernelError } from '../errors.js';
@@ -124,13 +125,14 @@ export function createImService(options: ImServiceOptions = {}): ImService {
 
   let closed = false;
   const activeOperations = new Set<Promise<unknown>>();
+  const activeOpStorage = new AsyncLocalStorage<Promise<void>>();
 
   function trackOperation<T>(fn: () => Promise<T>): Promise<T> {
     if (closed) return Promise.reject(new KernelError('im_service_closed'));
     let resolveTracked!: () => void;
     const tracked = new Promise<void>((resolve) => { resolveTracked = resolve; });
     activeOperations.add(tracked);
-    const promise = Promise.resolve().then(fn);
+    const promise = Promise.resolve().then(() => activeOpStorage.run(tracked, fn));
     promise.then(
       () => { activeOperations.delete(tracked); resolveTracked(); },
       () => { activeOperations.delete(tracked); resolveTracked(); },
@@ -358,6 +360,10 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       closed = false;
     },
     async close(): Promise<void> {
+      const currentOp = activeOpStorage.getStore();
+      if (currentOp !== undefined && activeOperations.has(currentOp)) {
+        throw new KernelError('im_close_reentrant_forbidden');
+      }
       closed = true;
       if (activeOperations.size > 0) {
         await Promise.allSettled([...activeOperations]);

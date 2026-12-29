@@ -280,8 +280,51 @@ test('requestNetworkBinaryTarget preserves non-UTF-8 binary media bytes and IM k
     const drainedRow = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-drain') as { dispatch_state: string } | undefined;
     assert.equal(drainedRow?.dispatch_state, 'dispatched');
 
-    // open() re-enables ingestion after close(), and pending failed messages retry atomically once.
+    // open() re-enables ingestion on the SAME instance after close().
     drainIm.open();
+    startedInFlight = false;
+    const reopenPromise = drainIm.ingestInbound({
+      messageKey: 'm-reopen',
+      chatKey: 'c-1',
+      seq: 3,
+      sourceId: 'feishu',
+      senderId: 'u-1',
+      addressed: true,
+      text: 'after reopen',
+      grantId: 'grant-1',
+    });
+    while (!startedInFlight) await new Promise((resolve) => setTimeout(resolve, 5));
+    releaseInFlight();
+    const reopenRes = await reopenPromise;
+    assert.equal(reopenRes.accepted, true);
+    const reopenedRow = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-reopen') as { dispatch_state: string } | undefined;
+    assert.equal(reopenedRow?.dispatch_state, 'dispatched');
+
+    // Re-entrant close() inside onDispatch rejects immediately instead of deadlocking.
+    const reentrantIm = createImService({
+      db,
+      allowlist: { allowedChatIds: ['c-1'], allowedSenderIds: ['u-1'] },
+      onDispatch: async () => {
+        await reentrantIm.close();
+      },
+    });
+    await assert.rejects(
+      () => reentrantIm.ingestInbound({
+        messageKey: 'm-reentrant',
+        chatKey: 'c-1',
+        seq: 5,
+        sourceId: 'feishu',
+        senderId: 'u-1',
+        addressed: true,
+        text: 'reentrant close',
+        grantId: 'grant-1',
+      }),
+      (err: unknown) => (err as { code?: string }).code === 'im_close_reentrant_forbidden',
+    );
+    const reentrantRow = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-reentrant') as { dispatch_state: string } | undefined;
+    assert.equal(reentrantRow?.dispatch_state, 'pending');
+
+    // Pending failed messages retry atomically once on redelivery.
     let retryAttempts = 0;
     const retryIm = createImService({
       db,
