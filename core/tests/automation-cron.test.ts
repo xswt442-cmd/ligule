@@ -12,6 +12,7 @@ import {
   getAutomation,
   nextCronTime,
   parseCronExpression,
+  setAutomationEnabled,
 } from '../dist/automation.js';
 
 function createFakeClock(initialMs: number) {
@@ -284,6 +285,37 @@ test('durable cron wakes on fake clock, recovers across DB reopen, coalesces mis
     clock2.advanceTo(asWindow);
     await scheduler7.runDue();
     assert.equal(getAutomation(db2, alreadySucceeded.id)?.lastStatus, 'succeeded');
+
+    // Phase 8: disabling a schedule during onTrigger still records lastRunAt/lastStatus without re-enabling.
+    const disabledMidRun = addAutomation(db2, {
+      kind: 'cron',
+      name: 'disabled-mid-run',
+      workspaceIdentity: dir,
+      scheduleExpr: '*/5 * * * *',
+      grantId: 'grant-valid',
+      promptTemplate: 'disable while running',
+      now: Date.UTC(2026, 0, 1, 13, 0, 0),
+    });
+    const dmrWindow = disabledMidRun.nextRunAt!;
+    const scheduler8 = createCronScheduler({
+      db: db2,
+      durable: durable2,
+      validateGrant: () => {},
+      onTrigger: ({ automation }) => {
+        if (automation.id === disabledMidRun.id) {
+          setAutomationEnabled(db2, disabledMidRun.id, false, dmrWindow + 1000);
+        }
+        return { status: 'succeeded' };
+      },
+    });
+    closers.push(() => { void scheduler8.close(); });
+    clock2.advanceTo(dmrWindow);
+    await scheduler8.runDue();
+    const afterDisable = getAutomation(db2, disabledMidRun.id)!;
+    assert.equal(afterDisable.enabled, false);
+    assert.equal(afterDisable.nextRunAt, null);
+    assert.equal(afterDisable.lastStatus, 'succeeded');
+    assert.ok(afterDisable.lastRunAt !== null);
   } finally {
     for (const close of closers.reverse()) {
       close();

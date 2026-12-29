@@ -279,6 +279,60 @@ test('requestNetworkBinaryTarget preserves non-UTF-8 binary media bytes and IM k
     await Promise.all([inFlightPromise, closePromise]);
     const drainedRow = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-drain') as { dispatch_state: string } | undefined;
     assert.equal(drainedRow?.dispatch_state, 'dispatched');
+
+    // open() re-enables ingestion after close(), and pending failed messages retry atomically once.
+    drainIm.open();
+    let retryAttempts = 0;
+    const retryIm = createImService({
+      db,
+      allowlist: { allowedChatIds: ['c-1'], allowedSenderIds: ['u-1'] },
+      onDispatch: async () => {
+        retryAttempts += 1;
+        if (retryAttempts === 1) throw new Error('transient_fail');
+      },
+    });
+    await assert.rejects(
+      () => retryIm.ingestInbound({
+        messageKey: 'm-retry',
+        chatKey: 'c-1',
+        seq: 4,
+        sourceId: 'feishu',
+        senderId: 'u-1',
+        addressed: true,
+        text: 'retry me',
+        grantId: 'grant-1',
+      }),
+      /transient_fail/,
+    );
+    const afterFirstFail = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-retry') as { dispatch_state: string } | undefined;
+    assert.equal(afterFirstFail?.dispatch_state, 'pending');
+    const [retryA, retryB] = await Promise.all([
+      retryIm.ingestInbound({
+        messageKey: 'm-retry',
+        chatKey: 'c-1',
+        seq: 4,
+        sourceId: 'feishu',
+        senderId: 'u-1',
+        addressed: true,
+        text: 'retry me',
+        grantId: 'grant-1',
+      }),
+      retryIm.ingestInbound({
+        messageKey: 'm-retry',
+        chatKey: 'c-1',
+        seq: 4,
+        sourceId: 'feishu',
+        senderId: 'u-1',
+        addressed: true,
+        text: 'retry me',
+        grantId: 'grant-1',
+      }),
+    ]);
+    assert.equal(retryAttempts, 2);
+    assert.equal([retryA, retryB].filter((r) => r.accepted).length, 1);
+    assert.equal([retryA, retryB].filter((r) => r.deduplicated).length, 1);
+    const afterRetry = db.prepare('SELECT dispatch_state FROM im_messages WHERE message_key = ?').get('m-retry') as { dispatch_state: string } | undefined;
+    assert.equal(afterRetry?.dispatch_state, 'dispatched');
   } finally {
     mediaServer.close();
     db.close();
