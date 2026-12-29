@@ -1086,6 +1086,7 @@ if (invalidLanguage) {
           },
         }, connection) as {
           converged: boolean;
+          coverageComplete?: boolean;
           roundsCompleted: number;
           maxRounds: number;
           unresolvedFindings: readonly { id: string; severity: string; file?: string; line?: number; summary: string }[];
@@ -1094,9 +1095,13 @@ if (invalidLanguage) {
         if (jsonFlag) {
           console.log(JSON.stringify(result));
         } else {
-          console.log(`${t('审查结果', 'Review verdict')}: ${result.converged ? t('已收敛', 'converged') : t('未收敛', 'unresolved')} (${result.roundsCompleted}/${result.maxRounds})`);
+          const incomplete = result.coverageComplete === false;
+          console.log(`${t('审查结果', 'Review verdict')}: ${result.converged ? t('已收敛', 'converged') : incomplete ? t('覆盖不全', 'incomplete coverage') : t('未收敛', 'unresolved')} (${result.roundsCompleted}/${result.maxRounds})`);
+          if (incomplete) {
+            console.log(t('注意：差异内容被截断，无法将已审部分无发现判定为全量通过。', 'Note: diff was truncated; zero findings in the reviewed slice does not establish full coverage.'));
+          }
           if (result.unresolvedFindings.length === 0) {
-            console.log(t('无未解决问题。', 'No unresolved findings.'));
+            console.log(incomplete ? t('已审范围无未解决问题。', 'No unresolved findings in the reviewed slice.') : t('无未解决问题。', 'No unresolved findings.'));
           } else {
             for (const item of result.unresolvedFindings) {
               const loc = item.file === undefined ? '' : ` (${item.file}${item.line === undefined ? '' : `:${item.line}`})`;

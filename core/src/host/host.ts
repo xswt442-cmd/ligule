@@ -4145,7 +4145,12 @@ export function createHost({
                   // and let the fresh reviewer verify against the updated git diff.
                 }
                 for (const item of actionable) {
-                  resolutions.push(parsedById.get(item.id) ?? { id: item.id, action: 'fixed' });
+                  resolutions.push(parsedById.get(item.id) ?? { id: item.id, action: 'unconfirmed', reason: 'implementer did not provide structured resolution' });
+                }
+                if (typeof message.params.diff === 'string') {
+                  throw new KernelError('review_diff_baseline_fixed', {
+                    detail: 'auto-fix stopped because the review was started from an explicit --diff-file; cannot regenerate diff from the same baseline',
+                  });
                 }
                 const nextDiff = await readProjectWorkspaceDiff(state.environment.projectRoot, reviewBoundary);
                 return { resolutions, nextDiff };

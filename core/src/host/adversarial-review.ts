@@ -37,7 +37,7 @@ export interface DismissedFinding {
 
 export interface FindingResolution {
   readonly id: string;
-  readonly action: 'fixed' | 'rejected';
+  readonly action: 'fixed' | 'rejected' | 'unconfirmed';
   readonly reason?: string;
   readonly evidence?: string;
 }
@@ -61,6 +61,7 @@ export interface AdversarialReviewRound {
   readonly shouldFixCount: number;
   readonly nitCount: number;
   readonly diffTruncated: boolean;
+  readonly coverageComplete?: boolean;
   readonly resolutions: readonly FindingResolution[];
 }
 
@@ -99,6 +100,7 @@ export interface AdversarialReviewInput {
 
 export interface AdversarialReviewResult {
   readonly converged: boolean;
+  readonly coverageComplete?: boolean;
   readonly roundsCompleted: number;
   readonly maxRounds: number;
   readonly rounds: readonly AdversarialReviewRound[];
@@ -404,8 +406,9 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     const mustFixCount = findings.filter((item) => item.severity === 'must_fix').length;
     const shouldFixCount = findings.filter((item) => item.severity === 'should_fix').length;
     const nitCount = findings.filter((item) => item.severity === 'nit').length;
+    const coverageComplete = !diffTruncated;
 
-    if (isConverged(findings, requireZeroShouldFix)) {
+    if (isConverged(findings, requireZeroShouldFix) && coverageComplete) {
       rounds.push(Object.freeze({
         round,
         findings,
@@ -413,10 +416,12 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
         shouldFixCount,
         nitCount,
         diffTruncated,
+        coverageComplete,
         resolutions: [],
       }));
       return Object.freeze({
         converged: true,
+        coverageComplete,
         roundsCompleted: round,
         maxRounds,
         rounds: Object.freeze(rounds),
@@ -425,7 +430,7 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
       });
     }
 
-    if (round === maxRounds || input.resolveFindings === undefined) {
+    if (round === maxRounds || input.resolveFindings === undefined || (isConverged(findings, requireZeroShouldFix) && !coverageComplete)) {
       rounds.push(Object.freeze({
         round,
         findings,
@@ -433,10 +438,12 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
         shouldFixCount,
         nitCount,
         diffTruncated,
+        coverageComplete,
         resolutions: [],
       }));
       return Object.freeze({
         converged: false,
+        coverageComplete,
         roundsCompleted: round,
         maxRounds,
         rounds: Object.freeze(rounds),
@@ -469,6 +476,7 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
       shouldFixCount,
       nitCount,
       diffTruncated,
+      coverageComplete,
       resolutions: Object.freeze([...resolution.resolutions]),
     }));
     currentDiff = resolution.nextDiff;
@@ -478,6 +486,7 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
 
   return Object.freeze({
     converged: false,
+    coverageComplete: rounds.every((r) => !r.diffTruncated),
     roundsCompleted: maxRounds,
     maxRounds,
     rounds: Object.freeze(rounds),

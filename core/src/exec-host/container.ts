@@ -448,7 +448,24 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
       if (inspectRes.exitCode !== 0) {
         throw new KernelError('exec_host_docker_image_missing', { detail: inspectRes.stderr.trim() || `image ${config.image} not found locally` });
       }
-      return capabilities;
+      const capCheck = await runDockerCommand(
+        dockerExe,
+        ['run', '--rm', '--network=none', '--entrypoint', 'sh', config.image, '-c', 'command -v rg >/dev/null 2>&1 && echo has_rg || true; command -v node >/dev/null 2>&1 && echo has_node || true'],
+        signal,
+      );
+      const detected: string[] = ['fs', 'exec', 'copy'];
+      if (capCheck.exitCode === 0) {
+        if (capCheck.stdout.includes('has_rg')) detected.push('ripgrep');
+        if (capCheck.stdout.includes('has_node')) detected.push('lsp');
+      }
+      return Object.freeze({
+        protocol: EXEC_HOST_PROTOCOL_VERSION,
+        capabilities: Object.freeze(detected as ExecHostAuthResponse['capabilities'][number][]),
+        platform: infoRes.stdout.trim().toLowerCase() || capabilities.platform,
+        cwd: capabilities.cwd,
+        home: capabilities.home,
+        sandbox: capabilities.sandbox,
+      });
     },
     async exec(request: ExecHostExecRequest): Promise<ExecHostExecResult> {
       const cmd = request.args === undefined ? ['sh', '-lc', request.command] : [request.command, ...request.args];

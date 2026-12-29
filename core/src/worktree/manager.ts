@@ -253,7 +253,7 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
       throw new KernelError('worktree_unsupported_filter', { detail: realWorktreePath });
     }
     const status = await runBoundedGit(
-      ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all', '--no-ahead-behind'],
+      ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-ahead-behind'],
       realWorktreePath,
       { timeoutMs: WORKTREE_GIT_TIMEOUT_MS },
     );
