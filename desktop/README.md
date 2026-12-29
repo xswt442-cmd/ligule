@@ -21,6 +21,7 @@
 - **Code Mode、延迟工具搜索与 LSP（实验性）**：通过共享 Core 支持隔离 QuickJS-WASM `run_code` 脚本编排、`tool_search` 延迟工具搜索，以及面向可信工作区的内置 stdio `lsp` 工具与改后增量诊断。
 - **共享传输与执行宿主（实验性）**：前端通过 `ClientTransport` 统一 Electron IPC 与 WebSocket，构建产物可由 `ligule web` 托管；共享 Core 提供 `local`、`ssh`、`container` 执行宿主。
 - **协作与交付闭环（实验性）**：随共享 Core 提供 Git Worktree 隔离、`[team]` 任务 DAG 与消息板、`goal.*` 持久目标闭环、`review.adversarial` 多轮对抗审查、`[forge]` GitHub/GitLab 集成及 `/grill`、`/task-to-pr` 内置模板。
+- **自动化、评测门禁与安全扫描（实验性）**：随共享 Core 提供 Durable Cron/Webhook、`IM_SERVICE` 接入层、`eval-gate` 只增评测门禁，以及扩展启用和热重载前的 AgentShield 静态检查。
 - **Agent Control（外部控制）**：在「设置 → 外部控制」为**本地 stdio MCP** 创建或撤销项目专属 Grant，定义权限、网络和 Policy 上限，供其他 Agent 控制 Ligule 会话。
 
 ## 权限与执行

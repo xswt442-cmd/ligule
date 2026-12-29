@@ -21,6 +21,7 @@ The desktop package bundles its Node.js Host; no separate Node.js installation i
 - **Code Mode, deferred tool search, and LSP (experimental):** via shared Core, supports isolated QuickJS-WASM `run_code` orchestration, `tool_search` deferred tool discovery, and built-in stdio `lsp` queries plus bounded post-edit diagnostics for trusted workspaces.
 - **Shared transport and execution hosts (experimental):** the frontend unifies Electron IPC and WebSocket behind `ClientTransport`, so the built bundle can run under `ligule web`; shared Core provides `local`, `ssh`, and `container` execution hosts.
 - **Collaboration and delivery workflows (experimental):** via shared Core, provides Git worktree isolation, `[team]` task DAG and messaging, persistent `goal.*` loops, multi-round `review.adversarial` review, `[forge]` GitHub/GitLab integration, and built-in `/grill` and `/task-to-pr` templates.
+- **Automation, eval-gate, and security scanning (experimental):** via shared Core, provides Durable Cron/Webhook, `IM_SERVICE`, append-only `eval-gate` evaluation gating, and AgentShield static checks before extension enablement and reload.
 - **Agent Control:** create or revoke project-bound grants in Settings → Agent Control for **local stdio MCP** controllers, setting permission, network, and Policy ceilings for other agents controlling Ligule sessions.
 
 ## Permissions and execution

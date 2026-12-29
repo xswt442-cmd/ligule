@@ -44,6 +44,7 @@ CLI 单轮任务默认只读。只有明确使用 `ligule run --allow-full-acces
 - **Code Mode、延迟工具搜索与 LSP（实验性）**：支持在隔离 QuickJS-WASM Worker 中运行 `run_code` 编排脚本、按 `[tools].deferThreshold` 延迟加载并搜索工具（`tool_search`），以及配置可信 stdio 语言服务器使用 `lsp` 工具和改后增量诊断。
 - **Web 访问与执行宿主（实验性）**：`ligule web` 在本机提供浏览器界面，启动链接仅可使用一次；`ligule exec-host list|show|check` 查看并探测 `local`、`ssh`、`container` 执行宿主。终端界面使用内置差分渲染器，不再依赖 React 与 Ink。
 - **Worktree、Goal、对抗审查与 Forge（实验性）**：支持子代理 `worktree: true` 隔离、`[team].enabled` 共享任务 DAG 与消息板、`ligule goal` 与 `/goal` 持久目标闭环、`ligule review` 零历史对抗审查，以及 `[forge].enabled` GitHub/GitLab 集成。随包 `shipped` 模板层内置 `/grill` 与 `/task-to-pr`。
+- **ACP、自动化、评测门禁与安全扫描（实验性）**：提供 `ligule acp` stdio 服务端、`ligule schedule` 持久 Cron 调度、`ligule im status` 接入状态、`ligule eval-gate` 配对评测门禁与 `ligule security scan` 静态扫描。
 - **Agent Control（外部控制）**：使用 `/control` 创建、查看和撤销项目专属 Grant，允许其他 Agent 通过本地 MCP 控制 Ligule。Grant 上限与 Policy 硬拒绝仍然生效。
 
 ## 本地 MCP

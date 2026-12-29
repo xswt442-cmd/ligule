@@ -44,6 +44,7 @@ Run `ligule` to open the interactive TUI for ongoing conversations, session and 
 - **Code Mode, deferred tool search, and LSP (experimental):** supports running `run_code` orchestration scripts inside an isolated QuickJS-WASM worker, deferring and discovering tools via `tool_search` beyond `[tools].deferThreshold`, and connecting trusted stdio language servers for `lsp` queries and post-edit diagnostics.
 - **Web access and execution hosts (experimental):** `ligule web` serves the browser UI locally behind a single-use launch link; `ligule exec-host list|show|check` inspects and probes `local`, `ssh`, and `container` execution hosts. The terminal UI uses a built-in differential renderer instead of React and Ink.
 - **Worktrees, goals, adversarial review, and Forge (experimental):** supports subagent `worktree: true` isolation, `[team].enabled` task DAG and messaging, persistent goals via `ligule goal` and `/goal`, zero-history adversarial review via `ligule review`, and `[forge].enabled` GitHub/GitLab integration. The `shipped` template layer bundles `/grill` and `/task-to-pr`.
+- **ACP, automation, eval-gate, and security scan (experimental):** provides the `ligule acp` stdio server, `ligule schedule` durable Cron management, `ligule im status`, `ligule eval-gate` paired evaluation gating, and `ligule security scan` static checks.
 - **Agent Control:** use `/control` to create, view, and revoke project-bound grants so other agents can control Ligule through local MCP. Grant ceilings and hard Policy denials remain in force.
 
 ## Local MCP
