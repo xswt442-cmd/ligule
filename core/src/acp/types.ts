@@ -52,6 +52,12 @@ export interface AcpInitializeResult {
   };
   readonly agentCapabilities: {
     readonly experimental: boolean;
+    readonly loadSession: boolean;
+    readonly promptCapabilities: {
+      readonly image: boolean;
+      readonly audio: boolean;
+      readonly embeddedContext: boolean;
+    };
     readonly sessions: {
       readonly new: boolean;
       readonly load: boolean;

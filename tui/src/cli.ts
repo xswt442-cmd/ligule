@@ -2025,17 +2025,26 @@ if (invalidLanguage) {
         }
       } else if (sub === 'add') {
         let name: string | undefined;
+        let kind: 'cron' | 'webhook' = 'cron';
         let cronExpr: string | undefined;
         let promptTemplate: string | undefined;
         for (let i = 1; i < rest.length; i += 1) {
           const token = rest[i];
           if (token === '--name') { name = rest[i + 1]; i += 1; }
+          else if (token === '--kind') {
+            const v = rest[i + 1];
+            i += 1;
+            if (v !== 'cron' && v !== 'webhook') {
+              throw new KernelError('cli_schedule_arg_invalid', { detail: `--kind must be cron or webhook, got ${String(v)}` });
+            }
+            kind = v;
+          }
           else if (token === '--cron') { cronExpr = rest[i + 1]; i += 1; }
           else if (token === '--prompt') { promptTemplate = rest[i + 1]; i += 1; }
           else throw new KernelError('cli_schedule_arg_invalid', { detail: String(token) });
         }
-        if (!name || !cronExpr || !grantFlag || !promptTemplate) {
-          throw new KernelError('cli_schedule_args_required', { detail: 'usage: schedule add --name <n> --cron "<expr>" --grant <id> --prompt "<text>" [--project <root>]' });
+        if (!name || !grantFlag || !promptTemplate || (kind === 'cron' && !cronExpr)) {
+          throw new KernelError('cli_schedule_args_required', { detail: 'usage: schedule add [--kind cron|webhook] --name <n> [--cron "<expr>"] --grant <id> --prompt "<text>" [--project <root>]' });
         }
         const { realpath } = await import('node:fs/promises');
         const workspace = await realpath(projectFlag ?? process.cwd());
@@ -2046,10 +2055,10 @@ if (invalidLanguage) {
         const { delegationPathOf, requireDelegationGrant } = await import('@ligule/core/tui.js');
         await requireDelegationGrant(delegationPathOf(), grantFlag, workspace);
         const created = addAutomation(storage.sqlite, {
-          kind: 'cron',
+          kind,
           name,
           workspaceIdentity: workspace,
-          scheduleExpr: cronExpr,
+          ...(kind === 'cron' ? { scheduleExpr: cronExpr } : {}),
           grantId: grantFlag,
           promptTemplate,
         });

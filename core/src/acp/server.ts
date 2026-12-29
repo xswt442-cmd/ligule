@@ -228,6 +228,20 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           operationId,
           requestId,
           interactionType,
+          toolCall: {
+            toolCallId: requestId,
+            title: interactionType === 'approval' ? 'Tool approval required' : 'User input required',
+            ...(details === undefined ? {} : { rawInput: details }),
+          },
+          options: interactionType === 'approval'
+            ? [
+              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+            ]
+            : [
+              { optionId: 'submit', name: 'Submit response', kind: 'allow_once' },
+              { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+            ],
           ...(details === undefined ? {} : { details }),
         },
       });
@@ -250,12 +264,22 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           }
         }
       }
+      const sessionUpdate = event.kind === 'delta'
+        ? 'agent_message_chunk'
+        : event.kind === 'tool.started'
+          ? 'tool_call'
+          : event.kind === 'tool.completed' || event.kind === 'tool.failed'
+            ? 'tool_call_update'
+            : 'session_info_update';
       sendNotification('session/update', {
         sessionId: event.sessionId,
         operationId: event.operationId,
         cursor: event.cursor,
         at: event.at,
-        update: event,
+        update: {
+          sessionUpdate,
+          ...event,
+        },
       });
     },
     onInteractionRequired(interaction) {
@@ -273,7 +297,16 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
               return;
             }
             if (interactionType === 'approval') {
-              const decision = clientResult.decision === 'allow' ? 'allow' : 'deny';
+              let decision: 'allow' | 'deny' = 'deny';
+              if (clientResult.decision === 'allow') {
+                decision = 'allow';
+              } else if (isRecord(clientResult.outcome)) {
+                const outcomeKind = clientResult.outcome.outcome;
+                const optionId = clientResult.outcome.optionId;
+                if (outcomeKind === 'selected' && optionId === 'allow_once') {
+                  decision = 'allow';
+                }
+              }
               control.replyInteraction({ sessionId, requestId, type: 'approval', decision });
             } else {
               control.replyInteraction({
@@ -373,6 +406,8 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           agentInfo: { name: 'ligule', version },
           agentCapabilities: {
             experimental: true,
+            loadSession: true,
+            promptCapabilities: { image: false, audio: false, embeddedContext: false },
             sessions: { new: true, load: true, list: true, close: true },
             prompt: { text: true, image: false, streaming: true },
             cancel: true,
@@ -383,15 +418,39 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         return result;
       }
       case 'session/new': {
-        const project = asOptionalString(args.projectRoot) ?? authorizedRoot;
+        const project = asOptionalString(args.cwd) ?? asOptionalString(args.projectRoot) ?? authorizedRoot;
         const initial = parseInitialSettings(args.initial);
         return await control.create(project, initial);
       }
       case 'session/load': {
-        const project = asOptionalString(args.projectRoot) ?? authorizedRoot;
+        const project = asOptionalString(args.cwd) ?? asOptionalString(args.projectRoot) ?? authorizedRoot;
         const sessionId = asOptionalString(args.sessionId);
         if (sessionId === undefined) throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_session_id_required');
-        return await control.open(project, sessionId);
+        const opened = await control.open(project, sessionId);
+        try {
+          const readRes = await host.handle({
+            method: 'session.read',
+            params: { projectRoot: project, sessionId },
+          }, { notify() {}, request: async () => ({ decision: 'unavailable', code: 'acp_replay_readonly' }) }) as { events?: readonly Record<string, unknown>[] };
+          if (Array.isArray(readRes?.events)) {
+            for (const ev of readRes.events) {
+              if (ev.kind === 'user' && typeof ev.text === 'string') {
+                sendNotification('session/update', {
+                  sessionId,
+                  update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: ev.text } },
+                });
+              } else if (ev.kind === 'assistant' && typeof ev.text === 'string' && ev.text !== '') {
+                sendNotification('session/update', {
+                  sessionId,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ev.text } },
+                });
+              }
+            }
+          }
+        } catch (replayError) {
+          errorOutput.write(`acp_session_load_replay_failed: ${controlErrorCode(replayError)}\n`);
+        }
+        return opened;
       }
       case 'session/list': {
         const project = asOptionalString(args.projectRoot) ?? authorizedRoot;
