@@ -229,11 +229,12 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
       }
       if (staticLines !== undefined && staticLines.length > 0 && relative) {
         const moveRows = maxVisibleRows !== undefined ? Math.min(prevLines.length, maxVisibleRows) : prevLines.length;
-        const erasePrev = moveRows > 0 ? `\x1b[${moveRows}F\x1b[J` : '';
+        const erasePrev = moveRows > 0 ? `\x1b[${moveRows}F\x1b[J` : '\x1b[J';
         const staticBody = staticLines.map((line) => `\x1b[2K${line}\n`).join('');
         const liveBody = next.map((line) => `\x1b[2K${line}\n`).join('');
-        const payload = `${erasePrev}${staticBody}${liveBody}`;
-        patch = syncOutput ? `${SYNC_OUTPUT_BEGIN}${payload}${SYNC_OUTPUT_END}` : payload;
+        patch = syncOutput
+          ? `${SYNC_OUTPUT_BEGIN}${erasePrev}${staticBody}${SYNC_OUTPUT_END}${SYNC_OUTPUT_BEGIN}${liveBody}${SYNC_OUTPUT_END}`
+          : `${erasePrev}${staticBody}${liveBody}`;
       } else {
         if (staticLines !== undefined && staticLines.length > 0) {
           stdout.write(`${staticLines.join('\n')}\n`);

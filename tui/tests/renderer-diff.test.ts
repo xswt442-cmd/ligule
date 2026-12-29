@@ -84,4 +84,64 @@ describe('TUI differential line renderer', () => {
     assert.ok(screen.includes('new line 2'));
     assert.ok(!screen.includes('old line 2'));
   });
+
+  it('relative mode still draws next lines when shrinking sharply under maxVisibleRows', () => {
+    const prev = Array.from({ length: 10 }, (_, i) => `old ${i}`);
+    const next = ['keep 0', 'keep 1', 'keep 2'];
+    const patch = diffLines(prev, next, { relative: true, syncOutput: false, maxVisibleRows: 5 });
+    assert.ok(patch.startsWith('\x1b[5F'));
+    assert.ok(patch.includes('keep 0'));
+    assert.ok(patch.includes('keep 1'));
+    assert.ok(patch.includes('keep 2'));
+    assert.ok(patch.endsWith('\x1b[J'));
+  });
+
+  it('completeFrame preserves unchanged prefix lines across synced incremental diff frames', async () => {
+    const { completeFrame } = await import('./helpers/frames.ts');
+    const prev = ['draft: @readings', 'status: idle'];
+    const next = ['draft: @readings', 'status: ready'];
+    const f1 = diffLines([], prev, { relative: true, syncOutput: true });
+    const f2 = diffLines(prev, next, { relative: true, syncOutput: true });
+    const trailing = '\x1b[?2026h\x1b[1F\x1b[2Kpartial';
+    const screen = completeFrame(f1 + f2 + trailing);
+    assert.ok(screen.includes('draft: @readings'));
+    assert.ok(screen.includes('status: ready'));
+    assert.ok(!screen.includes('status: idle'));
+    assert.ok(!screen.includes('partial'));
+  });
+
+  it('completeFrame excludes committed staticLines while preserving live prefix across relative updates', async () => {
+    const { completeFrame } = await import('./helpers/frames.ts');
+    let painted = '';
+    const stdout = {
+      isTTY: true,
+      columns: 80,
+      rows: 24,
+      write(chunk: string) {
+        painted += chunk;
+        return true;
+      },
+    } as unknown as NodeJS.WriteStream;
+    const renderer = createTerminalRenderer({ stdout, alternateScreen: false, syncOutput: true, relativeMainScreen: true });
+    renderer.renderFrame(['draft: keep', 'status: idle'], false, ['scrollback history 1']);
+    const afterCommit = completeFrame(painted);
+    assert.ok(afterCommit.includes('scrollback history 1'));
+    assert.ok(afterCommit.includes('draft: keep'));
+    renderer.renderFrame(['draft: keep', 'status: done']);
+    const screen = completeFrame(painted);
+    assert.ok(!screen.includes('scrollback history 1'));
+    assert.ok(screen.includes('draft: keep'));
+    assert.ok(screen.includes('status: done'));
+    assert.ok(!screen.includes('status: idle'));
+  });
+
+  it('completeFrame ignores OSC title writes between synced frames', async () => {
+    const { completeFrame } = await import('./helpers/frames.ts');
+    const f1 = diffLines([], ['draft: keep', 'status: idle'], { relative: true, syncOutput: true });
+    const f2 = diffLines(['draft: keep', 'status: idle'], ['draft: keep', 'status: ready'], { relative: true, syncOutput: true });
+    const screen = completeFrame(`${f1}\x1b]0;ligule\x07${f2}`);
+    assert.ok(screen.includes('draft: keep'));
+    assert.ok(screen.includes('status: ready'));
+    assert.ok(!screen.includes('status: idle'));
+  });
 });

@@ -48,7 +48,7 @@ export function diffLines(
         firstDiff += 1;
       }
       if (options.maxVisibleRows !== undefined && options.maxVisibleRows > 0 && prev.length - firstDiff > options.maxVisibleRows) {
-        firstDiff = prev.length - options.maxVisibleRows;
+        firstDiff = Math.max(0, next.length - options.maxVisibleRows);
       }
     }
     const moveRows = options.maxVisibleRows !== undefined && options.maxVisibleRows > 0
@@ -56,7 +56,8 @@ export function diffLines(
       : prev.length - firstDiff;
     const moveUp = moveRows > 0 ? `\x1b[${moveRows}F` : '';
     const body = next.slice(firstDiff).map((line) => `\x1b[2K${line}\n`).join('');
-    const clearBelow = prev.length > next.length ? '\x1b[J' : '';
+    const writtenRows = next.length - firstDiff;
+    const clearBelow = moveRows > writtenRows ? '\x1b[J' : '';
     const payload = `${moveUp}${body}${clearBelow}`;
     return sync ? `${SYNC_OUTPUT_BEGIN}${payload}${SYNC_OUTPUT_END}` : payload;
   }
