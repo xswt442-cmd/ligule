@@ -1,5 +1,6 @@
 // 将五层配置合并为只读快照。`LAYER_ORDER` 按优先级从低到高排列，后续层覆盖前序层。
 // 文件和命令行参数由加载器读取；Kernel 只接收已合并配置。
+import { DEFAULT_CODEMODE_CONFIG } from './codemode/config.js';
 import { KernelError } from './errors.js';
 
 // 配置层优先级：用户、项目共享、项目本地、命令行参数、管理端。
@@ -148,10 +149,10 @@ export function createConfig(layers: unknown): ConfigSnapshot {
     if (!trustedEnabled) snapshot.memory.enabled = false;
   }
   // 不可信的项目配置层只能收紧或禁用 `[codemode]`，不得调高超时、内存或调用次数上限。
-  let trustedCodemodeEnabled = true;
-  let trustedMaxTimeoutMs = 60_000;
-  let trustedMemoryLimitBytes = 64 * 1024 * 1024;
-  let trustedMaxCallsPerRun = 64;
+  let trustedCodemodeEnabled = DEFAULT_CODEMODE_CONFIG.enabled;
+  let trustedMaxTimeoutMs = DEFAULT_CODEMODE_CONFIG.maxTimeoutMs;
+  let trustedMemoryLimitBytes = DEFAULT_CODEMODE_CONFIG.memoryLimitBytes;
+  let trustedMaxCallsPerRun = DEFAULT_CODEMODE_CONFIG.maxCallsPerRun;
   for (const name of ['user', 'flag', 'managed'] as const) {
     const layer = layers[name];
     if (!isPlainObject(layer) || !isPlainObject(layer.codemode)) continue;

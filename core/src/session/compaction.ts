@@ -67,6 +67,8 @@ export function compressibleToSeq(events: SessionEvent[]): number {
 }
 
 // 范围内的调用与结果必须成对：任何一侧落在范围外都会让投影出现悬空的工具消息。
+// 嵌套子调用（如 run_code 内部调用）只要父调用 ID 也在本范围内，允许随完整父调用范围一起压缩；
+// 真正分离父子调用或工具调用与结果的断裂范围仍会被拒绝。
 function pairingBreaks(events: SessionEvent[], fromSeq: number, toSeq: number): boolean {
   const calls = new Set<string>();
   const results = new Set<string>();
@@ -78,6 +80,7 @@ function pairingBreaks(events: SessionEvent[], fromSeq: number, toSeq: number): 
         if (typeof call?.id === 'string' && call.id !== '') calls.add(call.id);
       }
     } else if (event.kind === 'tool') {
+      if (typeof event.parentCallId === 'string' && event.parentCallId !== '') continue;
       if (typeof event.callId === 'string' && event.callId !== '') results.add(event.callId);
     }
   }
@@ -310,8 +313,19 @@ export function compressibleRange(events: SessionEvent[], blocks: CompactionBloc
 
 // 摘要请求使用扁平消息记录：普通消息包含角色和文本，工具消息保留名称与结果。
 // 压缩工具读回块内原文时使用同一格式，保证模型看到的内容形状一致。
+// 嵌套子调用正文（非独立子 Run）不得重新进入摘要上下文，与 projectModelView 保持同一可见性规则。
 export function flatten(events: SessionEvent[]): string {
   const acceptedInputs = acceptedRunInputText(events);
+  const parentRunCalls = new Set<string>();
+  for (const event of events) {
+    if (event.kind === 'user' && typeof event.run === 'object' && event.run !== null) {
+      const parentage = (event.run as { parentage?: unknown }).parentage;
+      if (typeof parentage === 'object' && parentage !== null) {
+        const callId = (parentage as { callId?: unknown }).callId;
+        if (typeof callId === 'string' && callId !== '') parentRunCalls.add(callId);
+      }
+    }
+  }
   const lines: string[] = [];
   for (const event of events) {
     if (event.kind === 'user') lines.push(`user: ${String(event.text ?? '')}`);
@@ -322,6 +336,7 @@ export function flatten(events: SessionEvent[]): string {
       const calls = (event.toolCalls as { name?: unknown }[] | undefined) ?? [];
       lines.push(`assistant: ${String(event.text ?? '')}${calls.length === 0 ? '' : ` [called ${calls.map((call) => String(call?.name)).join(', ')}]`}`);
     } else if (event.kind === 'tool') {
+      if (typeof event.parentCallId === 'string' && !parentRunCalls.has(event.parentCallId)) continue;
       const result = event.result as { content?: unknown; failed?: boolean; code?: string; images?: unknown } | undefined;
       const content = typeof result?.content === 'string' ? result.content : JSON.stringify(result?.content ?? null);
       lines.push(`tool ${String(event.tool ?? '')}${result?.failed === true ? ` (${result.code})` : ''}: ${content}`

@@ -298,9 +298,21 @@ function withOutputCeiling(options: HostGenerationOptions, ceiling: number | und
 function assertGrantSessionScope(grant: DelegationGrant, state: HostSessionState): void {
   const mode = state.mode.file?.name;
   if (mode !== undefined) assertDelegationMode(grant, mode);
+  // Check the effective model that will actually be dispatched:
+  // explicit selection takes priority, otherwise primary role route, otherwise provider.model.
   const selection = modelSelectionOf(state.generation.model);
-  if (selection !== undefined) assertDelegationModelSelection(grant, `${selection.provider}/${selection.model}`);
-  else if (typeof state.generation.provider.model === 'string') assertDelegationModelSelection(grant, state.generation.provider.model);
+  if (selection !== undefined) {
+    assertDelegationModelSelection(grant, `${selection.provider}/${selection.model}`);
+    return;
+  }
+  const routedPrimary = resolveRoleSelection(state.generation.model, 'primary');
+  if (routedPrimary !== undefined) {
+    assertDelegationModelSelection(grant, `${routedPrimary.provider}/${routedPrimary.model}`);
+    return;
+  }
+  if (typeof state.generation.provider.model === 'string') {
+    assertDelegationModelSelection(grant, state.generation.provider.model);
+  }
 }
 
 function errorDetail(error: unknown): string | undefined {
@@ -2513,7 +2525,7 @@ export function createHost({
     cleanup.push(() => assembly.dispose());
     await installSessionPrompt(prompt, env.projectRoot, config.instructions, skills);
     if (sqlite !== undefined) {
-      cleanup.push(mountMemoryIndexFragment(prompt, sqlite, workspaceIdentity(env.projectRoot), memoryConfigOf(env.config)));
+      cleanup.push(mountMemoryIndexFragment(prompt, sqlite, workspaceIdentity(env.projectRoot), () => memoryConfigOf(state.environment.config)));
     }
     const installedExtensions = await installSessionExtensions(kernel, extensions, state.permission, fragments, state.listeners, logger);
     extensionHookRegistry = installedExtensions.hooks;
@@ -4286,9 +4298,16 @@ export function createHost({
           const env = await environmentFor(message.params.projectRoot);
           const cfg = memoryConfigOf(env.config);
           if (!cfg.enabled || sqlite === undefined) return { enabled: cfg.enabled, items: [] };
-          const scope = typeof message.params.scope === 'string' && message.params.scope.trim() !== ''
+          const workspace = workspaceIdentity(env.projectRoot);
+          const requestedScope = typeof message.params.scope === 'string' && message.params.scope.trim() !== ''
             ? message.params.scope.trim()
-            : workspaceIdentity(env.projectRoot);
+            : workspace;
+          if (requestedScope !== workspace && requestedScope !== 'global') {
+            throw new KernelError('memory_scope_forbidden', {
+              detail: `scope "${requestedScope}" is outside this session workspace and global scope`,
+            });
+          }
+          const scope = requestedScope;
           const query = typeof message.params.query === 'string' ? message.params.query : undefined;
           const limit = typeof message.params.limit === 'number' && Number.isSafeInteger(message.params.limit)
             ? message.params.limit

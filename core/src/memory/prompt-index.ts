@@ -38,18 +38,24 @@ export function renderMemoryIndex(
 /**
  * Mount the memory index as a dynamic fragment strictly after `PROMPT_BOUNDARY`,
  * preserving static prefix hashes across sessions with or without memories.
+ * Accepts a getter so runtime reloads take effect on the very next turn without re-mounting.
  */
 export function mountMemoryIndexFragment(
   prompt: PromptAssembly,
   db: SqliteDatabase,
   workspaceIdentity: string,
-  config: MemoryConfig,
+  configOrGetter: MemoryConfig | (() => MemoryConfig),
 ): () => void {
-  if (!config.enabled) return () => {};
+  const readConfig = typeof configOrGetter === 'function' ? configOrGetter : () => configOrGetter;
+  if (typeof configOrGetter !== 'function' && !configOrGetter.enabled) return () => {};
   return prompt.fragment({
     name: 'memory-index',
     anchor: 90,
-    text: () => renderMemoryIndex(db, workspaceIdentity, config),
-    maxBytes: config.maxIndexBytes,
+    text: () => {
+      const current = readConfig();
+      if (!current.enabled) return '';
+      return renderMemoryIndex(db, workspaceIdentity, current);
+    },
+    maxBytes: readConfig().maxIndexBytes,
   });
 }
