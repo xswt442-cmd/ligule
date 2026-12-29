@@ -49,15 +49,15 @@ test('S3: dynamic memory index fragment reacts to runtime reload toggling enable
       const prompt = createPromptAssembly();
       mountMemoryIndexFragment(prompt, db, 'ws-a', () => ({ ...DEFAULT_MEMORY_CONFIG, enabled }));
 
-      const first = prompt.render().text;
+      const first = prompt.render();
       assert.equal(first.includes('ws-a/pref'), true);
 
       enabled = false;
-      const disabled = prompt.render().text;
+      const disabled = prompt.render();
       assert.equal(disabled.includes('ws-a/pref'), false);
 
       enabled = true;
-      const reenabled = prompt.render().text;
+      const reenabled = prompt.render();
       assert.equal(reenabled.includes('ws-a/pref'), true);
     } finally {
       db.close();
