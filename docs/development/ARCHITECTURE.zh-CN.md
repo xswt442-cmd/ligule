@@ -50,7 +50,7 @@ CLI 发布清单由 [`releaseManifest()`](../../scripts/pack-release.js) 从 `tu
 | 文档与媒体 | `core/src/capability/document-parser.ts`、`media.ts`、`artifact.ts`（Office/PDF 解析器、`yauzl`、`sharp`、Canvas） | 解析器按需加载。原生图像模块由消费者安装，`xlsx` 因无运行依赖和平台二进制而内置。 |
 | 凭据与进程集成 | `core/src/kernel/credentials.ts`、`core/src/capability/mcp-posix.ts`、`win32-job.ts`、`screen-capture-worker.ts`（keyring、`koffi`、`node-screenshots`） | keyring 是生产依赖，`koffi` 与 `node-screenshots` 是可选原生依赖。缺少 Koffi 时 POSIX MCP 会拒绝启动，不会在没有进程组归属时继续运行。 |
 | Telemetry | `core/src/kernel/telemetry-otlp.ts`（OpenTelemetry API、资源、Trace SDK 与 OTLP Exporter） | 即使 Telemetry 关闭仍是 Core 常规依赖，仅配置后才创建 OTLP Sink。 |
-| 终端界面 | `tui/src/tui/start.ts` 及其 React/Ink、Markdown 和宽度辅助包 | npm 可选依赖，仅进入 TUI 时加载。用户省略这些包时 CLI 会明确提示缺少 TUI 依赖。 |
+| 终端界面 | `tui/src/tui/start.ts` 及其原生 ANSI 渲染器、Markdown、高亮和宽度辅助包 | npm 可选依赖，仅进入 TUI 时加载。用户省略这些包时 CLI 会明确提示缺少 TUI 依赖。 |
 
 Desktop 使用独立清单：`desktop/electron/` 使用打包的 Electron Host API，`desktop/frontend/` 的依赖由 Vite 打入 Renderer。这两组依赖都不属于 CLI npm tarball。清单和锁文件仍是版本权威，本表概述代表性的运行时用途，不重复维护所有包版本。
 
@@ -81,7 +81,7 @@ pnpm --filter ligule run verify-install -- testplace/tmp/package-check-example-1
 ```mermaid
 flowchart LR
   CLI[命令行] -->|进程内调用| Host[Node Host]
-  TUI[React 与 Ink] -->|内存协议| Host
+  TUI[原生 ANSI TUI] -->|内存协议| Host
   External[本地 MCP 客户端] -->|stdio MCP| MCP[MCP 适配器]
   MCP --> Control[进程内控制门面]
   Control --> Host

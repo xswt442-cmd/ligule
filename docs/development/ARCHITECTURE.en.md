@@ -50,7 +50,7 @@ Representative direct dependency families and their source use are:
 | Documents and media | `core/src/capability/document-parser.ts`, `media.ts`, `artifact.ts`; Office/PDF parsers, `yauzl`, `sharp`, Canvas | Parsers load when used. Native image modules are consumer-installed; `xlsx` is bundled because it has no runtime dependencies or platform binaries. |
 | Credentials and process integration | `core/src/kernel/credentials.ts`, `core/src/capability/mcp-posix.ts`, `win32-job.ts`, `screen-capture-worker.ts`; keyring, `koffi`, `node-screenshots` | Keyring is a production dependency. `koffi` and `node-screenshots` are optional native dependencies; without Koffi, POSIX MCP fails closed rather than launching without process-group ownership. |
 | Telemetry | `core/src/kernel/telemetry-otlp.ts`; OpenTelemetry API, resources, trace SDK and OTLP exporter | Regular Core dependencies even when telemetry is disabled; the OTLP sink is created only when configured. |
-| Terminal UI | `tui/src/tui/start.ts` and its React/Ink, Markdown and width helpers | Optional npm dependencies loaded only when entering TUI; the CLI reports the missing TUI packages if they were omitted. |
+| Terminal UI | `tui/src/tui/start.ts` and its native ANSI renderer, Markdown, highlighting, and width helpers | Optional npm dependencies loaded only when entering TUI; the CLI reports the missing TUI packages if they were omitted. |
 
 Desktop has separate manifests: `desktop/electron/` uses the packaged Electron host API, and `desktop/frontend/` dependencies are bundled into the renderer by Vite. Neither set is part of the CLI npm tarball. The manifests and lockfile remain the version authority; this table summarizes representative runtime roles rather than duplicating every package version.
 
@@ -81,7 +81,7 @@ These modules hold shared data rules or projections; Host and Kernel remain owne
 ```mermaid
 flowchart LR
   CLI[CLI] -->|in process| Host[Node Host]
-  TUI[React and Ink] -->|in memory protocol| Host
+  TUI[Native ANSI TUI] -->|in memory protocol| Host
   External[Local MCP client] -->|stdio MCP| MCP[MCP adapter]
   MCP --> Control[Process-local control]
   Control --> Host

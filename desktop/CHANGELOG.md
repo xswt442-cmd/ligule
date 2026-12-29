@@ -6,6 +6,22 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 ## [Unreleased]
 
+### 简体中文
+
+**修复**
+
+- Desktop Electron Host 在恢复会话时将待处理交互与请求帧重新登记到 `pendingDaemonInteractions`，前端 WebSocket 传输层规范化磁盘恢复帧、排空 `truncated` 回放分页并派发 `provisional.output`。
+- 随共享 Core 修复 Daemon 多工作区路由归属、`session.attach` 分页上限与 Grant 角色模型校验。
+- 随共享 Core 修复压缩隐藏载荷过滤、`run_code` 图像顶层投影与 `runtime.reload` 记忆热更新。
+- 随共享 Core 改进容器能力探测与 Worktree 子模块脏状态检测，补齐对抗式评审截断保护、ACP v1 字段对齐及 SQLite 资产盘点清理守护。
+
+### English
+
+**Fixed**
+
+- Registered restored `pendingInteractions` and request frames in `pendingDaemonInteractions` inside Desktop Electron Host, and updated the frontend WebSocket transport to normalize disk-recovered frames, drain `truncated` replay pages, and emit `provisional.output`.
+- Inherited shared Core fixes for Daemon multi-workspace routing and bounded `session.attach` paging, Grant role model checks, hidden nested payload filtering during compaction, top-level `run_code` image projection, live `runtime.reload` memory updates, container capability probing, Worktree dirty submodule detection, truncated adversarial review guards, ACP v1 contract alignment, and SQLite asset inspection/cleanup guards.
+
 ## [0.1.10] - 2026-12-29
 
 ### 简体中文

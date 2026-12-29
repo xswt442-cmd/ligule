@@ -6,6 +6,42 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 
 ## [Unreleased]
 
+### 简体中文
+
+**新增**
+
+- `scripts/pack-release.js` 在打包 CLI 时构建并随包附带默认 Web UI（`web/index.html` 与 `web/assets/`），`scripts/check-pack.js` 校验相关资产，`ligule web` 优先从安装包内 `../web` 提供前端页面。
+- `ligule schedule add` 新增 `--kind cron|webhook` 支持，在工作区信任与 Grant 校验下登记 Webhook 自动化入口。
+
+**修复**
+
+- 修复 Grant 在未显式指定模型选择时忽略主角色模型解析的问题，并修复 `memory.list` 的工作区范围校验与 `runtime.reload` 后现有会话的记忆注入和 `memory` 工具配置热更新。
+- 修复压缩逻辑 `flatten()` 泄漏嵌套隐藏工具载荷的问题，并支持 `run_code` 在存在持久化图像时以顶层 `image_result` 返回 `images` 与 `callsSummary`。
+- 修复 Daemon 多工作区路由归属与 `session.attach` 分页上限（500 帧 / 4 MiB），补齐 `nextEventSeq` 与 `recoveredFromDisk` 元数据。
+- 优化原生 ANSI TUI `relative: true` 差异渲染以跳过未变化前缀，减少无谓重绘。
+- 修复容器 ExecHost `probe()` 静态硬编码能力的问题，改为在目标镜像内实际探测 `rg` 与 `node`；移除 Worktree 状态检查中的 `--ignore-submodules=all`。
+- 对抗式评审增加 `coverageComplete` 与 `unconfirmed` 决议状态，在 diff 截断时禁止判定 `converged: true`，显式 `--diff-file` 基线固定时终止自动修复。
+- ACP 服务端补齐 v1 `agentCapabilities.loadSession`、`promptCapabilities`、`cwd` 参数、历史 `session/update` 回放（含 `sessionUpdate` 鉴别字段）及 `session/request_permission` 标准 `toolCall`/`options` 映射。
+- 新增 21 表 SQLite 资产盘点与去重保护清理守护（`core/src/host/storage-db-gc.ts`），保持 schema v6 不变并保护未过期 `durable_submissions`、未知结果、墓碑与 `harness_eval_*` 审计记录。
+
+### English
+
+**Added**
+
+- Bundled the default Web UI (`web/index.html` and `web/assets/`) into the CLI package via `scripts/pack-release.js` with `scripts/check-pack.js` validation; `ligule web` now resolves `../web` first before falling back to the workspace dist directory.
+- Added `--kind cron|webhook` support to `ligule schedule add`, keeping workspace trust and Grant checks active for webhook registrations.
+
+**Fixed**
+
+- Fixed Grant scope checks to resolve the primary role model when no explicit selection is set, aligned `memory.list` workspace/`global` scoping with the `memory` tool, and wired live config getters so `runtime.reload` updates memory injection and the `memory` tool on existing sessions.
+- Filtered hidden nested tool payloads out of `flatten()` during compaction and projected persisted `run_code` images at the top level as `image_result` while preserving `callsSummary`.
+- Separated Daemon multi-workspace routing from registration order, bounded `session.attach` pages to 500 frames / 4 MiB, and exposed `nextEventSeq` and `recoveredFromDisk`.
+- Skipped unchanged prefixes in native ANSI TUI `relative: true` diff rendering to avoid redundant redraws.
+- Replaced hardcoded container ExecHost `probe()` capabilities with real `rg`/`node` probes inside the target image, and removed `--ignore-submodules=all` from Worktree checks.
+- Added `coverageComplete` and `unconfirmed` finding resolution to adversarial review, preventing `converged: true` when diffs are truncated and stopping auto-fix with `review_diff_baseline_fixed` on explicit `--diff-file` runs.
+- Aligned ACP server contracts with v1 `agentCapabilities.loadSession`, `promptCapabilities`, `cwd`, history replay via `session/update` (`sessionUpdate` discriminator), and `session/request_permission` `toolCall`/`options` mapping.
+- Added 21-table SQLite asset inspection and dedup-safe cleanup guards (`core/src/host/storage-db-gc.ts`) while keeping schema v6 unchanged and protecting unexpired `durable_submissions`, unknown outcomes, tombstones, and `harness_eval_*` tables.
+
 ## [0.1.10] - 2026-12-29
 
 ### 简体中文
