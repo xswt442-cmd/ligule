@@ -305,7 +305,7 @@ export function createSessionInteractions({
             kind: 'interaction',
             phase: 'awaiting_question',
             sideEffectClass: 'pure',
-            checkpoint: { requestId, questionCount: questions.length },
+            checkpoint: { requestId, kind: 'question', projectRoot, questionCount: questions.length, questions },
           });
           questionTaskId = submitted.taskId;
           parkInteraction({
@@ -316,6 +316,8 @@ export function createSessionInteractions({
               sessionId: id,
               runId: interactionRunId,
               requestId,
+              projectRoot,
+              questions,
               requestedAt: durable.clock.now(),
             },
           });

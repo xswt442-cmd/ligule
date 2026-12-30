@@ -144,4 +144,14 @@ describe('TUI differential line renderer', () => {
     assert.ok(screen.includes('status: ready'));
     assert.ok(!screen.includes('status: idle'));
   });
+
+  it('relative mode skips unchanged suffix when editing a middle line and returns cursor to bottom', () => {
+    const prev = ['header', 'old middle', 'footer 1', 'footer 2'];
+    const next = ['header', 'new middle', 'footer 1', 'footer 2'];
+    const patch = diffLines(prev, next, { relative: true, syncOutput: false, maxVisibleRows: 24 });
+    assert.equal(patch, '\x1b[3F\x1b[2Knew middle\n\x1b[2E');
+    assert.ok(!patch.includes('header'));
+    assert.ok(!patch.includes('footer 1'));
+    assert.ok(!patch.includes('footer 2'));
+  });
 });

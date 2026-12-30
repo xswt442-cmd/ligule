@@ -47,6 +47,11 @@ function createVirtualScreen() {
             const n = Number.parseInt(params || '1', 10) || 1;
             row = Math.max(0, row - n);
             col = 0;
+          } else if (final === 'E') {
+            const n = Number.parseInt(params || '1', 10) || 1;
+            row += n;
+            col = 0;
+            ensureRow(row);
           } else if (final === 'H' || final === 'f') {
             const [rStr, cStr] = params.split(';');
             row = Math.max(0, (Number.parseInt(rStr || '1', 10) || 1) - 1);
@@ -91,12 +96,6 @@ function createVirtualScreen() {
       return lines.slice(Math.max(0, startRow)).join('\n');
     },
   };
-}
-
-function applyTerminalControls(raw: string): string {
-  const screen = createVirtualScreen();
-  screen.apply(raw);
-  return screen.sliceFrom(0);
 }
 
 const SYNC_BEGIN = '\x1B[?2026h';
@@ -165,5 +164,45 @@ export function completeFrame(value: string): string {
   if (value.includes(SYNC_BEGIN)) {
     return '';
   }
-  return applyTerminalControls(value);
+  // Non-sync output (e.g., TERM=dumb): track static/live boundaries separated by `\r` after `\x1B[J` static commits.
+  const screen = createVirtualScreen();
+  let liveStartRow = 0;
+  let lastStaticStartRow = 0;
+  let staticPhase: 'live_only' | 'just_committed' | 'paired_live' = 'live_only';
+  const staticPattern = /(?:\x1B\[\d+F)?\x1B\[J/g;
+  let cursor = 0;
+  while (cursor < value.length) {
+    staticPattern.lastIndex = cursor;
+    const match = staticPattern.exec(value);
+    if (!match) {
+      const rest = value.slice(cursor);
+      screen.apply(rest);
+      if (/\x1B\[\d+F/.test(rest)) {
+        if (staticPhase === 'just_committed') staticPhase = 'paired_live';
+        else if (staticPhase === 'paired_live') staticPhase = 'live_only';
+      }
+      break;
+    }
+    if (match.index > cursor) {
+      const before = value.slice(cursor, match.index);
+      screen.apply(before);
+      if (/\x1B\[\d+F/.test(before)) {
+        if (staticPhase === 'just_committed') staticPhase = 'paired_live';
+        else if (staticPhase === 'paired_live') staticPhase = 'live_only';
+      }
+    }
+    screen.apply(match[0]);
+    const afterErase = match.index + match[0].length;
+    const sep = value.indexOf('\r', afterErase);
+    if (sep >= 0) {
+      lastStaticStartRow = screen.getRow();
+      screen.apply(value.slice(afterErase, sep));
+      liveStartRow = screen.getRow();
+      staticPhase = 'just_committed';
+      cursor = sep + 1;
+    } else {
+      cursor = afterErase;
+    }
+  }
+  return screen.sliceFrom(staticPhase === 'live_only' ? liveStartRow : lastStaticStartRow);
 }

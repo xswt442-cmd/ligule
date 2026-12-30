@@ -234,7 +234,7 @@ export function createTerminalRenderer(options: TerminalRendererOptions): Termin
         const liveBody = next.map((line) => `\x1b[2K${line}\n`).join('');
         patch = syncOutput
           ? `${SYNC_OUTPUT_BEGIN}${erasePrev}${staticBody}${SYNC_OUTPUT_END}${SYNC_OUTPUT_BEGIN}${liveBody}${SYNC_OUTPUT_END}`
-          : `${erasePrev}${staticBody}${liveBody}`;
+          : `${erasePrev}${staticBody}\r${liveBody}`;
       } else {
         if (staticLines !== undefined && staticLines.length > 0) {
           stdout.write(`${staticLines.join('\n')}\n`);

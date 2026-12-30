@@ -953,6 +953,13 @@ export function App({ transport }: { transport: Transport }) {
         settleInteraction(kind, owner, requestId);
         return;
       }
+      if (message.notify === 'provisional.output') {
+        const provisional = (message as { provisionalOutput?: unknown }).provisionalOutput;
+        if (owner !== '' && provisional !== undefined && provisional !== null) {
+          applyProvisionalOutput(owner, provisional, lastCursorOf(owner), liveGenerationOf(owner));
+        }
+        return;
+      }
       if (message.notify === 'delta') {
         const event = message.event as { type?: string; text?: string } | undefined;
         const cursor = typeof message.cursor === 'number' ? message.cursor : undefined;

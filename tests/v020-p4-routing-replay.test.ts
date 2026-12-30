@@ -176,3 +176,66 @@ test('F3 & S6: direct Host session.attach bounds oversized single event and repo
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('R07: replay buffer separates hasMore from evicted truncated across 101 in-memory events', async () => {
+  const { createSessionReplayBuffer } = await import('../core/dist/daemon/replay.js');
+  const buf = createSessionReplayBuffer({ maxEntriesPerSession: 512 });
+  for (let i = 0; i < 101; i += 1) {
+    buf.append('s-101', 'event', { seq: i, text: `msg-${i}` });
+  }
+  const p1 = buf.replay('s-101', 0, 100);
+  assert.equal(p1.frames.length, 100);
+  assert.equal(p1.latestCursor, 101);
+  assert.equal(p1.truncated, false);
+  assert.equal(p1.hasMore, true);
+  assert.equal(p1.nextCursor, 100);
+
+  const p2 = buf.replay('s-101', p1.nextCursor, 100);
+  assert.equal(p2.frames.length, 1);
+  assert.equal(p2.frames[0]?.cursor, 101);
+  assert.equal(p2.truncated, false);
+  assert.equal(p2.hasMore, false);
+});
+
+test('R07: dual-workspace Daemon rejects conflicting projectRoot and ambiguous multi-workspace client', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p10-r07-'));
+  const home = join(root, 'home');
+  const wsA = join(root, 'wsA');
+  const wsB = join(root, 'wsB');
+  await mkdir(home, { recursive: true });
+  await mkdir(wsA, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  const prevHome = process.env.LIGULE_HOME;
+  process.env.LIGULE_HOME = home;
+
+  const daemon = await createDaemonServer({ idleExitMs: 60_000 });
+  const desc = await daemon.start();
+  const c1 = await connectDaemonClient(desc, 'tui', { token: desc.token });
+  try {
+    await c1.request('workspace.register', { workspace: wsA });
+    await c1.request('workspace.register', { workspace: wsB });
+    const created = await c1.request<{ sessionId: string }>('session.create', { projectRoot: wsB });
+
+    // Conflicting explicit projectRoot (wsA) for session owned by wsB must fail with workspace_mismatch
+    await assert.rejects(
+      c1.request('session.read', { projectRoot: wsA, sessionId: created.sessionId }),
+      (err: unknown) => (err as { code?: string }).code === 'workspace_mismatch',
+    );
+    await assert.rejects(
+      c1.request('session.replay', { projectRoot: wsA, sessionId: created.sessionId, afterCursor: 0 }),
+      (err: unknown) => (err as { code?: string }).code === 'workspace_mismatch',
+    );
+
+    // Ambiguous request with no projectRoot and no session owner on multi-workspace client must fail with workspace_ambiguous
+    await assert.rejects(
+      c1.request('storage.inspect', {}),
+      (err: unknown) => (err as { code?: string }).code === 'workspace_ambiguous',
+    );
+  } finally {
+    c1.close();
+    await daemon.stop();
+    if (prevHome === undefined) delete process.env.LIGULE_HOME;
+    else process.env.LIGULE_HOME = prevHome;
+    await rm(root, { recursive: true, force: true });
+  }
+});

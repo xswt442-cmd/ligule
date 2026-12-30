@@ -177,35 +177,49 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                 readonly provisionalOutput?: unknown;
               };
               dispatchAttachPage(initial);
-              // Drain remaining replay pages when truncated.
-              let pagesRemaining = 16;
+              // Drain remaining replay pages when truncated/hasMore.
+              let pagesRemaining = 512;
               let lastCursor = Array.isArray(initial.frames) && initial.frames.length > 0
                 ? initial.frames[initial.frames.length - 1]!.cursor
                 : cursor.cursor;
               let lastEventSeq = typeof initial.nextEventSeq === 'number' ? initial.nextEventSeq : undefined;
               const requestNextPage = (truncated: boolean | undefined): void => {
-                if (truncated !== true || pagesRemaining <= 0 || closed || socket !== ws) return;
+                if (truncated !== true || closed || socket !== ws) return;
+                if (pagesRemaining <= 0) {
+                  emitFault('ws_replay_incomplete');
+                  return;
+                }
                 pagesRemaining -= 1;
                 const replayId = `ws-replay-${nextId++}`;
                 const replayTimer = setTimeout(() => {
                   pending.delete(replayId);
+                  emitFault('ws_replay_incomplete');
                 }, 15_000);
                 replayTimer.unref?.();
                 pending.set(replayId, {
                   timer: replayTimer,
                   reject: () => { emitFault('ws_replay_failed'); },
                   resolve: (nextResult) => {
-                    if (nextResult === null || typeof nextResult !== 'object') return;
-                    const page = nextResult as typeof initial;
+                    if (nextResult === null || typeof nextResult !== 'object') {
+                      emitFault('ws_replay_incomplete');
+                      return;
+                    }
+                    const page = nextResult as typeof initial & { readonly hasMore?: boolean };
                     const nextFrames = Array.isArray(page.frames) ? page.frames : [];
-                    if (nextFrames.length === 0) return;
+                    if (nextFrames.length === 0) {
+                      emitFault('ws_replay_incomplete');
+                      return;
+                    }
                     dispatchAttachPage(page);
                     const advancedCursor = nextFrames[nextFrames.length - 1]!.cursor;
                     const advancedSeq = typeof page.nextEventSeq === 'number' ? page.nextEventSeq : lastEventSeq;
-                    if (advancedCursor <= lastCursor && (advancedSeq === undefined || advancedSeq === lastEventSeq)) return;
+                    if (advancedCursor <= lastCursor && (advancedSeq === undefined || advancedSeq === lastEventSeq)) {
+                      emitFault('ws_replay_incomplete');
+                      return;
+                    }
                     lastCursor = Math.max(lastCursor, advancedCursor);
                     lastEventSeq = advancedSeq;
-                    requestNextPage(page.truncated);
+                    requestNextPage(page.hasMore === true || page.truncated === true);
                   },
                 });
                 ws.send(JSON.stringify({

@@ -308,6 +308,63 @@ function resolveEffectiveRoleModelSelection(
   return roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined);
 }
 
+function pageSessionEvents(
+  events: readonly SessionEvent[],
+  options: { readonly afterCursor: number; readonly afterEventSeq: number | undefined; readonly limit: number; readonly maxBytes: number },
+): {
+  readonly frames: { cursor: number; kind: string; payload: Record<string, unknown> }[];
+  readonly truncated: boolean;
+  readonly nextEventSeq: number | null;
+  readonly latestCursor: number;
+} {
+  const frames: { cursor: number; kind: string; payload: Record<string, unknown> }[] = [];
+  let usedBytes = 0;
+  let truncated = false;
+  for (let idx = 0; idx < events.length; idx += 1) {
+    const event = events[idx]!;
+    const cursor = typeof event.seq === 'number' ? event.seq + 1 : idx + 1;
+    const evSeq = typeof event.seq === 'number' ? event.seq : cursor - 1;
+    const include = options.afterEventSeq !== undefined ? evSeq > options.afterEventSeq : cursor > options.afterCursor;
+    if (!include) continue;
+    if (frames.length >= options.limit) {
+      truncated = true;
+      break;
+    }
+    const frame = {
+      cursor,
+      kind: 'event',
+      payload: event as unknown as Record<string, unknown>,
+    };
+    const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8') + 1;
+    if (frames.length > 0 && usedBytes + bytes > options.maxBytes) {
+      truncated = true;
+      break;
+    }
+    if (bytes > options.maxBytes) {
+      frames.push({
+        cursor,
+        kind: 'event',
+        payload: {
+          seq: evSeq,
+          kind: event.kind,
+          contentTruncated: true,
+          truncated: true,
+          truncatedBytes: bytes,
+        },
+      });
+      truncated = idx < events.length - 1;
+      break;
+    }
+    frames.push(frame);
+    usedBytes += bytes;
+  }
+  const nextEventSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
+    ? (frames[frames.length - 1]!.payload.seq as number)
+    : (options.afterEventSeq ?? null);
+  const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(options.afterCursor, events.length);
+  return { frames, truncated, nextEventSeq, latestCursor };
+}
+
 function assertGrantSessionScope(grant: DelegationGrant, state: HostSessionState, role: ModelRole = 'primary'): void {
   const mode = state.mode.file?.name;
   if (mode !== undefined) assertDelegationMode(grant, mode);
@@ -4603,7 +4660,7 @@ export function createHost({
         }
         case 'session.attach': {
           const DEFAULT_ATTACH_LIMIT = 500;
-          const MAX_ATTACH_BYTES = 4 * 1024 * 1024;
+          const MAX_PAGE_BYTES = 4 * 1024 * 1024;
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
           const sessionState = sessions.get(sid);
@@ -4622,50 +4679,8 @@ export function createHost({
           const limit = typeof message.params.limit === 'number' && message.params.limit > 0
             ? Math.min(message.params.limit, DEFAULT_ATTACH_LIMIT)
             : DEFAULT_ATTACH_LIMIT;
-          const frames: { cursor: number; kind: string; payload: Record<string, unknown> }[] = [];
-          let usedBytes = 0;
-          let truncated = false;
-          for (let idx = 0; idx < events.length; idx += 1) {
-            const event = events[idx]!;
-            const cursor = typeof event.seq === 'number' ? event.seq + 1 : idx + 1;
-            const evSeq = typeof event.seq === 'number' ? event.seq : cursor - 1;
-            const include = afterEventSeq !== undefined ? evSeq > afterEventSeq : cursor > afterCursor;
-            if (!include) continue;
-            if (frames.length >= limit) {
-              truncated = true;
-              break;
-            }
-            const frame = {
-              cursor,
-              kind: 'event',
-              payload: event as unknown as Record<string, unknown>,
-            };
-            const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8') + 1;
-            if (frames.length > 0 && usedBytes + bytes > MAX_ATTACH_BYTES) {
-              truncated = true;
-              break;
-            }
-            if (bytes > MAX_ATTACH_BYTES) {
-              frames.push({
-                cursor,
-                kind: 'event',
-                payload: {
-                  seq: evSeq,
-                  kind: event.kind,
-                  truncated: true,
-                  truncatedBytes: bytes,
-                },
-              });
-              truncated = idx < events.length - 1;
-              break;
-            }
-            frames.push(frame);
-            usedBytes += bytes;
-          }
-          const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
-            ? (frames[frames.length - 1]!.payload.seq as number)
-            : (afterEventSeq ?? null);
-          const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
+          const paged = pageSessionEvents(events, { afterCursor, afterEventSeq, limit, maxBytes: MAX_PAGE_BYTES });
+          const { frames, truncated, nextEventSeq: lastSeq, latestCursor } = paged;
           const pendingInteractions = durable === undefined
             ? []
             : durable.store.listByStatus(['waiting_signal'])
@@ -4689,6 +4704,7 @@ export function createHost({
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
             truncated,
+            hasMore: truncated,
             nextEventSeq: lastSeq,
             activeRunId: sessionState?.activeRunId ?? null,
             pendingInteractions,
@@ -4698,10 +4714,14 @@ export function createHost({
           };
         }
         case 'session.replay': {
+          const DEFAULT_REPLAY_LIMIT = 100;
+          const MAX_PAGE_BYTES = 4 * 1024 * 1024;
           const sid = requiredString(message.params.sessionId, 'sessionId');
           const afterCursor = typeof message.params.afterCursor === 'number' ? message.params.afterCursor : 0;
           const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
-          const limit = typeof message.params.limit === 'number' && message.params.limit > 0 ? message.params.limit : 100;
+          const limit = typeof message.params.limit === 'number' && message.params.limit > 0
+            ? Math.min(message.params.limit, 500)
+            : DEFAULT_REPLAY_LIMIT;
           const sessionState = sessions.get(sid);
           const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
           const recordPath = recordPathOf(sid, env);
@@ -4714,24 +4734,8 @@ export function createHost({
               throw error;
             }
           }
-          const allAfter = events
-            .map((event, idx) => ({
-              cursor: typeof event.seq === 'number' ? event.seq + 1 : idx + 1,
-              kind: 'event',
-              payload: event as unknown as Record<string, unknown>,
-            }))
-            .filter((frame) => {
-              if (afterEventSeq !== undefined) {
-                const evSeq = typeof frame.payload.seq === 'number' ? frame.payload.seq : frame.cursor - 1;
-                return evSeq > afterEventSeq;
-              }
-              return frame.cursor > afterCursor;
-            });
-          const frames = allAfter.slice(0, limit);
-          const lastSeq = frames.length > 0 && typeof frames[frames.length - 1]!.payload.seq === 'number'
-            ? (frames[frames.length - 1]!.payload.seq as number)
-            : (afterEventSeq ?? null);
-          const latestCursor = frames.length > 0 ? frames[frames.length - 1]!.cursor : Math.max(afterCursor, events.length);
+          const paged = pageSessionEvents(events, { afterCursor, afterEventSeq, limit, maxBytes: MAX_PAGE_BYTES });
+          const { frames, truncated, nextEventSeq: lastSeq, latestCursor } = paged;
           let persistedCursor: number | undefined;
           if (sqlite !== undefined) {
             const row = sqlite.prepare('SELECT next_cursor FROM session_cursors WHERE session_id = ?;').get(sid) as { next_cursor?: number } | undefined;
@@ -4741,7 +4745,8 @@ export function createHost({
             sessionId: sid,
             latestCursor: Math.max(latestCursor, persistedCursor ?? 0),
             frames,
-            truncated: allAfter.length > frames.length,
+            truncated,
+            hasMore: truncated,
             nextEventSeq: lastSeq,
             ...(persistedCursor === undefined ? {} : { persistedCursor }),
           };

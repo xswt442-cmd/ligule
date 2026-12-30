@@ -21,7 +21,11 @@ export interface SessionReplaySnapshot {
   readonly sessionId: string;
   readonly latestCursor: number;
   readonly frames: readonly ReplayedSessionFrame[];
+  /** True only when history older than `afterCursor` was evicted from memory and requires disk fallback. */
   readonly truncated: boolean;
+  /** True when more matching in-memory frames remain beyond `limit`. */
+  readonly hasMore: boolean;
+  readonly nextCursor: number;
 }
 
 export interface SessionReplayBuffer {
@@ -97,12 +101,18 @@ export function createSessionReplayBuffer(options: SessionReplayBufferOptions = 
       const list = buffers.get(sessionId) ?? [];
       const earliest = list.length > 0 ? list[0].cursor : latestCursor + 1;
       const truncated = list.length > 0 ? afterCursor + 1 < earliest : latestCursor > afterCursor;
-      const matching = list.filter((frame) => frame.cursor > afterCursor).slice(0, Math.max(1, limit));
+      const allMatching = list.filter((frame) => frame.cursor > afterCursor);
+      const pageLimit = Math.max(1, limit);
+      const matching = allMatching.slice(0, pageLimit);
+      const hasMore = allMatching.length > matching.length;
+      const nextCursor = matching.length > 0 ? matching[matching.length - 1]!.cursor : afterCursor;
       return {
         sessionId,
         latestCursor,
         frames: matching,
         truncated,
+        hasMore,
+        nextCursor,
       };
     },
 

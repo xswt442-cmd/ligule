@@ -29,6 +29,8 @@ export interface DurableInteractionMetadata {
   readonly tool?: string;
   readonly summary?: Record<string, unknown>;
   readonly grantCeiling?: string;
+  readonly projectRoot?: string;
+  readonly questions?: readonly unknown[];
   readonly requestedAt: number;
 }
 

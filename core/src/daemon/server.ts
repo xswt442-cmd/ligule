@@ -678,17 +678,30 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   };
 
   const findHostForSession = (sessionId: string, projectRoot?: string): ManagedWorkspace | undefined => {
-    if (projectRoot !== undefined && projectRoot !== '') {
+    const hasExplicitRoot = projectRoot !== undefined && projectRoot !== '';
+    const indexed = sessionBridge.getIndexedSession(sessionId);
+    const hasIndexedRoot = indexed !== undefined && indexed.projectRoot !== '';
+    if (hasExplicitRoot && hasIndexedRoot && workspaceIdentity(projectRoot) !== workspaceIdentity(indexed.projectRoot)) {
+      throw new KernelError('workspace_mismatch', {
+        detail: `session ${sessionId} belongs to a different workspace`,
+      });
+    }
+    if (hasExplicitRoot) {
       const byRoot = managedWorkspaces.get(workspaceIdentity(projectRoot));
       if (byRoot?.host !== undefined) return byRoot;
     }
-    const indexed = sessionBridge.getIndexedSession(sessionId);
-    if (indexed !== undefined && indexed.projectRoot !== '') {
+    if (hasIndexedRoot) {
       const byIndexed = managedWorkspaces.get(workspaceIdentity(indexed.projectRoot));
       if (byIndexed?.host !== undefined) return byIndexed;
     }
-    for (const ws of managedWorkspaces.values()) {
-      if (ws.host !== undefined) return ws;
+    if (managedWorkspaces.size === 1) {
+      const only = managedWorkspaces.values().next().value;
+      if (only?.host !== undefined) return only;
+    }
+    if (managedWorkspaces.size > 1) {
+      throw new KernelError('workspace_ambiguous', {
+        detail: `projectRoot is required when multiple workspaces are open for session ${sessionId}`,
+      });
     }
     return undefined;
   };
@@ -936,7 +949,8 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             : [];
           const useHostFallback = needsDiskFallback && hostFrames.length > 0;
           const packed = fitReplayFramesToByteBudget(useHostFallback ? hostFrames : memoryReplay.frames);
-          const truncated = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.truncated);
+          const hasMore = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.hasMore);
+          const truncated = hasMore || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.truncated);
           const nextEventSeq = useHostFallback
             ? (lastEventSeqOf(packed.frames) ?? (diskAfterEventSeq ?? null))
             : null;
@@ -956,6 +970,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             latestCursor,
             frames: packed.frames,
             truncated,
+            hasMore,
             recoveredFromDisk: useHostFallback,
             ...(nextEventSeq === null ? {} : { nextEventSeq }),
             activeRunId: hostAttach?.activeRunId ?? null,
@@ -975,6 +990,13 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const explicitAfterEventSeq = typeof params.afterEventSeq === 'number' ? params.afterEventSeq : undefined;
           const limit = typeof params.limit === 'number' ? params.limit : 100;
           const projectRoot = typeof params.projectRoot === 'string' ? params.projectRoot : undefined;
+          if (projectRoot !== undefined && projectRoot !== '') {
+            const indexedOwner = sessionBridge.getIndexedSession(sessionId);
+            if (indexedOwner !== undefined && indexedOwner.projectRoot !== '' && workspaceIdentity(projectRoot) !== workspaceIdentity(indexedOwner.projectRoot)) {
+              replyErr('workspace_mismatch', `session ${sessionId} belongs to a different workspace`);
+              return;
+            }
+          }
           const persistedCursor = sessionBridge.currentCursor(sessionId);
           replayBuffer.seedCursor(sessionId, persistedCursor);
           const memoryReplay = replayBuffer.replay(sessionId, afterCursor, limit);
@@ -1022,10 +1044,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           }
 
           const packedMem = fitReplayFramesToByteBudget(memoryReplay.frames);
+          const memHasMore = packedMem.truncated || memoryReplay.hasMore;
           replyOk({
             ...memoryReplay,
             frames: packedMem.frames,
-            truncated: packedMem.truncated || memoryReplay.truncated,
+            truncated: memHasMore || memoryReplay.truncated,
+            hasMore: memHasMore,
             recoveredFromDisk: false,
             persistedCursor,
           });
@@ -1077,14 +1101,21 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const ownerRoot = indexedSession?.projectRoot && indexedSession.projectRoot !== ''
             ? indexedSession.projectRoot
             : undefined;
+          if (explicitRoot !== undefined && ownerRoot !== undefined && workspaceIdentity(explicitRoot) !== workspaceIdentity(ownerRoot)) {
+            replyErr('workspace_mismatch', `projectRoot conflicts with indexed session owner for ${sidParam}`);
+            return;
+          }
           let targetWs: ManagedWorkspace | undefined;
           if (explicitRoot !== undefined) {
             targetWs = await ensureWorkspace(explicitRoot);
           } else if (ownerRoot !== undefined) {
             targetWs = await ensureWorkspace(ownerRoot);
-          } else if (client.registeredWorkspaces.length > 0) {
-            const clientRoot = client.registeredWorkspaces[client.registeredWorkspaces.length - 1]!;
+          } else if (client.registeredWorkspaces.length === 1) {
+            const clientRoot = client.registeredWorkspaces[0]!;
             targetWs = managedWorkspaces.get(workspaceIdentity(clientRoot)) ?? await ensureWorkspace(clientRoot);
+          } else if (client.registeredWorkspaces.length > 1) {
+            replyErr('workspace_ambiguous', `projectRoot is required when multiple workspaces are registered for ${method}`);
+            return;
           } else if (managedWorkspaces.size === 1) {
             targetWs = managedWorkspaces.values().next().value;
           } else if (managedWorkspaces.size > 1) {

@@ -51,14 +51,22 @@ export function diffLines(
         firstDiff = Math.max(0, next.length - options.maxVisibleRows);
       }
     }
+    let lastDiff = next.length - 1;
+    if (!forceFull && prev.length === next.length) {
+      while (lastDiff > firstDiff && prev[lastDiff] === next[lastDiff]) {
+        lastDiff -= 1;
+      }
+    }
     const moveRows = options.maxVisibleRows !== undefined && options.maxVisibleRows > 0
       ? Math.min(prev.length - firstDiff, options.maxVisibleRows)
       : prev.length - firstDiff;
     const moveUp = moveRows > 0 ? `\x1b[${moveRows}F` : '';
-    const body = next.slice(firstDiff).map((line) => `\x1b[2K${line}\n`).join('');
+    const body = next.slice(firstDiff, lastDiff + 1).map((line) => `\x1b[2K${line}\n`).join('');
+    const moveDownRows = !forceFull && prev.length === next.length ? Math.max(0, next.length - 1 - lastDiff) : 0;
+    const moveDown = moveDownRows > 0 ? `\x1b[${moveDownRows}E` : '';
     const writtenRows = next.length - firstDiff;
-    const clearBelow = moveRows > writtenRows ? '\x1b[J' : '';
-    const payload = `${moveUp}${body}${clearBelow}`;
+    const clearBelow = moveDownRows === 0 && moveRows > writtenRows ? '\x1b[J' : '';
+    const payload = `${moveUp}${body}${moveDown}${clearBelow}`;
     return sync ? `${SYNC_OUTPUT_BEGIN}${payload}${SYNC_OUTPUT_END}` : payload;
   }
 
