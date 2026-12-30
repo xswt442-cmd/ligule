@@ -407,8 +407,10 @@ export function exportMarkdown(
       if (record.result?.failed === true) lines.push(`（这一次没做成）${record.result.code === undefined ? '' : ` ${record.result.code}`}`);
       lines.push('', resultBody(record), '');
       if (record.tool === 'run_code') {
-        if (isRecord(record.result?.content) && isRecord(record.result.content.callsSummary)) {
-          const summary = record.result.content.callsSummary;
+        const topSummary = (record.result as { callsSummary?: unknown } | undefined)?.callsSummary;
+        const legacySummary = isRecord(record.result?.content) ? record.result.content.callsSummary : undefined;
+        const summary = isRecord(topSummary) ? topSummary : isRecord(legacySummary) ? legacySummary : undefined;
+        if (summary !== undefined) {
           const totalCalls = typeof summary.totalCalls === 'number' ? summary.totalCalls : 0;
           const durationMs = typeof summary.durationMs === 'number' ? summary.durationMs : 0;
           lines.push(`- 嵌套调用摘要：共 ${totalCalls} 次，耗时 ${durationMs} ms`);

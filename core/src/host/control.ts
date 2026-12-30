@@ -280,9 +280,23 @@ export function createControl(host: Host, projectRoot: string, options: ControlO
         found.phase = typeof message.progress.phase === 'string' ? message.progress.phase : undefined;
         publish(found, 'run.progress', { phase: found.phase ?? null, progress: message.progress });
       } else if (message.notify === 'event' && isPlainRecord(message.event)) {
+        const eventKind = typeof message.event.kind === 'string' ? message.event.kind : 'unknown';
+        const extra: Record<string, unknown> = {};
+        if (eventKind === 'assistant' && Array.isArray(message.event.toolCalls)) {
+          extra.toolCalls = message.event.toolCalls
+            .filter((call): call is Record<string, unknown> => isPlainRecord(call) && typeof call.id === 'string' && typeof call.name === 'string')
+            .map((call) => ({ id: call.id, name: call.name }));
+        } else if (eventKind === 'tool') {
+          if (typeof message.event.callId === 'string') extra.callId = message.event.callId;
+          if (typeof message.event.tool === 'string') extra.tool = message.event.tool;
+          const result = isPlainRecord(message.event.result) ? message.event.result : undefined;
+          if (typeof result?.failed === 'boolean') extra.failed = result.failed;
+          if (typeof result?.code === 'string') extra.code = result.code;
+        }
         publish(found, 'session.event', {
           eventSeq: typeof message.event.seq === 'number' ? message.event.seq : null,
-          eventKind: typeof message.event.kind === 'string' ? message.event.kind : 'unknown',
+          eventKind,
+          ...extra,
         });
       } else if (message.notify === 'delta' && isPlainRecord(message.event)
         && (message.event.type === 'text' || message.event.type === 'reasoning')

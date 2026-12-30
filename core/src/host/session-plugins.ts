@@ -118,7 +118,7 @@ export function assembleSessionPlugins({
     ...(deferredTools !== undefined && (deferThreshold ?? 0) > 0
       ? [createToolSearchPlugin({ kernel, state: deferredTools, session })]
       : []),
-    ...(memoryConfig !== undefined && (typeof memoryConfig === 'function' ? memoryConfig().enabled : memoryConfig.enabled) === true && sqlite !== undefined
+    ...(memoryConfig !== undefined && sqlite !== undefined
       ? [createMemoryPlugin({
           config: memoryConfig,
           sqlite,

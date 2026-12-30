@@ -264,22 +264,50 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           }
         }
       }
-      const sessionUpdate = event.kind === 'delta'
-        ? 'agent_message_chunk'
-        : event.kind === 'tool.started'
-          ? 'tool_call'
-          : event.kind === 'tool.completed' || event.kind === 'tool.failed'
-            ? 'tool_call_update'
-            : 'session_info_update';
-      sendNotification('session/update', {
-        sessionId: event.sessionId,
-        operationId: event.operationId,
-        cursor: event.cursor,
-        at: event.at,
-        update: {
-          sessionUpdate,
-          ...event,
-        },
+      const emitUpdate = (update: Record<string, unknown>) => {
+        sendNotification('session/update', {
+          sessionId: event.sessionId,
+          operationId: event.operationId,
+          cursor: event.cursor,
+          at: event.at,
+          update,
+        });
+      };
+      if (event.kind === 'model.delta') {
+        const text = typeof event.text === 'string' ? event.text : '';
+        emitUpdate({
+          sessionUpdate: event.type === 'reasoning' ? 'agent_thought_chunk' : 'agent_message_chunk',
+          content: { type: 'text', text },
+        });
+        return;
+      }
+      if (event.kind === 'session.event') {
+        if (event.eventKind === 'assistant' && Array.isArray(event.toolCalls)) {
+          for (const call of event.toolCalls) {
+            if (!isRecord(call) || typeof call.id !== 'string') continue;
+            emitUpdate({
+              sessionUpdate: 'tool_call',
+              toolCallId: call.id,
+              title: typeof call.name === 'string' ? call.name : call.id,
+              status: 'in_progress',
+            });
+          }
+          return;
+        }
+        if (event.eventKind === 'tool' && typeof event.callId === 'string') {
+          emitUpdate({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: event.callId,
+            title: typeof event.tool === 'string' ? event.tool : event.callId,
+            status: event.failed === true ? 'failed' : 'completed',
+            ...(typeof event.code === 'string' ? { code: event.code } : {}),
+          });
+          return;
+        }
+      }
+      emitUpdate({
+        sessionUpdate: 'session_info_update',
+        ...event,
       });
     },
     onInteractionRequired(interaction) {
@@ -430,7 +458,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         try {
           const readRes = await host.handle({
             method: 'session.read',
-            params: { projectRoot: project, sessionId },
+            params: { projectRoot: project, sessionId, limit: 200 },
           }, { notify() {}, request: async () => ({ decision: 'unavailable', code: 'acp_replay_readonly' }) }) as { events?: readonly Record<string, unknown>[] };
           if (Array.isArray(readRes?.events)) {
             for (const ev of readRes.events) {
@@ -448,7 +476,8 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
             }
           }
         } catch (replayError) {
-          errorOutput.write(`acp_session_load_replay_failed: ${controlErrorCode(replayError)}\n`);
+          await control.close(sessionId).catch(() => {});
+          throw replayError;
         }
         return opened;
       }

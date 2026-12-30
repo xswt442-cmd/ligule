@@ -56,6 +56,6 @@ export function mountMemoryIndexFragment(
       if (!current.enabled) return '';
       return renderMemoryIndex(db, workspaceIdentity, current);
     },
-    maxBytes: readConfig().maxIndexBytes,
+    maxBytes: 64 * 1024,
   });
 }

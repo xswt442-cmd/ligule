@@ -66,10 +66,25 @@ export function compressibleToSeq(events: SessionEvent[]): number {
   return Number(events.at(-1)?.seq ?? -1);
 }
 
+function collectParentRunCallIds(events: readonly SessionEvent[]): Set<string> {
+  const parentRunCalls = new Set<string>();
+  for (const event of events) {
+    if (event.kind === 'user' && typeof event.run === 'object' && event.run !== null) {
+      const parentage = (event.run as { parentage?: unknown }).parentage;
+      if (typeof parentage === 'object' && parentage !== null) {
+        const callId = (parentage as { callId?: unknown }).callId;
+        if (typeof callId === 'string' && callId !== '') parentRunCalls.add(callId);
+      }
+    }
+  }
+  return parentRunCalls;
+}
+
 // 范围内的调用与结果必须成对：任何一侧落在范围外都会让投影出现悬空的工具消息。
 // 嵌套子调用（如 run_code 内部调用）只要父调用 ID 也在本范围内，允许随完整父调用范围一起压缩；
-// 真正分离父子调用或工具调用与结果的断裂范围仍会被拒绝。
+// 独立子 Run 的工具结果正常参与配对检查。
 function pairingBreaks(events: SessionEvent[], fromSeq: number, toSeq: number): boolean {
+  const parentRunCalls = collectParentRunCallIds(events);
   const calls = new Set<string>();
   const results = new Set<string>();
   for (const event of events) {
@@ -80,7 +95,7 @@ function pairingBreaks(events: SessionEvent[], fromSeq: number, toSeq: number): 
         if (typeof call?.id === 'string' && call.id !== '') calls.add(call.id);
       }
     } else if (event.kind === 'tool') {
-      if (typeof event.parentCallId === 'string' && event.parentCallId !== '') continue;
+      if (typeof event.parentCallId === 'string' && event.parentCallId !== '' && !parentRunCalls.has(event.parentCallId)) continue;
       if (typeof event.callId === 'string' && event.callId !== '') results.add(event.callId);
     }
   }
@@ -316,16 +331,7 @@ export function compressibleRange(events: SessionEvent[], blocks: CompactionBloc
 // 嵌套子调用正文（非独立子 Run）不得重新进入摘要上下文，与 projectModelView 保持同一可见性规则。
 export function flatten(events: SessionEvent[]): string {
   const acceptedInputs = acceptedRunInputText(events);
-  const parentRunCalls = new Set<string>();
-  for (const event of events) {
-    if (event.kind === 'user' && typeof event.run === 'object' && event.run !== null) {
-      const parentage = (event.run as { parentage?: unknown }).parentage;
-      if (typeof parentage === 'object' && parentage !== null) {
-        const callId = (parentage as { callId?: unknown }).callId;
-        if (typeof callId === 'string' && callId !== '') parentRunCalls.add(callId);
-      }
-    }
-  }
+  const parentRunCalls = collectParentRunCallIds(events);
   const lines: string[] = [];
   for (const event of events) {
     if (event.kind === 'user') lines.push(`user: ${String(event.text ?? '')}`);

@@ -168,7 +168,13 @@ test('ACP server handles initialize, session lifecycle, prompt streaming, cancel
     assert.equal(prompted.response.error, undefined);
     assert.equal(prompted.response.result?.state, 'done');
     assert.equal(prompted.response.result?.stopReason, 'end_turn');
-    assert.ok(prompted.notifications.some((n) => n.method === 'session/update'));
+    const textChunk = prompted.notifications.find((n) => {
+      if (n.method !== 'session/update') return false;
+      const update = n.params?.update as Record<string, unknown> | undefined;
+      const content = update?.content as Record<string, unknown> | undefined;
+      return update?.sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && typeof content?.text === 'string' && content.text.length > 0;
+    });
+    assert.ok(textChunk, 'expected real agent_message_chunk with text content from Control model.delta');
 
     // 4. session/list
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/list', params: { projectRoot: root } })}\n`);

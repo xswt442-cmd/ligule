@@ -450,14 +450,16 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
       }
       const capCheck = await runDockerCommand(
         dockerExe,
-        ['run', '--rm', '--network=none', '--entrypoint', 'sh', config.image, '-c', 'command -v rg >/dev/null 2>&1 && echo has_rg || true; command -v node >/dev/null 2>&1 && echo has_node || true'],
+        ['run', '--rm', '--network=none', '--entrypoint', 'sh', config.image, '-c', 'command -v rg >/dev/null 2>&1 && echo has_rg || true'],
         signal,
       );
-      const detected: string[] = ['fs', 'exec', 'copy'];
-      if (capCheck.exitCode === 0) {
-        if (capCheck.stdout.includes('has_rg')) detected.push('ripgrep');
-        if (capCheck.stdout.includes('has_node')) detected.push('lsp');
+      if (capCheck.exitCode !== 0) {
+        throw new KernelError('exec_host_container_probe_failed', {
+          detail: capCheck.stderr.trim() || `container capability probe failed with exit code ${capCheck.exitCode}`,
+        });
       }
+      const detected: string[] = ['fs', 'exec', 'copy'];
+      if (capCheck.stdout.includes('has_rg')) detected.push('ripgrep');
       return Object.freeze({
         protocol: EXEC_HOST_PROTOCOL_VERSION,
         capabilities: Object.freeze(detected as ExecHostAuthResponse['capabilities'][number][]),
