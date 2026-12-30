@@ -954,7 +954,7 @@ export function App({ transport }: { transport: Transport }) {
         return;
       }
       if (message.notify === 'provisional.output') {
-        const provisional = (message as { provisionalOutput?: unknown }).provisionalOutput;
+        const provisional = (message as { provisionalOutput?: Parameters<typeof applyProvisionalOutput>[1] }).provisionalOutput;
         if (owner !== '' && provisional !== undefined && provisional !== null) {
           applyProvisionalOutput(owner, provisional, lastCursorOf(owner), liveGenerationOf(owner));
         }
