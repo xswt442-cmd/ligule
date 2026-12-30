@@ -14,6 +14,8 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 - 随共享 Core 修复 Daemon 多工作区路由归属、`session.attach` 分页上限与 Grant 角色模型校验。
 - 随共享 Core 修复压缩隐藏载荷过滤、`run_code` 图像顶层投影与 `runtime.reload` 记忆热更新。
 - 随共享 Core 改进容器能力探测与 Worktree 子模块脏状态检测，补齐对抗式评审截断保护、ACP v1 字段对齐及 SQLite 资产盘点清理守护。
+- 随共享 Core 修复工作区级 SQLite 清理隔离与终态白名单、`session.replay` 字节上限与 `hasMore` 区分、Daemon 多工作区冲突/歧义校验及问题检查点持久化。
+- 前端消费重连时的 `provisional.output`，并将 WebSocket 回放分页上限提高至 512 且在未追平时发出 `ws_replay_incomplete`。
 
 ### English
 
@@ -21,6 +23,8 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 
 - Registered restored `pendingInteractions` and request frames in `pendingDaemonInteractions` inside Desktop Electron Host, and updated the frontend WebSocket transport to normalize disk-recovered frames, drain `truncated` replay pages, and emit `provisional.output`.
 - Inherited shared Core fixes for Daemon multi-workspace routing and bounded `session.attach` paging, Grant role model checks, hidden nested payload filtering during compaction, top-level `run_code` image projection, live `runtime.reload` memory updates, container capability probing, Worktree dirty submodule detection, truncated adversarial review guards, ACP v1 contract alignment, and SQLite asset inspection/cleanup guards.
+- Inherited shared Core fixes for strict workspace-scoped SQLite cleanup and settled-status whitelists, 4 MiB bounded `session.replay` paging with `hasMore` separation, strict multi-workspace conflict/ambiguity rejection, and persisted `questions`/`projectRoot` checkpoints.
+- Handled reconnected `provisional.output` notifications in the frontend UI, raised WebSocket replay drain limit to 512 pages, and emitted `ws_replay_incomplete` on stalled or truncated recovery.
 
 ## [0.1.10] - 2026-12-29
 

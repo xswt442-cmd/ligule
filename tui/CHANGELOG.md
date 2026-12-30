@@ -23,6 +23,11 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 - 对抗式评审增加 `coverageComplete` 与 `unconfirmed` 决议状态，在 diff 截断时禁止判定 `converged: true`，显式 `--diff-file` 基线固定时终止自动修复。
 - ACP 服务端补齐 v1 `agentCapabilities.loadSession`、`promptCapabilities`、`cwd` 参数、历史 `session/update` 回放（含 `sessionUpdate` 鉴别字段）及 `session/request_permission` 标准 `toolCall`/`options` 映射。
 - 新增 21 表 SQLite 资产盘点与去重保护清理守护（`core/src/host/storage-db-gc.ts`），保持 schema v6 不变并保护未过期 `durable_submissions`、未知结果、墓碑与 `harness_eval_*` 审计记录。
+- 严格隔离工作区级 SQLite 清理范围与全局 IM 表，在事务内复核归属与终态白名单（`aborted`/`succeeded`/`dispatched`），并接入 `ligule storage inspect`/`cleanup`。
+- 统一 Grant 与角色模型的有效选择解析，在写操作前停止显式 `--diff-file` 的自动修复并记录 `autoFixStoppedReason`。
+- 为 `session.replay` 复用 4 MiB 分页预算并区分内存 `hasMore` 与淘汰 `truncated`，加强 Daemon 多工作区冲突/歧义校验。
+- 优化原生 ANSI TUI `relative` 模式下中间行编辑的后缀跳过，修复 `TERM=dumb` 下静态与动态帧边界解析。
+- 修正 ACP 服务端对真实 `Control` 事件（`model.delta`/`session.event`）的映射与 `session/load` 失败释放锁，修正容器 `probe()` 失败报错。
 
 ### English
 
@@ -41,6 +46,11 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 - Added `coverageComplete` and `unconfirmed` finding resolution to adversarial review, preventing `converged: true` when diffs are truncated and stopping auto-fix with `review_diff_baseline_fixed` on explicit `--diff-file` runs.
 - Aligned ACP server contracts with v1 `agentCapabilities.loadSession`, `promptCapabilities`, `cwd`, history replay via `session/update` (`sessionUpdate` discriminator), and `session/request_permission` `toolCall`/`options` mapping.
 - Added 21-table SQLite asset inspection and dedup-safe cleanup guards (`core/src/host/storage-db-gc.ts`) while keeping schema v6 unchanged and protecting unexpired `durable_submissions`, unknown outcomes, tombstones, and `harness_eval_*` tables.
+- Enforced strict workspace isolation and terminal/settled whitelists (`aborted`/`succeeded`/`dispatched`) during SQLite cleanup preview and transactional apply, excluded global IM tables from workspace cleanup by default, and wired read-only/writable SQLite into `ligule storage inspect`/`cleanup`.
+- Unified Grant and role model effective selection resolution, and halted explicit `--diff-file` auto-fix before invoking any write run with `autoFixStoppedReason: 'review_diff_baseline_fixed'`.
+- Shared the 4 MiB byte-budget pager across `session.attach` and `session.replay`, separated replay `hasMore` from evicted `truncated`, and rejected conflicting/ambiguous multi-workspace Daemon requests.
+- Added suffix-skipping optimization for middle-line edits in native ANSI TUI `relative` mode and deterministic static/live boundary handling under `TERM=dumb`.
+- Mapped ACP `session/update` notifications from actual `Control` `model.delta`/`session.event` payloads, bounded `session/load` history replay with lock release on error, and failed closed in container `probe()` without inferring `lsp` from `node`.
 
 ## [0.1.10] - 2026-12-29
 

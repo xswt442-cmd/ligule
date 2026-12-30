@@ -116,6 +116,7 @@ interface RuntimeChoice extends PanelChoice {
 
 interface AskState {
   readonly id: string;
+  readonly sessionId?: string;
   readonly tool: string;
   readonly detail: string;
   readonly change: string;
@@ -200,6 +201,7 @@ function requestFailure(error: unknown, fallback: string): { readonly code: stri
 
 export interface QuestionState {
   readonly id: string;
+  readonly sessionId?: string;
   readonly questions: readonly AskQuestion[];
   readonly at: number;
   readonly picked: Readonly<Record<string, { readonly raw: string; readonly answer: AskAnswer | null }>>;
@@ -265,6 +267,9 @@ export function toTuiAsk(id: string, raw: unknown, locale: Locale, external = fa
       : '';
   return {
     id: normalized.id,
+    ...(typeof (raw as { sessionId?: unknown } | null)?.sessionId === 'string'
+      ? { sessionId: (raw as { sessionId: string }).sessionId }
+      : {}),
     tool: normalized.tool,
     detail: normalized.target === '' ? JSON.stringify(normalized.args) : normalized.target,
     change: changeSummary(normalized.tool, normalized.args, locale),
@@ -630,7 +635,7 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
         setSessionPicker(null);
         setSearch(null);
         setExpanded(false);
-        setQuery({ id: message.id, questions: asked.questions, at: 0, picked: {} });
+        setQuery({ id: message.id, sessionId: asked.sessionId, questions: asked.questions, at: 0, picked: {} });
         return;
       }
       if (message.method === VIEW_REQUEST_METHOD) {
@@ -1346,8 +1351,8 @@ export function App({ client, sessionId: firstSessionId, info = {}, interactive 
           setExternalModel(observingExternal ? externalModelFrom(read.events) : null);
           setRunning(false);
           setStatus(picked.id === owner ? status : null);
-          setAsk(null);
-          setQuery(null);
+          setAsk((current) => current?.sessionId === picked.id ? current : null);
+          setQuery((current) => current?.sessionId === picked.id ? current : null);
           setSessionPicker(null);
           restoreTranscript(read.events);
           setDetail(null);

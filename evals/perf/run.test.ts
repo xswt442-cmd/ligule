@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { diffMcpToolNames } from './scenarios/mcp-lifecycle.ts';
 
 const repository = fileURLToPath(new URL('../..', import.meta.url));
 const runner = join(repository, 'evals', 'perf', 'run.ts');
@@ -46,4 +47,22 @@ test('performance runner refuses to overwrite an explicit output directory', asy
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('mcp-lifecycle tool name check detects both missing and unexpected tools', () => {
+  const full = [
+    'ligule_execution_cancel', 'ligule_execution_logs', 'ligule_execution_status', 'ligule_execution_wait',
+    'ligule_interaction_reply', 'ligule_preset_list', 'ligule_preset_preview', 'ligule_run',
+    'ligule_run_await', 'ligule_run_cancel', 'ligule_run_get', 'ligule_run_start',
+    'ligule_run_status', 'ligule_session_close', 'ligule_session_configure', 'ligule_session_create',
+    'ligule_session_list', 'ligule_session_open', 'ligule_session_read', 'ligule_session_send',
+    'ligule_subrun_cancel', 'ligule_subrun_list', 'ligule_subrun_message', 'ligule_subrun_start',
+    'ligule_subrun_status', 'ligule_subrun_wait', 'ligule_tool_result', 'ligule_usage_get',
+  ];
+  assert.deepEqual(diffMcpToolNames(full), { missing: [], unexpected: [] });
+  const missingOne = full.filter((name) => name !== 'ligule_run');
+  assert.deepEqual(diffMcpToolNames([...missingOne, 'ligule_extra_tool']), {
+    missing: ['ligule_run'],
+    unexpected: ['ligule_extra_tool'],
+  });
 });

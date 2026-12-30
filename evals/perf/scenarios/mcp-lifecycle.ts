@@ -9,7 +9,44 @@ import type { Scenario, ScenarioResult, Sample } from '../lib.ts';
 import { MOCK_CREDENTIAL, startMockMessagesProvider } from '../provider.ts';
 
 const repository = fileURLToPath(new URL('../../..', import.meta.url));
-const EXPECTED_TOOLS = 15;
+const EXPECTED_TOOL_NAMES = [
+  'ligule_execution_cancel',
+  'ligule_execution_logs',
+  'ligule_execution_status',
+  'ligule_execution_wait',
+  'ligule_interaction_reply',
+  'ligule_preset_list',
+  'ligule_preset_preview',
+  'ligule_run',
+  'ligule_run_await',
+  'ligule_run_cancel',
+  'ligule_run_get',
+  'ligule_run_start',
+  'ligule_run_status',
+  'ligule_session_close',
+  'ligule_session_configure',
+  'ligule_session_create',
+  'ligule_session_list',
+  'ligule_session_open',
+  'ligule_session_read',
+  'ligule_session_send',
+  'ligule_subrun_cancel',
+  'ligule_subrun_list',
+  'ligule_subrun_message',
+  'ligule_subrun_start',
+  'ligule_subrun_status',
+  'ligule_subrun_wait',
+  'ligule_tool_result',
+  'ligule_usage_get',
+] as const;
+
+export function diffMcpToolNames(actualNames: readonly string[]): { missing: string[]; unexpected: string[] } {
+  const actual = new Set(actualNames);
+  const expected = new Set<string>(EXPECTED_TOOL_NAMES);
+  const missing = EXPECTED_TOOL_NAMES.filter((name) => !actual.has(name)).sort();
+  const unexpected = [...actual].filter((name) => !expected.has(name)).sort();
+  return { missing, unexpected };
+}
 
 type ToolResult = {
   isError?: boolean;
@@ -186,7 +223,10 @@ export const mcpLifecycle: Scenario = {
       try {
         const listed = await first.client.listTools();
         toolCount = listed.tools.length;
-        if (toolCount !== EXPECTED_TOOLS) throw new Error(`mcp_tools_count:${toolCount}`);
+        const diff = diffMcpToolNames(listed.tools.map((tool) => tool.name));
+        if (diff.missing.length > 0 || diff.unexpected.length > 0) {
+          throw new Error(`mcp_tools_mismatch:count=${toolCount}:missing=${diff.missing.join(',')}:unexpected=${diff.unexpected.join(',')}`);
+        }
         const missing = await first.client.callTool({ name: 'ligule_run_get', arguments: {
           sessionId: 'benchmark-session-not-opened', runId: 'benchmark-run-not-owned',
         } });

@@ -282,6 +282,8 @@ const operationProperties = {
     type: { type: 'string', enum: ['text', 'reasoning'] }, text: { type: 'string', maxLength: 8192 },
     from: { type: 'string', enum: ['external', 'human'] }, to: { type: 'string', enum: ['external', 'human'] },
     eventSeq: { type: ['integer', 'null'] }, eventKind: { type: 'string' },
+    toolCalls: { type: 'array', items: object({ id: { type: 'string' }, name: { type: 'string' } }, ['id', 'name']) },
+    callId: { type: 'string' }, tool: { type: 'string' }, failed: { type: 'boolean' },
     queueItemId: id, newOperationId: id, inputCharacters: { type: 'integer' }, cleared: { type: 'integer' },
   }, ['cursor', 'kind', 'at', 'sessionId', 'operationId']) },
   nextCursor: { type: 'integer', minimum: 0 }, hasMoreEvents: { type: 'boolean' }, eventGap: { type: 'boolean' },

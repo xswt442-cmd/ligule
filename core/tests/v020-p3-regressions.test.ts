@@ -11,6 +11,8 @@ import { DEFAULT_CODEMODE_CONFIG } from '../dist/codemode/config.js';
 import { createConfig } from '../dist/config.js';
 import { resultOf } from '../dist/kernel/result.js';
 import { createMemoryTool } from '../dist/tools/memory.js';
+import { exportMarkdown } from '../dist/host/export.js';
+import { resolveRoleSelection } from '../dist/kernel/model-services.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -138,4 +140,47 @@ test('S3: memory tool reads live config getter and disables immediately after re
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('R03: resolveRoleSelection selects routed primary over default selection when not explicit', () => {
+  const modelConfig = {
+    services: [
+      { id: 'alpha', name: 'Alpha', api: 'messages', baseURL: 'https://alpha.example', apiKeyEnv: 'LIGULE_API_KEY', models: ['model-a'] },
+      { id: 'beta', name: 'Beta', api: 'messages', baseURL: 'https://beta.example', apiKeyEnv: 'LIGULE_API_KEY', models: ['model-b'] },
+      { id: 'gamma', name: 'Gamma', api: 'messages', baseURL: 'https://gamma.example', apiKeyEnv: 'LIGULE_API_KEY', models: ['model-c'] },
+    ],
+    selection: { provider: 'alpha', model: 'model-a' },
+    routing: {
+      primary: { provider: 'beta', model: 'model-b' },
+      reviewer: { provider: 'gamma', model: 'model-c' },
+    },
+  };
+  assert.deepEqual(resolveRoleSelection(modelConfig, 'primary'), { provider: 'beta', model: 'model-b' });
+  assert.deepEqual(resolveRoleSelection(modelConfig, 'reviewer'), { provider: 'gamma', model: 'model-c' });
+});
+
+test('R04: markdown export reads top-level callsSummary on persisted run_code image results', () => {
+  const md = exportMarkdown(
+    [
+      {
+        seq: 0,
+        kind: 'tool',
+        callId: 'rc-1',
+        tool: 'run_code',
+        result: {
+          kind: 'image_result',
+          failed: false,
+          content: 'rendered png',
+          callsSummary: {
+            totalCalls: 2,
+            durationMs: 123,
+            tools: [{ tool: 'read_image', calls: 2, ok: 1, failed: 0, denied: 1 }],
+          },
+        },
+      },
+    ] as never,
+    { id: 's-exp', projectRoot: '/tmp/ws', createdAt: '2026-12-30T00:00:00.000Z' },
+  );
+  assert.equal(md.includes('共 2 次，耗时 123 ms'), true);
+  assert.equal(md.includes('read_image：2 次（成功 1，失败 0，拒绝 1）'), true);
 });
