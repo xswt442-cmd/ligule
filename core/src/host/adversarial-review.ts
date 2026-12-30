@@ -47,6 +47,7 @@ export interface AdversarialRoundResolution {
   readonly nextDiff: string;
   readonly nextAffectedFiles?: readonly AffectedFileExcerpt[];
   readonly nextTestSummary?: string;
+  readonly stopReason?: string;
 }
 
 export interface AffectedFileExcerpt {
@@ -101,6 +102,7 @@ export interface AdversarialReviewInput {
 export interface AdversarialReviewResult {
   readonly converged: boolean;
   readonly coverageComplete?: boolean;
+  readonly autoFixStoppedReason?: string;
   readonly roundsCompleted: number;
   readonly maxRounds: number;
   readonly rounds: readonly AdversarialReviewRound[];
@@ -455,6 +457,30 @@ export async function runAdversarialReview(input: AdversarialReviewInput): Promi
     }
 
     const resolution = await input.resolveFindings(findings, round);
+    if (resolution.stopReason !== undefined && resolution.stopReason !== '') {
+      rounds.push(Object.freeze({
+        round,
+        findings,
+        mustFixCount,
+        shouldFixCount,
+        nitCount,
+        diffTruncated,
+        coverageComplete,
+        resolutions: Object.freeze([...resolution.resolutions]),
+      }));
+      return Object.freeze({
+        converged: false,
+        coverageComplete,
+        autoFixStoppedReason: resolution.stopReason,
+        roundsCompleted: round,
+        maxRounds,
+        rounds: Object.freeze(rounds),
+        unresolvedFindings: Object.freeze(
+          findings.filter((item) => item.severity === 'must_fix' || (requireZeroShouldFix && item.severity === 'should_fix')),
+        ),
+        dismissedFindings: Object.freeze(dismissedFindings),
+      });
+    }
     const findingById = new Map(findings.map((item) => [item.id, item]));
     for (const item of resolution.resolutions) {
       if (item.action === 'rejected') {

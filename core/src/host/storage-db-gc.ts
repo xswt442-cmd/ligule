@@ -55,13 +55,18 @@ export interface StorageDatabaseApplyResult {
   readonly skipped: { readonly table: string; readonly id: string; readonly reason: string }[];
 }
 
+export interface StorageDatabaseCleanupOptions {
+  /** Global IM tables lack workspace_identity; excluded from workspace-scoped cleanup unless explicitly true. */
+  readonly includeGlobalIm?: boolean;
+}
+
 const KNOWN_TABLES: readonly Omit<StorageDatabaseTableInfo, 'rows'>[] = Object.freeze([
   { table: 'sessions', owner: 'session-registry', retention: 'indefinite', autoCleanable: false, condition: 'authoritative session index; never auto-deleted', protectedReason: 'session_index' },
   { table: 'session_cursors', owner: 'daemon-replay', retention: 'indefinite', autoCleanable: false, condition: 'replay cursor continuity; never auto-deleted', protectedReason: 'cursor_continuity' },
-  { table: 'durable_tasks', owner: 'durable', retention: '7d dedup after terminal', autoCleanable: true, condition: 'terminal (completed/failed/cancelled), older than dedup window, no active session/children/signal, no unreconciled tool_outcome_unknown, no unexpired durable_submissions' },
+  { table: 'durable_tasks', owner: 'durable', retention: '7d dedup after terminal', autoCleanable: true, condition: 'terminal (completed/failed/aborted), older than dedup window, owned by workspace, no active session/children, no unreconciled tool_outcome_unknown, no unexpired durable_submissions' },
   { table: 'durable_submissions', owner: 'durable', retention: '7d dedup', autoCleanable: false, condition: 'cascade-protected via durable_tasks dedup window', protectedReason: 'dedup_key_cascade' },
   { table: 'run_receipts', owner: 'host-control', retention: 'indefinite', autoCleanable: false, condition: 'run audit receipt; never auto-deleted', protectedReason: 'run_audit' },
-  { table: 'cache_ledger', owner: 'session-compaction', retention: '30d', autoCleanable: true, condition: 'older than retention and session not active' },
+  { table: 'cache_ledger', owner: 'session-compaction', retention: '30d', autoCleanable: true, condition: 'older than retention, owned by workspace, and session not active' },
   { table: 'memory_extractions', owner: 'memory', retention: '30d unreferenced', autoCleanable: true, condition: 'older than retention and unreferenced by memory_items or memory_tombstones' },
   { table: 'memory_items', owner: 'memory', retention: 'indefinite', autoCleanable: false, condition: 'consolidated memory including pinned items; use memory.forget', protectedReason: 'memory_state' },
   { table: 'memory_tombstones', owner: 'memory', retention: 'indefinite', autoCleanable: false, condition: 'prevents forgotten extractions from re-emerging on consolidation', protectedReason: 'tombstone_protection' },
@@ -70,9 +75,9 @@ const KNOWN_TABLES: readonly Omit<StorageDatabaseTableInfo, 'rows'>[] = Object.f
   { table: 'team_messages', owner: 'team', retention: 'manual only', autoCleanable: false, condition: 'collaboration message log; never auto-deleted', protectedReason: 'team_messages' },
   { table: 'goals', owner: 'goal', retention: 'manual only', autoCleanable: false, condition: 'session goal history; never auto-deleted', protectedReason: 'goal_state' },
   { table: 'automations', owner: 'automation', retention: 'indefinite', autoCleanable: false, condition: 'registered cron/webhook definitions; never auto-deleted', protectedReason: 'automation_config' },
-  { table: 'automation_deliveries', owner: 'automation', retention: '7d dedup after settled', autoCleanable: true, condition: 'older than dedup window and not pending/running/unknown' },
-  { table: 'im_messages', owner: 'im', retention: '7d dedup after settled', autoCleanable: true, condition: 'older than dedup window and dispatch settled (not pending/running/unknown)' },
-  { table: 'im_receipts', owner: 'im', retention: '7d dedup after confirmed/failed', autoCleanable: true, condition: 'older than dedup window and status in (confirmed, failed); uncertain/partial protected' },
+  { table: 'automation_deliveries', owner: 'automation', retention: '7d dedup after settled', autoCleanable: true, condition: 'older than dedup window and status in (succeeded, failed, skipped); accepted/dispatched/pending/running/unknown protected' },
+  { table: 'im_messages', owner: 'im', retention: '7d dedup after settled (global)', autoCleanable: false, condition: 'global table without workspace_identity; excluded from workspace cleanup unless explicitly requested; dispatch_state in (dispatched, failed)', protectedReason: 'global_im_excluded_from_workspace_cleanup' },
+  { table: 'im_receipts', owner: 'im', retention: '7d dedup after confirmed/failed (global)', autoCleanable: false, condition: 'global table without workspace_identity; excluded from workspace cleanup unless explicitly requested; status in (confirmed, failed)', protectedReason: 'global_im_excluded_from_workspace_cleanup' },
   { table: 'harness_eval_candidates', owner: 'eval-gate', retention: 'append-only', autoCleanable: false, condition: 'append-only audit table with no-delete trigger', protectedReason: 'eval_append_only' },
   { table: 'harness_eval_runs', owner: 'eval-gate', retention: 'append-only', autoCleanable: false, condition: 'append-only audit table with no-delete trigger', protectedReason: 'eval_append_only' },
   { table: 'harness_eval_audit', owner: 'eval-gate', retention: 'append-only', autoCleanable: false, condition: 'append-only audit table with no-delete trigger', protectedReason: 'eval_append_only' },
@@ -135,6 +140,22 @@ function isUnknownOutcomeTask(outcomeJson: unknown): boolean {
   return typeof outcomeJson === 'string' && outcomeJson.includes('"tool_outcome_unknown"');
 }
 
+function isDurableTerminalStatus(status: string): boolean {
+  return status === 'completed' || status === 'failed' || status === 'aborted';
+}
+
+function isAutomationDeliverySettled(status: string): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'skipped';
+}
+
+function isImMessageSettled(dispatchState: string): boolean {
+  return dispatchState === 'dispatched' || dispatchState === 'failed';
+}
+
+function isImReceiptSettled(status: string): boolean {
+  return status === 'confirmed' || status === 'failed';
+}
+
 function taskEligibleForCleanup(
   db: SqliteDatabase,
   tables: ReadonlySet<string>,
@@ -149,7 +170,7 @@ function taskEligibleForCleanup(
   activeSessionIds: ReadonlySet<string>,
   cutoff: number,
 ): string | undefined {
-  if (row.status !== 'completed' && row.status !== 'failed' && row.status !== 'cancelled') return 'task_not_terminal';
+  if (!isDurableTerminalStatus(row.status)) return 'task_not_terminal';
   if (row.updated_at >= cutoff) return 'within_retention_window';
   if (activeSessionIds.has(row.owner_session_id)) return 'session_active';
   if (isUnknownOutcomeTask(row.outcome_json) && row.reconciled_at === null) return 'outcome_unreconciled';
@@ -184,27 +205,37 @@ export function previewStorageDatabaseCleanup(
   now: number,
   retentionOverride?: Partial<StorageDatabaseRetention>,
   limit = 100,
+  options?: StorageDatabaseCleanupOptions,
 ): StorageDatabasePreview {
   const tables = existingTables(db);
   const retentionMs = effectiveRetention(retentionOverride);
+  const includeGlobalIm = options?.includeGlobalIm === true;
   const candidates: StorageDatabaseCandidate[] = [];
   const protectedSummary: { table: string; count: number; reason: string }[] = [];
 
   const workspaceSessionIds = new Set<string>();
+  const allIndexedSessions = new Map<string, string>();
   if (tables.has('sessions')) {
-    const rows = db.prepare('SELECT id FROM sessions WHERE workspace_identity = ?;').all(workspace) as { id: string }[];
-    for (const row of rows) workspaceSessionIds.add(row.id);
+    const rows = db.prepare('SELECT id, workspace_identity FROM sessions;').all() as { id: string; workspace_identity: string }[];
+    for (const row of rows) {
+      allIndexedSessions.set(row.id, row.workspace_identity);
+      if (row.workspace_identity === workspace) workspaceSessionIds.add(row.id);
+    }
   }
 
   // 1. cache_ledger
-  if (tables.has('cache_ledger') && candidates.length < limit) {
+  if (tables.has('cache_ledger')) {
     const cutoff = now - retentionMs.cacheLedgerMs;
     const rows = db.prepare(
       'SELECT id, session_id, created_at FROM cache_ledger ORDER BY created_at ASC, id ASC;',
     ).all() as { id: string; session_id: string; created_at: number }[];
     let kept = 0;
+    let unowned = 0;
     for (const row of rows) {
-      if (workspaceSessionIds.size > 0 && !workspaceSessionIds.has(row.session_id)) continue;
+      if (!workspaceSessionIds.has(row.session_id)) {
+        if (!allIndexedSessions.has(row.session_id)) unowned += 1;
+        continue;
+      }
       if (row.created_at < cutoff && !activeSessionIds.has(row.session_id) && candidates.length < limit) {
         candidates.push({
           table: 'cache_ledger',
@@ -218,6 +249,7 @@ export function previewStorageDatabaseCleanup(
       }
     }
     if (kept > 0) protectedSummary.push({ table: 'cache_ledger', count: kept, reason: 'within_retention_or_active_session' });
+    if (unowned > 0) protectedSummary.push({ table: 'cache_ledger', count: unowned, reason: 'unowned_session_not_indexed' });
   }
 
   // 2. durable_tasks (cascade-protects durable_submissions)
@@ -235,7 +267,12 @@ export function previewStorageDatabaseCleanup(
     }[];
     const reasons = new Map<string, number>();
     for (const row of rows) {
-      if (workspaceSessionIds.size > 0 && !workspaceSessionIds.has(row.owner_session_id)) continue;
+      if (!workspaceSessionIds.has(row.owner_session_id)) {
+        if (!allIndexedSessions.has(row.owner_session_id)) {
+          reasons.set('unowned_session_not_indexed', (reasons.get('unowned_session_not_indexed') ?? 0) + 1);
+        }
+        continue;
+      }
       const blockReason = taskEligibleForCleanup(db, tables, row, activeSessionIds, cutoff);
       if (blockReason === undefined && candidates.length < limit) {
         candidates.push({
@@ -288,7 +325,7 @@ export function previewStorageDatabaseCleanup(
     `).all(workspace) as { automation_id: string; event_id: string; status: string; created_at: number }[];
     let kept = 0;
     for (const row of rows) {
-      const settled = row.status !== 'pending' && row.status !== 'running' && row.status !== 'unknown';
+      const settled = isAutomationDeliverySettled(row.status);
       if (settled && row.created_at < cutoff && candidates.length < limit) {
         candidates.push({
           table: 'automation_deliveries',
@@ -305,51 +342,61 @@ export function previewStorageDatabaseCleanup(
     if (kept > 0) protectedSummary.push({ table: 'automation_deliveries', count: kept, reason: 'dedup_window_or_inflight' });
   }
 
-  // 5. im_messages & im_receipts
+  // 5. im_messages & im_receipts (global tables without workspace_identity)
   if (tables.has('im_messages')) {
-    const cutoff = now - retentionMs.imDedupMs;
-    const rows = db.prepare(
-      'SELECT message_key, dispatch_state, created_at FROM im_messages ORDER BY created_at ASC, message_key ASC;',
-    ).all() as { message_key: string; dispatch_state: string; created_at: number }[];
-    let kept = 0;
-    for (const row of rows) {
-      const settled = row.dispatch_state !== 'pending' && row.dispatch_state !== 'running' && row.dispatch_state !== 'unknown' && row.dispatch_state !== 'uncertain';
-      if (settled && row.created_at < cutoff && candidates.length < limit) {
-        candidates.push({
-          table: 'im_messages',
-          id: row.message_key,
-          updatedAt: row.created_at,
-          fingerprint: digest(['im_messages', row.message_key, row.dispatch_state, row.created_at]),
-          reason: 'expired_settled_im_message',
-        });
-      } else {
-        kept += 1;
+    if (!includeGlobalIm) {
+      const count = safeCount(db, tables, 'im_messages');
+      if (count > 0) protectedSummary.push({ table: 'im_messages', count, reason: 'global_im_excluded_from_workspace_cleanup' });
+    } else {
+      const cutoff = now - retentionMs.imDedupMs;
+      const rows = db.prepare(
+        'SELECT message_key, dispatch_state, created_at FROM im_messages ORDER BY created_at ASC, message_key ASC;',
+      ).all() as { message_key: string; dispatch_state: string; created_at: number }[];
+      let kept = 0;
+      for (const row of rows) {
+        const settled = isImMessageSettled(row.dispatch_state);
+        if (settled && row.created_at < cutoff && candidates.length < limit) {
+          candidates.push({
+            table: 'im_messages',
+            id: row.message_key,
+            updatedAt: row.created_at,
+            fingerprint: digest(['im_messages', row.message_key, row.dispatch_state, row.created_at]),
+            reason: 'expired_settled_im_message',
+          });
+        } else {
+          kept += 1;
+        }
       }
+      if (kept > 0) protectedSummary.push({ table: 'im_messages', count: kept, reason: 'dedup_window_or_inflight' });
     }
-    if (kept > 0) protectedSummary.push({ table: 'im_messages', count: kept, reason: 'dedup_window_or_inflight' });
   }
 
   if (tables.has('im_receipts')) {
-    const cutoff = now - retentionMs.imDedupMs;
-    const rows = db.prepare(
-      'SELECT operation_id, status, updated_at FROM im_receipts ORDER BY updated_at ASC, operation_id ASC;',
-    ).all() as { operation_id: string; status: string; updated_at: number }[];
-    let kept = 0;
-    for (const row of rows) {
-      const settled = row.status === 'confirmed' || row.status === 'failed';
-      if (settled && row.updated_at < cutoff && candidates.length < limit) {
-        candidates.push({
-          table: 'im_receipts',
-          id: row.operation_id,
-          updatedAt: row.updated_at,
-          fingerprint: digest(['im_receipts', row.operation_id, row.status, row.updated_at]),
-          reason: 'expired_settled_im_receipt',
-        });
-      } else {
-        kept += 1;
+    if (!includeGlobalIm) {
+      const count = safeCount(db, tables, 'im_receipts');
+      if (count > 0) protectedSummary.push({ table: 'im_receipts', count, reason: 'global_im_excluded_from_workspace_cleanup' });
+    } else {
+      const cutoff = now - retentionMs.imDedupMs;
+      const rows = db.prepare(
+        'SELECT operation_id, status, updated_at FROM im_receipts ORDER BY updated_at ASC, operation_id ASC;',
+      ).all() as { operation_id: string; status: string; updated_at: number }[];
+      let kept = 0;
+      for (const row of rows) {
+        const settled = isImReceiptSettled(row.status);
+        if (settled && row.updated_at < cutoff && candidates.length < limit) {
+          candidates.push({
+            table: 'im_receipts',
+            id: row.operation_id,
+            updatedAt: row.updated_at,
+            fingerprint: digest(['im_receipts', row.operation_id, row.status, row.updated_at]),
+            reason: 'expired_settled_im_receipt',
+          });
+        } else {
+          kept += 1;
+        }
       }
+      if (kept > 0) protectedSummary.push({ table: 'im_receipts', count: kept, reason: 'dedup_window_or_uncertain_partial' });
     }
-    if (kept > 0) protectedSummary.push({ table: 'im_receipts', count: kept, reason: 'dedup_window_or_uncertain_partial' });
   }
 
   // 6. Explicitly excluded asset groups (counts only)
@@ -372,17 +419,27 @@ export function previewStorageDatabaseCleanup(
 
 export function applyStorageDatabaseCleanup(
   db: SqliteDatabase,
+  workspace: string,
   candidates: readonly StorageDatabaseCandidate[],
   activeSessionIds: ReadonlySet<string>,
   now: number,
   retentionOverride?: Partial<StorageDatabaseRetention>,
+  options?: StorageDatabaseCleanupOptions,
 ): StorageDatabaseApplyResult {
   if (candidates.length === 0) return { removed: 0, ids: [], skipped: [] };
   const retentionMs = effectiveRetention(retentionOverride);
+  const includeGlobalIm = options?.includeGlobalIm === true;
 
   return db.transaction((tx) => {
     const tables = existingTables(tx);
     const protectedRefs = referencedExtractionIds(tx, tables);
+    const sessionOwner = (sessionId: string): string | undefined => {
+      if (!tables.has('sessions')) return undefined;
+      const row = tx.prepare('SELECT workspace_identity FROM sessions WHERE id = ?;').get(sessionId) as
+        | { workspace_identity?: string }
+        | undefined;
+      return typeof row?.workspace_identity === 'string' ? row.workspace_identity : undefined;
+    };
     const ids: string[] = [];
     const skipped: { table: string; id: string; reason: string }[] = [];
 
@@ -396,6 +453,7 @@ export function applyStorageDatabaseCleanup(
           | { id: string; session_id: string; created_at: number }
           | undefined;
         if (!row) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'missing' }); continue; }
+        if (sessionOwner(row.session_id) !== workspace) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'workspace_mismatch_or_unowned' }); continue; }
         const fp = digest(['cache_ledger', row.id, row.session_id, row.created_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
         if (activeSessionIds.has(row.session_id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'session_active' }); continue; }
@@ -416,6 +474,7 @@ export function applyStorageDatabaseCleanup(
           updated_at: number;
         } | undefined;
         if (!row) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'missing' }); continue; }
+        if (sessionOwner(row.owner_session_id) !== workspace) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'workspace_mismatch_or_unowned' }); continue; }
         const fp = digest(['durable_tasks', row.id, row.status, row.updated_at, row.reconciled_at, row.outcome_json]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
         const blockReason = taskEligibleForCleanup(tx, tables, row, activeSessionIds, now - retentionMs.durableDedupMs);
@@ -425,10 +484,11 @@ export function applyStorageDatabaseCleanup(
         continue;
       }
       if (candidate.table === 'memory_extractions') {
-        const row = tx.prepare('SELECT id, status, updated_at FROM memory_extractions WHERE id = ?;').get(candidate.id) as
-          | { id: string; status: string; updated_at: number }
+        const row = tx.prepare('SELECT id, workspace_identity, status, updated_at FROM memory_extractions WHERE id = ?;').get(candidate.id) as
+          | { id: string; workspace_identity: string; status: string; updated_at: number }
           | undefined;
         if (!row) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'missing' }); continue; }
+        if (row.workspace_identity !== workspace) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'workspace_mismatch_or_unowned' }); continue; }
         const fp = digest(['memory_extractions', row.id, row.status, row.updated_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
         if (protectedRefs.has(row.id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'referenced_by_item_or_tombstone' }); continue; }
@@ -439,13 +499,21 @@ export function applyStorageDatabaseCleanup(
       }
       if (candidate.table === 'automation_deliveries') {
         const eventId = candidate.secondaryId ?? '';
-        const row = tx.prepare(
-          'SELECT automation_id, event_id, status, created_at FROM automation_deliveries WHERE automation_id = ? AND event_id = ?;',
-        ).get(candidate.id, eventId) as { automation_id: string; event_id: string; status: string; created_at: number } | undefined;
+        if (!tables.has('automations')) {
+          skipped.push({ table: candidate.table, id: `${candidate.id}:${eventId}`, reason: 'workspace_mismatch_or_unowned' });
+          continue;
+        }
+        const row = tx.prepare(`
+          SELECT d.automation_id, d.event_id, d.status, d.created_at, a.workspace_identity
+          FROM automation_deliveries d
+          JOIN automations a ON a.id = d.automation_id
+          WHERE d.automation_id = ? AND d.event_id = ?;
+        `).get(candidate.id, eventId) as { automation_id: string; event_id: string; status: string; created_at: number; workspace_identity: string } | undefined;
         if (!row) { skipped.push({ table: candidate.table, id: `${candidate.id}:${eventId}`, reason: 'missing' }); continue; }
+        if (row.workspace_identity !== workspace) { skipped.push({ table: candidate.table, id: `${candidate.id}:${eventId}`, reason: 'workspace_mismatch_or_unowned' }); continue; }
         const fp = digest(['automation_deliveries', row.automation_id, row.event_id, row.status, row.created_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: `${candidate.id}:${eventId}`, reason: 'changed' }); continue; }
-        const settled = row.status !== 'pending' && row.status !== 'running' && row.status !== 'unknown';
+        const settled = isAutomationDeliverySettled(row.status);
         if (!settled || row.created_at >= now - retentionMs.automationDedupMs) {
           skipped.push({ table: candidate.table, id: `${candidate.id}:${eventId}`, reason: settled ? 'within_retention_window' : 'inflight_or_unknown' });
           continue;
@@ -455,13 +523,14 @@ export function applyStorageDatabaseCleanup(
         continue;
       }
       if (candidate.table === 'im_messages') {
+        if (!includeGlobalIm) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'global_im_excluded_from_workspace_cleanup' }); continue; }
         const row = tx.prepare('SELECT message_key, dispatch_state, created_at FROM im_messages WHERE message_key = ?;').get(candidate.id) as
           | { message_key: string; dispatch_state: string; created_at: number }
           | undefined;
         if (!row) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'missing' }); continue; }
         const fp = digest(['im_messages', row.message_key, row.dispatch_state, row.created_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
-        const settled = row.dispatch_state !== 'pending' && row.dispatch_state !== 'running' && row.dispatch_state !== 'unknown' && row.dispatch_state !== 'uncertain';
+        const settled = isImMessageSettled(row.dispatch_state);
         if (!settled || row.created_at >= now - retentionMs.imDedupMs) {
           skipped.push({ table: candidate.table, id: candidate.id, reason: settled ? 'within_retention_window' : 'inflight_or_uncertain' });
           continue;
@@ -471,13 +540,14 @@ export function applyStorageDatabaseCleanup(
         continue;
       }
       if (candidate.table === 'im_receipts') {
+        if (!includeGlobalIm) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'global_im_excluded_from_workspace_cleanup' }); continue; }
         const row = tx.prepare('SELECT operation_id, status, updated_at FROM im_receipts WHERE operation_id = ?;').get(candidate.id) as
           | { operation_id: string; status: string; updated_at: number }
           | undefined;
         if (!row) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'missing' }); continue; }
         const fp = digest(['im_receipts', row.operation_id, row.status, row.updated_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
-        const settled = row.status === 'confirmed' || row.status === 'failed';
+        const settled = isImReceiptSettled(row.status);
         if (!settled || row.updated_at >= now - retentionMs.imDedupMs) {
           skipped.push({ table: candidate.table, id: candidate.id, reason: settled ? 'within_retention_window' : 'uncertain_or_partial' });
           continue;

@@ -121,9 +121,12 @@ test('storage-db-gc protects dedup keys, unreconciled unknown outcomes, tombston
       db.prepare(`
         INSERT INTO automation_deliveries (event_id, automation_id, status, created_at)
         VALUES
-          ('ev-old', 'auto-1', 'completed', ?),
+          ('ev-old', 'auto-1', 'succeeded', ?),
+          ('ev-accepted', 'auto-1', 'accepted', ?),
+          ('ev-dispatched', 'auto-1', 'dispatched', ?),
+          ('ev-unknown-status', 'auto-1', 'mystery', ?),
           ('ev-pending', 'auto-1', 'pending', ?);
-      `).run(oldTs, oldTs);
+      `).run(oldTs, oldTs, oldTs, oldTs, oldTs);
 
       // IM receipts: one uncertain expired (protected), one confirmed expired (cleanable)
       db.prepare(`
@@ -160,12 +163,13 @@ test('storage-db-gc protects dedup keys, unreconciled unknown outcomes, tombston
         'automation_deliveries:auto-1:ev-old',
         'cache_ledger:cl-old',
         'durable_tasks:t-clean',
-        'im_receipts:op-confirmed',
         'memory_extractions:ext-free',
       ]);
+      // Global IM tables are excluded from workspace-scoped cleanup
+      assert.equal(preview.protected.some((p) => p.table === 'im_receipts' && p.reason === 'global_im_excluded_from_workspace_cleanup'), true);
 
       // Apply with session becoming active for sess-old -> cache_ledger & durable_tasks must be skipped
-      const applied = applyStorageDatabaseCleanup(db, preview.candidates, new Set(['sess-old']), now);
+      const applied = applyStorageDatabaseCleanup(db, workspace, preview.candidates, new Set(['sess-old']), now);
       assert.equal(applied.skipped.some((s) => s.table === 'cache_ledger' && s.id === 'cl-old' && s.reason === 'session_active'), true);
       assert.equal(applied.skipped.some((s) => s.table === 'durable_tasks' && s.id === 't-clean' && s.reason === 'session_active'), true);
 
@@ -174,13 +178,14 @@ test('storage-db-gc protects dedup keys, unreconciled unknown outcomes, tombston
       assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_tasks WHERE id = 't-unknown';").get() as { c: number }).c, 1);
       assert.equal((db.prepare("SELECT COUNT(*) AS c FROM memory_extractions WHERE id = 'ext-tomb';").get() as { c: number }).c, 1);
       assert.equal((db.prepare("SELECT COUNT(*) AS c FROM im_receipts WHERE operation_id = 'op-uncertain';").get() as { c: number }).c, 1);
-      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM automation_deliveries WHERE event_id = 'ev-pending';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM im_receipts WHERE operation_id = 'op-confirmed';").get() as { c: number }).c, 1);
+      assert.equal((db.prepare("SELECT COUNT(*) AS c FROM automation_deliveries WHERE event_id IN ('ev-pending','ev-accepted','ev-dispatched','ev-unknown-status');").get() as { c: number }).c, 4);
       assert.equal((db.prepare('SELECT COUNT(*) AS c FROM harness_eval_candidates;').get() as { c: number }).c, 1);
       assert.equal((db.prepare('SELECT COUNT(*) AS c FROM harness_eval_active;').get() as { c: number }).c, 1);
 
       // Re-run with no active session -> t-clean and cl-old deleted; req-recent still preserved
       const preview2 = previewStorageDatabaseCleanup(db, workspace, new Set(), now);
-      const applied2 = applyStorageDatabaseCleanup(db, preview2.candidates, new Set(), now);
+      const applied2 = applyStorageDatabaseCleanup(db, workspace, preview2.candidates, new Set(), now);
       assert.deepEqual(applied2.ids.sort(), ['cache_ledger:cl-old', 'durable_tasks:t-clean']);
       assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_submissions WHERE request_id = 'req-recent';").get() as { c: number }).c, 1);
       assert.equal((db.prepare("SELECT COUNT(*) AS c FROM durable_submissions WHERE request_id = 'req-expired';").get() as { c: number }).c, 0);
@@ -237,6 +242,75 @@ test('storage-service integrates sqlite inspection and preview/apply cleanly', a
     db.close();
     if (prevHome === undefined) delete process.env.LIGULE_HOME;
     else process.env.LIGULE_HOME = prevHome;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R01/R02: workspace B with no indexed sessions selects zero A rows, protects unowned/reassigned rows, and handles aborted/dispatching statuses', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p10-r01-'));
+  try {
+    const db = openSqliteDatabase({ path: join(root, 'state.sqlite') });
+    try {
+      applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+      const wsA = workspaceIdentity(join(root, 'ws-a'));
+      const wsB = workspaceIdentity(join(root, 'ws-b'));
+      const now = 1_800_000_000_000;
+      const oldTs = now - 40 * DAY_MS;
+
+      db.prepare(`
+        INSERT INTO sessions (id, workspace_identity, project_root, format_version, created_at, updated_at, last_seq)
+        VALUES ('sess-a', ?, ?, 5, ?, ?, 1);
+      `).run(wsA, join(root, 'ws-a'), new Date(oldTs).toISOString(), new Date(oldTs).toISOString());
+
+      db.prepare(`
+        INSERT INTO durable_tasks (id, kind, owner_session_id, status, phase, checkpoint_json, side_effect_class, dispatched, attempt, max_attempts, outcome_json, reconciled_at, created_at, updated_at)
+        VALUES
+          ('t-a-aborted', 'tool', 'sess-a', 'aborted', 'aborted', '{}', 'read_only', 1, 1, 1, '{"code":"aborted"}', ?, ?, ?),
+          ('t-orphan', 'tool', 'sess-missing', 'completed', 'done', '{}', 'read_only', 1, 1, 1, '{"code":"ok"}', ?, ?, ?);
+      `).run(oldTs, oldTs, oldTs, oldTs, oldTs, oldTs);
+
+      db.prepare(`
+        INSERT INTO cache_ledger (id, session_id, purpose, provider, model, prefix_hash, tools_hash, history_head_hash, attribution, created_at)
+        VALUES
+          ('cl-a', 'sess-a', 'primary', 'p', 'm', 'a', 'b', 'c', 'cold', ?),
+          ('cl-orphan', 'sess-missing', 'primary', 'p', 'm', 'a', 'b', 'c', 'cold', ?);
+      `).run(oldTs, oldTs);
+
+      // IM dispatching / uncertain stay protected even when includeGlobalIm=true
+      db.prepare(`
+        INSERT INTO im_messages (message_key, chat_key, seq, source_id, sender_id, addressed, dispatch_state, created_at)
+        VALUES
+          ('im-dispatching', 'c1', 1, 'tg', 'u1', 1, 'dispatching', ?),
+          ('im-unknown', 'c1', 2, 'tg', 'u1', 1, 'mystery', ?),
+          ('im-dispatched', 'c1', 3, 'tg', 'u1', 1, 'dispatched', ?);
+      `).run(oldTs, oldTs, oldTs);
+
+      // Workspace B has zero indexed sessions -> must select 0 candidates from A or orphans
+      const previewB = previewStorageDatabaseCleanup(db, wsB, new Set(), now);
+      assert.deepEqual(previewB.candidates, []);
+      assert.equal(previewB.protected.some((p) => p.table === 'durable_tasks' && p.reason === 'unowned_session_not_indexed'), true);
+
+      // Workspace A sees its aborted task and cache_ledger, NOT orphans or IM
+      const previewA = previewStorageDatabaseCleanup(db, wsA, new Set(), now);
+      assert.deepEqual(previewA.candidates.map((c) => `${c.table}:${c.id}`).sort(), [
+        'cache_ledger:cl-a',
+        'durable_tasks:t-a-aborted',
+      ]);
+
+      // Reassign sess-a to wsB after preview -> apply for wsA MUST skip both rows
+      db.prepare('UPDATE sessions SET workspace_identity = ? WHERE id = ?;').run(wsB, 'sess-a');
+      const appliedA = applyStorageDatabaseCleanup(db, wsA, previewA.candidates, new Set(), now);
+      assert.equal(appliedA.removed, 0);
+      assert.equal(appliedA.skipped.length, 2);
+      assert.ok(appliedA.skipped.every((s) => s.reason === 'workspace_mismatch_or_unowned'));
+
+      // Explicit global IM preview only selects settled 'dispatched', protecting 'dispatching' and 'mystery'
+      const previewGlobal = previewStorageDatabaseCleanup(db, wsA, new Set(), now, undefined, 100, { includeGlobalIm: true });
+      assert.deepEqual(previewGlobal.candidates.filter((c) => c.table === 'im_messages').map((c) => c.id), ['im-dispatched']);
+    } finally {
+      db.close();
+    }
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -13,6 +13,7 @@ import {
   summarizeVerdicts, textOf, type Locale, type PermissionContext,
 } from '@ligule/core/tui.js';
 import { providerDiagnosticText, runtimeFailureText } from './tui/errors.js';
+import { defaultStateDatabasePath, openSqliteDatabase, type SqliteDatabase } from '@ligule/core/durable.js';
 import { configureTerminalColors } from './tui/output.js';
 import { isPolicyRule, readPersistedPolicyMode, type ConfigSnapshot, type Connection, type ModeDirectories, type PolicyMode, type PolicyRule, type PolicyThresholds } from '@ligule/core/tui.js';
 interface CliPolicy extends Record<string, unknown> {
@@ -780,6 +781,7 @@ if (invalidLanguage) {
       'Usage: ligule storage inspect, or ligule storage cleanup in an interactive terminal'));
   } else {
     let host: ReturnType<typeof createHost> | undefined;
+    let sqlite: SqliteDatabase | undefined;
     let approvals: ReturnType<typeof terminalApprovals> | undefined;
     try {
       const root = resolve(projectFlag ?? process.cwd());
@@ -787,7 +789,16 @@ if (invalidLanguage) {
         if (!await isTrusted(root)) throw new KernelError('workspace_trust_required');
       }
       const { config } = await configSnapshot(root);
-      host = createHost({ config, provider: hostProviderFromConfig(config), permissionControl: true });
+      const dbPath = defaultStateDatabasePath();
+      if (existsSync(dbPath)) {
+        sqlite = openSqliteDatabase({ path: dbPath, readOnly: action === 'inspect' });
+      }
+      host = createHost({
+        config,
+        provider: hostProviderFromConfig(config),
+        permissionControl: true,
+        ...(sqlite === undefined ? {} : { sqlite }),
+      });
       const connection: Pick<Connection, 'notify' | 'request'> = {
         notify() {}, request: async () => { throw new KernelError('cli_interaction_unavailable'); },
       };
@@ -801,6 +812,17 @@ if (invalidLanguage) {
           for (const folder of folders) {
             if (!isRecord(folder)) continue;
             console.log(`  ${String(folder.kind)}: ${String(folder.bytes)} B, ${String(folder.entries)} ${t('项', 'entries')}${folder.complete === false ? ' (incomplete)' : ''}`);
+          }
+          if (isRecord(inspect.database)) {
+            console.log(`${t('SQLite 状态库', 'SQLite state DB')}: schema v${String(inspect.database.schemaVersion ?? '?')}`);
+            const tables = Array.isArray(inspect.database.tables) ? inspect.database.tables : [];
+            for (const table of tables) {
+              if (!isRecord(table)) continue;
+              const rows = typeof table.rows === 'number' ? table.rows : 0;
+              if (rows > 0) {
+                console.log(`  ${String(table.table)}: ${rows} ${t('行', 'rows')} (${table.autoCleanable === true ? t('可按保留期清理', 'cleanable') : t('受保护', 'protected')})`);
+              }
+            }
           }
         }
       } else {
@@ -819,20 +841,39 @@ if (invalidLanguage) {
         for (const candidate of garbage) {
           console.log(`  · ${t('可回收受管残留', 'Reclaimable managed residue')}: ${String(candidate.id)} (${String(candidate.bytes)} B)`);
         }
-        if ((Array.isArray(preview.ids) && preview.ids.length > 0) || garbage.length > 0) {
+        const dbCandidates = Array.isArray(preview.databaseCandidates) ? preview.databaseCandidates.filter(isRecord) : [];
+        if (preview.databaseCandidates !== undefined) {
+          console.log(t(`可清理数据库记录 ${dbCandidates.length} 项。`, `Cleanable database rows: ${dbCandidates.length}.`));
+          for (const candidate of dbCandidates) {
+            const extraId = typeof candidate.secondaryId === 'string' ? `:${candidate.secondaryId}` : '';
+            console.log(`  · [DB] ${String(candidate.table)}:${String(candidate.id)}${extraId} (${String(candidate.reason)})`);
+          }
+          const dbProtected = Array.isArray(preview.databaseProtected) ? preview.databaseProtected.filter(isRecord) : [];
+          for (const item of dbProtected) {
+            console.log(`  · [DB ${t('保留', 'protected')}] ${String(item.table)}: ${String(item.count)} (${String(item.reason)})`);
+          }
+        }
+        if ((Array.isArray(preview.ids) && preview.ids.length > 0) || garbage.length > 0 || dbCandidates.length > 0) {
           approvals = terminalApprovals();
-          const answer = await approvals.ask(t('确认删除上列过期截图与已核验的受管残留？输入 delete 继续：',
-            'Delete the listed expired screenshots and verified managed residue? Type delete to confirm: '));
+          const answer = await approvals.ask(t('确认删除上列过期截图、受管残留与数据库候选记录？输入 delete 继续：',
+            'Delete the listed expired screenshots, managed residue, and database candidates? Type delete to confirm: '));
           if (answer?.trim() !== 'delete') {
             console.log(t('已取消清理。', 'Cleanup cancelled.'));
           } else {
             const applied = responseRecord(await host.handle({ method: 'storage.cleanup.apply', params: {
               projectRoot, planId: responseString(preview, 'planId'), confirm: true,
             } }, connection));
-            console.log(t(`已清理 ${String(applied.removed)} 项，释放 ${String(applied.bytesFreed)} 字节。`,
-              `Removed ${String(applied.removed)} items, freed ${String(applied.bytesFreed)} bytes.`));
+            console.log(t(`已清理文件 ${String(applied.removed)} 项，释放 ${String(applied.bytesFreed)} 字节。`,
+              `Removed ${String(applied.removed)} file items, freed ${String(applied.bytesFreed)} bytes.`));
+            if (typeof applied.databaseRemoved === 'number') {
+              console.log(t(`已清理数据库记录 ${applied.databaseRemoved} 项。`,
+                `Removed ${applied.databaseRemoved} database rows.`));
+            }
             if (Array.isArray(applied.skipped)) for (const skipped of applied.skipped) {
               if (isRecord(skipped)) console.log(`  ${t('跳过', 'Skipped')} ${String(skipped.id)}: ${String(skipped.reason)}`);
+            }
+            if (Array.isArray(applied.databaseSkipped)) for (const skipped of applied.databaseSkipped) {
+              if (isRecord(skipped)) console.log(`  [DB ${t('跳过', 'Skipped')}] ${String(skipped.table)}:${String(skipped.id)}: ${String(skipped.reason)}`);
             }
           }
         }
@@ -843,6 +884,7 @@ if (invalidLanguage) {
     } finally {
       approvals?.close();
       await host?.release();
+      sqlite?.close();
     }
   }
 } else if (command === 'sessions') {
@@ -1087,6 +1129,7 @@ if (invalidLanguage) {
         }, connection) as {
           converged: boolean;
           coverageComplete?: boolean;
+          autoFixStoppedReason?: string;
           roundsCompleted: number;
           maxRounds: number;
           unresolvedFindings: readonly { id: string; severity: string; file?: string; line?: number; summary: string }[];
@@ -1097,6 +1140,9 @@ if (invalidLanguage) {
         } else {
           const incomplete = result.coverageComplete === false;
           console.log(`${t('审查结果', 'Review verdict')}: ${result.converged ? t('已收敛', 'converged') : incomplete ? t('覆盖不全', 'incomplete coverage') : t('未收敛', 'unresolved')} (${result.roundsCompleted}/${result.maxRounds})`);
+          if (result.autoFixStoppedReason !== undefined) {
+            console.log(t(`自动修复已停止：${result.autoFixStoppedReason}`, `Auto-fix stopped: ${result.autoFixStoppedReason}`));
+          }
           if (incomplete) {
             console.log(t('注意：差异内容被截断，无法将已审部分无发现判定为全量通过。', 'Note: diff was truncated; zero findings in the reviewed slice does not establish full coverage.'));
           }

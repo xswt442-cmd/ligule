@@ -295,20 +295,31 @@ function withOutputCeiling(options: HostGenerationOptions, ceiling: number | und
   return ceiling === undefined ? options : { ...options, outputTokensCeiling: ceiling };
 }
 
-function assertGrantSessionScope(grant: DelegationGrant, state: HostSessionState): void {
+function resolveEffectiveRoleModelSelection(
+  configuredModel: Record<string, unknown>,
+  role: ModelRole,
+  explicit: boolean,
+): ReturnType<typeof modelSelection> | undefined {
+  const roleSelected = resolveRoleSelection(configuredModel, role);
+  if (role === 'primary') {
+    if (explicit && configuredModel.selection !== undefined) return modelSelection(configuredModel.selection);
+    return roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined);
+  }
+  return roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined);
+}
+
+function assertGrantSessionScope(grant: DelegationGrant, state: HostSessionState, role: ModelRole = 'primary'): void {
   const mode = state.mode.file?.name;
   if (mode !== undefined) assertDelegationMode(grant, mode);
-  // Check the effective model that will actually be dispatched:
-  // explicit selection takes priority, otherwise primary role route, otherwise provider.model.
-  const selection = modelSelectionOf(state.generation.model);
-  if (selection !== undefined) {
-    assertDelegationModelSelection(grant, `${selection.provider}/${selection.model}`);
-    return;
-  }
-  const routedPrimary = resolveRoleSelection(state.generation.model, 'primary');
-  if (routedPrimary !== undefined) {
-    assertDelegationModelSelection(grant, `${routedPrimary.provider}/${routedPrimary.model}`);
-    return;
+  // Check the exact effective model that will be dispatched for this role:
+  // explicit session selection overrides primary, otherwise role route overrides default selection.
+  const modelConfig = state.generation.model;
+  if (modelConfig !== undefined) {
+    const selected = resolveEffectiveRoleModelSelection(modelConfig, role, state.generation.explicit === true);
+    if (selected !== undefined) {
+      assertDelegationModelSelection(grant, `${selected.provider}/${selected.model}`);
+      return;
+    }
   }
   if (typeof state.generation.provider.model === 'string') {
     assertDelegationModelSelection(grant, state.generation.provider.model);
@@ -1894,10 +1905,7 @@ export function createHost({
       if (bindings === undefined) return;
       // 没有模型配置时，提供方由进程内调用者注入，不使用配置中的 HTTP 凭据。
       if (Object.keys(configuredModel).length === 0) return;
-      const roleSelected = resolveRoleSelection(configuredModel, role);
-      const selected = role === 'primary'
-        ? (explicit && configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : (roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined)))
-        : (roleSelected ?? (configuredModel.selection !== undefined ? modelSelection(configuredModel.selection) : undefined));
+      const selected = resolveEffectiveRoleModelSelection(configuredModel, role, explicit);
       const model = resolveModel(configuredModel, selected);
       if (!hasModelCredentialBinding(bindings, model.api, model.baseURL, model.apiKeyEnv ?? 'LIGULE_API_KEY')) {
         throw new KernelError('provider_credential_unbound', { detail: 'the selected model endpoint and credential reference must be bound in user configuration or command-line flags' });
@@ -4034,8 +4042,9 @@ export function createHost({
           if (grant !== undefined) assertGrantSessionScope(grant, state);
           const objective = requiredString(message.params.objective, 'objective');
           const reviewBoundary = boundaryOf(state.environment.config);
-          const diff = typeof message.params.diff === 'string' && message.params.diff.length > 0
-            ? message.params.diff
+          const isExplicitDiff = typeof message.params.diff === 'string';
+          const diff = isExplicitDiff
+            ? (message.params.diff as string)
             : await readProjectWorkspaceDiff(state.environment.projectRoot, reviewBoundary);
           const acceptanceCriteria = message.params.acceptanceCriteria === undefined
             ? undefined
@@ -4085,6 +4094,13 @@ export function createHost({
           const requireZeroShouldFix = message.params.requireZeroShouldFix === true;
           const resolveFindings = maxRounds !== undefined && maxRounds > 1
             ? async (findings: readonly ReviewFinding[], round: number) => {
+                if (isExplicitDiff) {
+                  return {
+                    resolutions: [],
+                    nextDiff: diff,
+                    stopReason: 'review_diff_baseline_fixed',
+                  };
+                }
                 const actionable = findings.filter((item) => item.severity === 'must_fix' || (requireZeroShouldFix && item.severity === 'should_fix'));
                 const lines = actionable.map((item) => [
                   `- [${item.severity}] ${item.id}: ${item.summary}`,
@@ -4146,11 +4162,6 @@ export function createHost({
                 }
                 for (const item of actionable) {
                   resolutions.push(parsedById.get(item.id) ?? { id: item.id, action: 'unconfirmed', reason: 'implementer did not provide structured resolution' });
-                }
-                if (typeof message.params.diff === 'string') {
-                  throw new KernelError('review_diff_baseline_fixed', {
-                    detail: 'auto-fix stopped because the review was started from an explicit --diff-file; cannot regenerate diff from the same baseline',
-                  });
                 }
                 const nextDiff = await readProjectWorkspaceDiff(state.environment.projectRoot, reviewBoundary);
                 return { resolutions, nextDiff };

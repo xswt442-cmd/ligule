@@ -239,6 +239,7 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
     ? undefined
     : applyStorageDatabaseCleanup(
       env.sqlite,
+      workspace,
       plan.databaseCandidates,
       env.activeSessionIds ?? new Set<string>(),
       now,
