@@ -8,6 +8,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
+import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer, type Server, type Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { createInteractivePermissionContext } from '../capability/permission-capabilities.js';
@@ -18,7 +19,16 @@ import { reconcileUnknownOutcomesToSessionLogs } from '../durable/recovery-bridg
 import type { DurableTaskRecord } from '../durable/types.js';
 import { MEMORY_EXTRACT_TASK_KIND } from '../memory/extract.js';
 import { createCronScheduler, createWebhookServer, type AutomationRecord, type WebhookServer } from '../automation/index.js';
-import { createFeishuAdapter, createImService, createTelegramAdapter, type ImAllowlist, type ImService } from '../im/index.js';
+import {
+  createFeishuAdapter,
+  createImService,
+  createTelegramAdapter,
+  parseFeishuInboundEvent,
+  parseTelegramApprovalCallback,
+  parseTelegramInboundMessage,
+  type ImAllowlist,
+  type ImService,
+} from '../im/index.js';
 import { IM_SERVICE } from '../runtime/seams.js';
 import { createPermissionContext } from '../kernel/permission.js';
 import { isTrusted } from '../kernel/workspace-trust.js';
@@ -96,10 +106,24 @@ export interface DaemonServerOptions {
   readonly im?: {
     readonly allowlist?: ImAllowlist;
     readonly telegramTokenEnv?: string;
+    readonly telegramPolling?: {
+      readonly enabled: boolean;
+      readonly grantId: string;
+      readonly intervalMs?: number;
+      readonly apiBaseUrl?: string;
+      readonly allowInsecureLoopback?: boolean;
+    };
     readonly feishuTokenEnv?: string;
     readonly feishuAppIdEnv?: string;
     readonly feishuAppSecretEnv?: string;
     readonly feishuEncryptKeyEnv?: string;
+    readonly feishuWebhook?: {
+      readonly enabled: boolean;
+      readonly grantId: string;
+      readonly host?: string;
+      readonly port?: number;
+      readonly maxBodyBytes?: number;
+    };
   };
 }
 
@@ -598,18 +622,41 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       }
     },
   });
+  let telegramAdapter: ReturnType<typeof createTelegramAdapter> | undefined;
+  let feishuAdapter: ReturnType<typeof createFeishuAdapter> | undefined;
   if (options.im?.telegramTokenEnv) {
-    imService.registerAdapter(createTelegramAdapter({ tokenEnv: options.im.telegramTokenEnv }));
+    telegramAdapter = createTelegramAdapter({
+      tokenEnv: options.im.telegramTokenEnv,
+      ...(options.im.telegramPolling?.apiBaseUrl === undefined ? {} : { apiBaseUrl: options.im.telegramPolling.apiBaseUrl }),
+      ...(options.im.telegramPolling?.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: options.im.telegramPolling.allowInsecureLoopback }),
+    });
+    imService.registerAdapter(telegramAdapter);
   }
   if (options.im?.feishuTokenEnv || (options.im?.feishuAppIdEnv && options.im?.feishuAppSecretEnv)) {
-    imService.registerAdapter(createFeishuAdapter({
+    feishuAdapter = createFeishuAdapter({
       ...(options.im.feishuTokenEnv === undefined ? {} : { tokenEnv: options.im.feishuTokenEnv }),
       ...(options.im.feishuAppIdEnv === undefined ? {} : { appIdEnv: options.im.feishuAppIdEnv }),
       ...(options.im.feishuAppSecretEnv === undefined ? {} : { appSecretEnv: options.im.feishuAppSecretEnv }),
       ...(options.im.feishuEncryptKeyEnv === undefined ? {} : { encryptKeyEnv: options.im.feishuEncryptKeyEnv }),
-    }));
+    });
+    imService.registerAdapter(feishuAdapter);
   }
   runtime.register(IM_SERVICE, imService);
+  let telegramPollTimer: NodeJS.Timeout | undefined;
+  let telegramPollInFlight = false;
+  let telegramOffset: number | undefined;
+  let feishuWebhookServer: HttpServer | undefined;
+  const closeImInbound = async (): Promise<void> => {
+    if (telegramPollTimer !== undefined) {
+      clearInterval(telegramPollTimer);
+      telegramPollTimer = undefined;
+    }
+    if (feishuWebhookServer !== undefined) {
+      const activeFeishu = feishuWebhookServer;
+      feishuWebhookServer = undefined;
+      await new Promise<void>((resolve) => activeFeishu.close(() => resolve()));
+    }
+  };
 
   const descriptor: DaemonDescriptor = Object.freeze({
     pid: process.pid,
@@ -1603,6 +1650,146 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           },
         });
       }
+      if (options.im?.telegramPolling?.enabled === true && telegramAdapter !== undefined) {
+        const tg = telegramAdapter;
+        const tgGrantId = options.im.telegramPolling.grantId;
+        const pollIntervalMs = Math.max(50, options.im.telegramPolling.intervalMs ?? 2_000);
+        const runTelegramPoll = async (): Promise<void> => {
+          if (stopping !== undefined || telegramPollInFlight) return;
+          telegramPollInFlight = true;
+          try {
+            const updates = await tg.pollUpdates(telegramOffset);
+            for (const update of updates) {
+              const rec = update as { update_id?: unknown };
+              if (typeof rec?.update_id === 'number' && Number.isSafeInteger(rec.update_id)) {
+                telegramOffset = Math.max(telegramOffset ?? 0, rec.update_id + 1);
+              }
+              const callback = parseTelegramApprovalCallback(update);
+              if (callback !== undefined) {
+                const allowChat = options.im?.allowlist?.allowedChatIds.includes(callback.chatKey) === true;
+                const allowSender = options.im?.allowlist?.allowedSenderIds.includes(callback.senderId) === true;
+                if (!allowChat || !allowSender) {
+                  await tg.answerCallbackQuery(callback.callbackQueryId, 'forbidden').catch(() => {});
+                  continue;
+                }
+                imService.assertApprovalBoundary({ source: 'im' });
+                const found = [...pendingHostInteractions.values()].find((item) => item.requestId === callback.requestId);
+                if (found === undefined) {
+                  await tg.answerCallbackQuery(callback.callbackQueryId, 'not_found').catch(() => {});
+                  continue;
+                }
+                const settled = settleInteractionOnce({
+                  sessionId: found.sessionId,
+                  requestId: found.requestId,
+                  kind: found.kind,
+                  source: 'controller',
+                  response: { decision: callback.decision },
+                });
+                await tg.answerCallbackQuery(callback.callbackQueryId, settled.settled ? callback.decision : 'already_settled').catch(() => {});
+                continue;
+              }
+              const inbound = parseTelegramInboundMessage(update);
+              if (inbound !== undefined) {
+                await imService.ingestInbound({
+                  messageKey: inbound.messageKey,
+                  chatKey: inbound.chatKey,
+                  seq: inbound.updateId,
+                  sourceId: tg.id,
+                  senderId: inbound.senderId,
+                  addressed: inbound.addressed,
+                  grantId: tgGrantId,
+                  text: inbound.text,
+                });
+              }
+            }
+          } catch {
+            // Keep polling loop alive; transient network/token errors are retried on the next tick.
+          } finally {
+            telegramPollInFlight = false;
+          }
+        };
+        telegramPollTimer = setInterval(() => { void runTelegramPoll(); }, pollIntervalMs);
+        telegramPollTimer.unref();
+        void runTelegramPoll();
+      }
+      if (options.im?.feishuWebhook?.enabled === true && feishuAdapter !== undefined) {
+        const fsAdapter = feishuAdapter;
+        const fsGrantId = options.im.feishuWebhook.grantId;
+        const host = options.im.feishuWebhook.host ?? '127.0.0.1';
+        const port = options.im.feishuWebhook.port ?? 0;
+        const maxBodyBytes = options.im.feishuWebhook.maxBodyBytes ?? 256 * 1024;
+        feishuWebhookServer = createHttpServer((req, res) => {
+          if (req.method !== 'POST') {
+            res.writeHead(405, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'method_not_allowed' }));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          let aborted = false;
+          req.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes > maxBodyBytes) {
+              aborted = true;
+              res.writeHead(413, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'payload_too_large' }));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          req.on('end', () => {
+            if (aborted) return;
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            const timestamp = typeof req.headers['x-lark-request-timestamp'] === 'string' ? req.headers['x-lark-request-timestamp'] : '';
+            const nonce = typeof req.headers['x-lark-request-nonce'] === 'string' ? req.headers['x-lark-request-nonce'] : '';
+            const signature = typeof req.headers['x-lark-signature'] === 'string' ? req.headers['x-lark-signature'] : '';
+            if (!fsAdapter.verifyEventSignature(timestamp, nonce, rawBody, signature)) {
+              res.writeHead(401, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'invalid_signature' }));
+              return;
+            }
+            let parsedBody: unknown;
+            try { parsedBody = JSON.parse(rawBody); }
+            catch {
+              res.writeHead(400, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'invalid_json' }));
+              return;
+            }
+            const parsed = parseFeishuInboundEvent(parsedBody);
+            if (parsed === undefined) {
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: true, ignored: true }));
+              return;
+            }
+            if (parsed.kind === 'challenge') {
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ challenge: parsed.challenge }));
+              return;
+            }
+            void imService.ingestInbound({
+              messageKey: parsed.messageKey,
+              chatKey: parsed.chatKey,
+              seq: Date.now(),
+              sourceId: fsAdapter.id,
+              senderId: parsed.senderId,
+              addressed: parsed.addressed,
+              grantId: fsGrantId,
+              text: parsed.text,
+            }).then((result) => {
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+            }, (err: unknown) => {
+              res.writeHead(500, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'im_ingest_failed' }));
+            });
+          });
+        });
+        await new Promise<void>((resolve, reject) => {
+          feishuWebhookServer!.once('error', reject);
+          feishuWebhookServer!.listen(port, host, () => resolve());
+        });
+      }
       startHeartbeatLoop();
       refreshIdleTimer();
     } catch (error) {
@@ -1612,6 +1799,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (reconcileRetryTimer !== undefined) { clearTimeout(reconcileRetryTimer); reconcileRetryTimer = undefined; }
       if (cronReconcileTimer !== undefined) { clearInterval(cronReconcileTimer); cronReconcileTimer = undefined; }
       await cronScheduler.close();
+      await closeImInbound();
       if (webhookServer !== undefined) {
         const activeWebhook = webhookServer;
         webhookServer = undefined;
@@ -1663,6 +1851,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       }
       unregisterDaemonMemoryWake();
       await cronScheduler.close();
+      await closeImInbound();
       if (webhookServer !== undefined) {
         const activeWebhook = webhookServer;
         webhookServer = undefined;

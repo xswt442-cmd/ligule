@@ -17,6 +17,63 @@ export interface FeishuAdapterOptions {
   readonly timeoutMs?: number;
 }
 
+export type FeishuParsedEvent =
+  | { readonly kind: 'challenge'; readonly challenge: string }
+  | {
+    readonly kind: 'message';
+    readonly messageKey: string;
+    readonly chatKey: string;
+    readonly senderId: string;
+    readonly text: string;
+    readonly addressed: boolean;
+  };
+
+export function parseFeishuInboundEvent(body: unknown): FeishuParsedEvent | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  const rec = body as {
+    type?: unknown;
+    challenge?: unknown;
+    header?: { event_type?: unknown; event_id?: unknown };
+    event?: {
+      sender?: { sender_id?: { open_id?: unknown; user_id?: unknown } };
+      message?: {
+        message_id?: unknown;
+        chat_id?: unknown;
+        message_type?: unknown;
+        content?: unknown;
+      };
+    };
+  };
+  if (rec.type === 'url_verification' && typeof rec.challenge === 'string') {
+    return { kind: 'challenge', challenge: rec.challenge };
+  }
+  if (rec.header?.event_type !== 'im.message.receive_v1') return undefined;
+  const msg = rec.event?.message;
+  if (!msg || msg.message_type !== 'text' || typeof msg.chat_id !== 'string' || typeof msg.message_id !== 'string') {
+    return undefined;
+  }
+  const senderOpenId = rec.event?.sender?.sender_id?.open_id ?? rec.event?.sender?.sender_id?.user_id;
+  if (typeof senderOpenId !== 'string' || senderOpenId === '') return undefined;
+  let text = '';
+  if (typeof msg.content === 'string') {
+    try {
+      const parsed = JSON.parse(msg.content) as { text?: unknown };
+      if (typeof parsed.text === 'string') text = parsed.text;
+    } catch {
+      return undefined;
+    }
+  }
+  if (text.trim() === '') return undefined;
+  return {
+    kind: 'message',
+    messageKey: `feishu:${msg.message_id}`,
+    chatKey: msg.chat_id,
+    senderId: senderOpenId,
+    text,
+    addressed: true,
+  };
+}
+
 export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & {
   sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }>;
   verifyEventSignature(timestamp: string, nonce: string, rawBody: string, signature: string): boolean;

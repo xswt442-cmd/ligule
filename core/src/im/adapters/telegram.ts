@@ -22,6 +22,45 @@ export interface TelegramApprovalCallback {
   readonly source: 'im';
 }
 
+export interface TelegramInboundUpdate {
+  readonly updateId: number;
+  readonly messageKey: string;
+  readonly chatKey: string;
+  readonly senderId: string;
+  readonly text: string;
+  readonly addressed: boolean;
+}
+
+export function parseTelegramInboundMessage(update: unknown): TelegramInboundUpdate | undefined {
+  if (typeof update !== 'object' || update === null) return undefined;
+  const rec = update as {
+    update_id?: unknown;
+    message?: {
+      message_id?: unknown;
+      text?: unknown;
+      chat?: { id?: unknown; type?: unknown };
+      from?: { id?: unknown };
+    };
+  };
+  if (typeof rec.update_id !== 'number' || !Number.isSafeInteger(rec.update_id)) return undefined;
+  const msg = rec.message;
+  if (!msg || typeof msg.text !== 'string' || msg.text.trim() === '') return undefined;
+  const chatId = msg.chat?.id;
+  const senderId = msg.from?.id;
+  if ((typeof chatId !== 'string' && typeof chatId !== 'number') || (typeof senderId !== 'string' && typeof senderId !== 'number')) {
+    return undefined;
+  }
+  const msgId = msg.message_id === undefined ? String(rec.update_id) : String(msg.message_id);
+  return {
+    updateId: rec.update_id,
+    messageKey: `tg:${chatId}:${msgId}`,
+    chatKey: String(chatId),
+    senderId: String(senderId),
+    text: msg.text,
+    addressed: true,
+  };
+}
+
 export function parseTelegramApprovalCallback(update: unknown): TelegramApprovalCallback | undefined {
   if (typeof update !== 'object' || update === null) return undefined;
   const cb = (update as { callback_query?: unknown }).callback_query;
