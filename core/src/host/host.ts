@@ -438,7 +438,7 @@ function observedProvider(provider: HostProvider, onDelta: (event: ProviderEvent
 
 // 主循环、压缩和派生执行都通过此包装器调用模型。
 // 调用时再解析提供方，确保同一轮使用同一配置，后续轮次可采用新配置。
-function currentProvider(read: () => HostProvider, authorize: () => void, task?: () => TaskBudget | undefined): HostProvider {
+function currentProvider(read: () => HostProvider, authorize: () => void | Promise<void>, task?: () => TaskBudget | undefined): HostProvider {
   return {
     get name() { return read().name; },
     get model() { return read().model; },
@@ -462,7 +462,7 @@ function currentProvider(read: () => HostProvider, authorize: () => void, task?:
     },
     async *stream(request, options) {
       const provider = read();
-      if (provider.pending !== true) authorize();
+      if (provider.pending !== true) await authorize();
       const budget = task?.();
       budget?.consumeModelCall();
       const active = budget?.request(options?.signal);
@@ -1100,6 +1100,16 @@ export function createHost({
             if (closing !== undefined || memoryAbortController.signal.aborted) break;
             const envMemory = memoryConfigOf(env.config);
             if (!envMemory.enabled) continue;
+            if (agentControl !== undefined) {
+              const activeGrant = await activeDelegation();
+              const effectiveModel = env.generation?.model ?? modelConfigOf(env.config);
+              if (activeGrant !== undefined && Object.keys(effectiveModel).length > 0) {
+                const selected = resolveEffectiveRoleModelSelection(effectiveModel, 'memory', false);
+                if (selected !== undefined) {
+                  assertDelegationModelSelection(activeGrant, `${selected.provider}/${selected.model}`);
+                }
+              }
+            }
             await memoryService.runDueExtractions!({
               skipResume: true,
               workspaceIdentity: wsId,
@@ -1968,6 +1978,26 @@ export function createHost({
         throw new KernelError('provider_credential_unbound', { detail: 'the selected model endpoint and credential reference must be bound in user configuration or command-line flags' });
       }
     };
+    const assertActiveGrantForRole = async (
+      configuredModel: Record<string, unknown>,
+      role: ModelRole,
+      explicit = state.generation.explicit === true,
+    ): Promise<void> => {
+      const grant = await activeDelegation();
+      if (grant === undefined) return;
+      const modeName = state.mode.file?.name;
+      if (modeName !== undefined) assertDelegationMode(grant, modeName);
+      if (Object.keys(configuredModel).length > 0) {
+        const selected = resolveEffectiveRoleModelSelection(configuredModel, role, explicit);
+        if (selected !== undefined) {
+          assertDelegationModelSelection(grant, `${selected.provider}/${selected.model}`);
+          return;
+        }
+      }
+      if (typeof state.generation.provider.model === 'string') {
+        assertDelegationModelSelection(grant, state.generation.provider.model);
+      }
+    };
     const roleProviderClosers = new Set<() => void>();
     const roleProviderCache = new Map<string, { key: string; instance: HostProvider; inFlight: number; retired: boolean }>();
     roleClosersBySession.set(state, roleProviderClosers);
@@ -1996,7 +2026,11 @@ export function createHost({
         roleProviderClosers.add(closeLeased);
         const wrapped = currentProvider(
           resolveLeased,
-          () => authorizeRoleModel(modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config), role),
+          async () => {
+            const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+            await assertActiveGrantForRole(configuredModel, role);
+            authorizeRoleModel(configuredModel, role);
+          },
           () => state.taskBudget,
         );
         return { ...wrapped, close: closeLeased };
@@ -2031,7 +2065,11 @@ export function createHost({
       roleProviderClosers.add(closeCached);
       const wrapped = currentProvider(
         resolveCached,
-        () => authorizeRoleModel(modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config), role),
+        async () => {
+          const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+          await assertActiveGrantForRole(configuredModel, role);
+          authorizeRoleModel(configuredModel, role);
+        },
         () => state.taskBudget,
       );
       if (role === 'reviewer') {
@@ -2040,6 +2078,7 @@ export function createHost({
           withGeneration: (extraGen) => guardedRoleProvider(role, { ...(gen ?? {}), ...extraGen }, modelOverride),
           async *stream(request, options) {
             const configuredModel = modelOverride ?? state.generation.model ?? modelConfigOf(state.environment.config);
+            await assertActiveGrantForRole(configuredModel, role);
             authorizeRoleModel(configuredModel, role);
             const entry = resolveCachedEntry();
             if (entry.inFlight === 0) {
@@ -2070,7 +2109,8 @@ export function createHost({
       return { ...wrapped, close: closeCached };
     };
     // 调用时解析生成设置，让循环、压缩和派生执行都能读取会话的最新配置。
-    const live = currentProvider(() => state.generation.provider, () => {
+    const live = currentProvider(() => state.generation.provider, async () => {
+      await assertActiveGrantForRole(state.generation.model ?? {}, 'primary', state.generation.explicit === true);
       authorizeRoleModel(state.generation.model ?? {}, 'primary', state.generation.explicit === true);
     }, () => state.taskBudget);
     let recoveredPolicyState: PolicyState | undefined;
@@ -4236,6 +4276,7 @@ export function createHost({
               },
             }),
             authorizeModel: (role) => {
+              if (grant !== undefined) assertGrantSessionScope(grant, state, role);
               const auth = authorizeRoleModelBySession.get(sessionId);
               if (auth === undefined) {
                 throw new KernelError('provider_credential_unbound', { detail: 'model credential authorizer unavailable for session' });
@@ -4398,7 +4439,13 @@ export function createHost({
           const env = await environmentFor(message.params.projectRoot);
           const cfg = memoryConfigOf(env.config);
           if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
-          const scope = requiredString(message.params.scope, 'scope');
+          const workspace = workspaceIdentity(env.projectRoot);
+          const scope = requiredString(message.params.scope, 'scope').trim();
+          if (scope !== workspace && scope !== 'global') {
+            throw new KernelError('memory_scope_forbidden', {
+              detail: `scope "${scope}" is outside this session workspace and global scope`,
+            });
+          }
           const slug = requiredString(message.params.slug, 'slug');
           return await forgetMemoryItem({ db: sqlite, scope, slug });
         }
@@ -4406,7 +4453,14 @@ export function createHost({
           const env = await environmentFor(message.params.projectRoot);
           const cfg = memoryConfigOf(env.config);
           if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
+          const activeGrant = await activeDelegation();
           const { effectiveModel } = authorizeMemoryProvider(env);
+          if (activeGrant !== undefined && Object.keys(effectiveModel).length > 0) {
+            const selected = resolveEffectiveRoleModelSelection(effectiveModel, 'memory', false);
+            if (selected !== undefined) {
+              assertDelegationModelSelection(activeGrant, `${selected.provider}/${selected.model}`);
+            }
+          }
           const providerForConsolidate = resolveHostRoleProvider({ ...env.config, model: effectiveModel }, 'memory');
           if (providerForConsolidate.pending) {
             providerForConsolidate.close?.();

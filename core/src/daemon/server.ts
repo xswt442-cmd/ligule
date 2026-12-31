@@ -912,7 +912,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const afterCursor = typeof params.afterCursor === 'number' ? params.afterCursor : 0;
           const explicitAfterEventSeq = typeof params.afterEventSeq === 'number' ? params.afterEventSeq : undefined;
           const projectRoot = typeof params.projectRoot === 'string' ? params.projectRoot : undefined;
-          client.attachedSessions.add(sessionId);
+          const wasAttached = client.attachedSessions.has(sessionId);
 
           const persistedCursor = sessionBridge.currentCursor(sessionId);
           replayBuffer.seedCursor(sessionId, persistedCursor);
@@ -938,6 +938,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
               },
               { notify() {}, request: async () => ({ decision: 'unavailable', code: 'daemon_attach_readonly' }) },
             ) as Record<string, unknown>;
+          }
+
+          if (!wasAttached) {
+            client.attachedSessions.add(sessionId);
           }
 
           const pendingInteractions = durable.store.listByStatus(['waiting_signal'])
