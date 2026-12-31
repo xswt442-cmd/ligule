@@ -65,7 +65,7 @@ export async function readForClient(
     provisionalOutputError,
     label: foldLabel(events),
     endSeq: page.at(-1)?.seq ?? null,
-    hasMore: page.length > 0 && page[0]!.seq > 1,
+    hasMore: page.length > 0 && events.length > 0 && page[0]!.seq > events[0]!.seq,
   };
 }
 

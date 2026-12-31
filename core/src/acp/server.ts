@@ -459,7 +459,9 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           const pages: Record<string, unknown>[][] = [];
           let before: number | undefined;
           let previousFirstSeq = Number.POSITIVE_INFINITY;
-          for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+          let completed = false;
+          const MAX_LOAD_PAGES = 500;
+          for (let pageIndex = 0; pageIndex < MAX_LOAD_PAGES; pageIndex += 1) {
             const readRes = await host.handle({
               method: 'session.read',
               params: {
@@ -473,14 +475,25 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
               hasMore?: boolean;
             };
             const batch = Array.isArray(readRes?.events) ? [...readRes.events] : [];
-            if (batch.length === 0) break;
+            if (batch.length === 0) {
+              completed = true;
+              break;
+            }
             pages.push(batch);
             const firstSeq = typeof batch[0]?.seq === 'number' ? batch[0].seq : undefined;
-            if (readRes?.hasMore !== true || firstSeq === undefined || firstSeq >= previousFirstSeq || firstSeq <= 1) {
+            if (readRes?.hasMore !== true) {
+              completed = true;
+              break;
+            }
+            if (firstSeq === undefined || firstSeq >= previousFirstSeq || firstSeq <= 0) {
+              completed = firstSeq === 0 || readRes?.hasMore !== true;
               break;
             }
             previousFirstSeq = firstSeq;
             before = firstSeq;
+          }
+          if (!completed) {
+            throw new AcpRpcError(-32002, 'acp_history_incomplete');
           }
           const allEvents = pages.reverse().flat();
           for (const ev of allEvents) {

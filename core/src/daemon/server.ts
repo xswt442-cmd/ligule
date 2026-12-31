@@ -282,7 +282,7 @@ function fitReplayFramesToByteBudget<T extends { cursor: number; kind: string; p
   frames: readonly T[],
   byteBudget = REPLAY_RESPONSE_BYTE_BUDGET,
 ): { readonly frames: T[]; readonly truncated: boolean } {
-  const maxSingleFrameBytes = Math.max(byteBudget, MAX_DAEMON_FRAME_BYTES - 4096);
+  const maxSingleFrameBytes = Math.max(1024, Math.min(byteBudget, MAX_DAEMON_FRAME_BYTES - 4096));
   const kept: T[] = [];
   let used = 0;
   let truncated = false;
@@ -295,8 +295,29 @@ function fitReplayFramesToByteBudget<T extends { cursor: number; kind: string; p
       break;
     }
     if (bytes > maxSingleFrameBytes) {
-      const compactPayload = truncateOversizedStrings(frame.payload, Math.floor(maxSingleFrameBytes / 4)) as Record<string, unknown>;
-      kept.push({ ...frame, payload: { ...compactPayload, truncated: true } });
+      let strLimit = Math.max(256, Math.floor(maxSingleFrameBytes / 2));
+      let compacted: T | undefined;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const compactPayload = truncateOversizedStrings(frame.payload, strLimit) as Record<string, unknown>;
+        const candidate: T = { ...frame, payload: { ...compactPayload, contentTruncated: true, truncated: true } };
+        if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 1 <= maxSingleFrameBytes) {
+          compacted = candidate;
+          break;
+        }
+        strLimit = Math.max(128, Math.floor(strLimit / 2));
+      }
+      if (compacted === undefined) {
+        compacted = {
+          ...frame,
+          payload: {
+            ...(typeof frame.payload.seq === 'number' ? { seq: frame.payload.seq } : {}),
+            ...(typeof frame.payload.kind === 'string' ? { kind: frame.payload.kind } : {}),
+            contentTruncated: true,
+            truncated: true,
+          },
+        };
+      }
+      kept.push(compacted);
       truncated = true;
       break;
     }
@@ -1036,6 +1057,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             ) as Record<string, unknown>;
           }
 
+          const latestMemoryReplay = replayBuffer.replay(sessionId, afterCursor);
           if (!wasAttached) {
             client.attachedSessions.add(sessionId);
           }
@@ -1078,42 +1100,63 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             ? (hostAttach!.frames as { cursor: number; kind: string; payload: Record<string, unknown> }[])
             : [];
           const useHostFallback = needsDiskFallback && hostFrames.length > 0;
-          const packed = fitReplayFramesToByteBudget(useHostFallback ? hostFrames : memoryReplay.frames, frameByteBudget);
-          const hasMore = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.hasMore);
-          const truncated = hasMore || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.truncated);
-          const nextCursor = packed.frames.length > 0
-            ? packed.frames[packed.frames.length - 1]!.cursor
-            : afterCursor;
-          const nextEventSeq = useHostFallback
-            ? (lastEventSeqOf(packed.frames) ?? (diskAfterEventSeq ?? null))
-            : null;
-          if (useHostFallback && truncated && packed.frames.length > 0 && typeof nextEventSeq === 'number') {
-            client.diskReplayCursors.set(sessionId, { cursor: packed.frames[packed.frames.length - 1]!.cursor, eventSeq: nextEventSeq });
+          const candidateFrames: { cursor: number; kind: string; payload: Record<string, unknown> }[] = useHostFallback
+            ? [...hostFrames]
+            : [...latestMemoryReplay.frames];
+          if (useHostFallback && latestMemoryReplay.frames.length > 0) {
+            const lastDiskCursor = hostFrames[hostFrames.length - 1]!.cursor;
+            const seen = new Set(hostFrames.map((f) => f.cursor));
+            for (const f of latestMemoryReplay.frames) {
+              if (f.cursor > lastDiskCursor && !seen.has(f.cursor)) {
+                candidateFrames.push(f);
+                seen.add(f.cursor);
+              }
+            }
+          }
+          const packed = fitReplayFramesToByteBudget(candidateFrames, frameByteBudget);
+          let outFrames = packed.frames;
+          let hasMore = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : latestMemoryReplay.hasMore);
+          let truncated = hasMore || (useHostFallback ? hostAttach?.truncated === true : latestMemoryReplay.truncated);
+          const buildAttachResult = () => {
+            const nextCursor = outFrames.length > 0 ? outFrames[outFrames.length - 1]!.cursor : afterCursor;
+            const nextEventSeq = useHostFallback
+              ? (lastEventSeqOf(outFrames) ?? (diskAfterEventSeq ?? null))
+              : null;
+            return {
+              sessionId,
+              latestCursor: Math.max(
+                latestMemoryReplay.latestCursor,
+                typeof hostAttach?.latestCursor === 'number' ? hostAttach.latestCursor : 0,
+                persistedCursor,
+              ),
+              frames: outFrames,
+              truncated,
+              hasMore,
+              nextCursor,
+              ...((!useHostFallback && latestMemoryReplay.truncated) ? { evicted: true } : {}),
+              recoveredFromDisk: useHostFallback,
+              ...(nextEventSeq === null ? {} : { nextEventSeq }),
+              activeRunId: hostAttach?.activeRunId ?? null,
+              provisionalOutput,
+              ...(budgetedEnvelope.provisionalOutputTruncated ? { provisionalOutputTruncated: true } : {}),
+              pendingInteractions,
+              persistedCursor,
+            };
+          };
+          let resultPayload = buildAttachResult();
+          while (outFrames.length > 1 && Buffer.byteLength(JSON.stringify({ id: '00000000-0000-0000-0000-000000000000', ok: true, result: resultPayload }), 'utf8') >= MAX_DAEMON_FRAME_BYTES - 512) {
+            outFrames = outFrames.slice(0, outFrames.length - 1);
+            hasMore = true;
+            truncated = true;
+            resultPayload = buildAttachResult();
+          }
+          const nextEventSeq = resultPayload.nextEventSeq;
+          if (useHostFallback && truncated && outFrames.length > 0 && typeof nextEventSeq === 'number') {
+            client.diskReplayCursors.set(sessionId, { cursor: outFrames[outFrames.length - 1]!.cursor, eventSeq: nextEventSeq });
           } else if (!truncated) {
             client.diskReplayCursors.delete(sessionId);
           }
-          const latestCursor = Math.max(
-            memoryReplay.latestCursor,
-            typeof hostAttach?.latestCursor === 'number' ? hostAttach.latestCursor : 0,
-            persistedCursor,
-          );
-
-          replyOk({
-            sessionId,
-            latestCursor,
-            frames: packed.frames,
-            truncated,
-            hasMore,
-            nextCursor,
-            ...((!useHostFallback && memoryReplay.truncated) ? { evicted: true } : {}),
-            recoveredFromDisk: useHostFallback,
-            ...(nextEventSeq === null ? {} : { nextEventSeq }),
-            activeRunId: hostAttach?.activeRunId ?? null,
-            provisionalOutput,
-            ...(budgetedEnvelope.provisionalOutputTruncated ? { provisionalOutputTruncated: true } : {}),
-            pendingInteractions,
-            persistedCursor,
-          });
+          replyOk(resultPayload);
           return;
         }
         case 'session.replay': {
@@ -1217,6 +1260,10 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             : {}) as Record<string, unknown>;
           if (sessionId === '' || requestId === '') {
             replyErr('interaction_params_invalid', 'sessionId and requestId are required');
+            return;
+          }
+          if (method === 'approval.respond' && response.decision === 'allow' && params.incomplete === true) {
+            replyErr('approval_details_required', 'incomplete approval cannot be allowed without loading full details');
             return;
           }
           const result = settleInteractionOnce({
