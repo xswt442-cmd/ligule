@@ -102,6 +102,39 @@ describe('frontend ClientTransport adapters', () => {
     }
   });
 
+  it('replays mixed notifications and carries the reconnect-time stream watermarks', async () => {
+    const sockets = [];
+    const notifications = [];
+    const watermarks = { text: 2, reasoning: 1 };
+    const transport = createWsTransport({
+      baseBackoffMs: 10,
+      createSocket: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; },
+      getReplayCursor: () => ({ sessionId: 's', cursor: 1, watermarks }),
+    });
+    transport.onNotification(message => notifications.push(message));
+    try {
+      sockets[0].open();
+      sockets[0].close();
+      await new Promise(resolve => setTimeout(resolve, 35));
+      const socket = sockets[1];
+      socket.open();
+      const attach = JSON.parse(socket.sent[0]);
+      socket.receiveJson({ id: attach.id, result: {
+        recoveredFromDisk: true, truncated: true, nextEventSeq: 1,
+        frames: [{ cursor: 2, kind: 'event', payload: { kind: 'assistant', seq: 1, text: 'saved' } }],
+        provisionalOutput: { responseId: 'r', text: 'saved', reasoning: '', truncated: false },
+      } });
+      const next = JSON.parse(socket.sent[1]);
+      socket.receiveJson({ id: next.id, result: {
+        recoveredFromDisk: true, truncated: false,
+        frames: [{ cursor: 3, kind: 'event', payload: { notify: 'question.settled', requestId: 'q' } }],
+      } });
+      assert.equal(notifications[0].event.kind, 'assistant');
+      assert.equal(notifications[1].notify, 'question.settled');
+      assert.deepEqual(notifications[2].watermarks, watermarks);
+    } finally { transport.close(); }
+  });
+
   it('ipc-transport wraps window.liguleDesktop with full native capabilities', async () => {
     const incomingHandlers = [];
     const sentFrames = [];

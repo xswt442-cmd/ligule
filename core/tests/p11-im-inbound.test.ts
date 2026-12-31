@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,7 @@ test('P11 B7: daemon polls Telegram updates and routes allowed messages into imS
   process.env.LIGULE_HOME = join(dir, 'home');
   await mkdir(process.env.LIGULE_HOME, { recursive: true });
 
+  await setTrusted(ws, true);
   const grantStore = delegationPathOf();
   const created = await createDelegationGrant(grantStore, {
     name: 'tg-test',
@@ -38,10 +39,15 @@ test('P11 B7: daemon polls Telegram updates and routes allowed messages into imS
   const grantId = created.grants[0]!.id;
 
   let pollCount = 0;
+  let offset: string | null = null;
+  let resolveRelease!: () => void;
+  const release = { promise: new Promise<void>(resolve => { resolveRelease = resolve; }), resolve: () => resolveRelease() };
+  let runs = 0;
   const tgServer = createServer((req, res) => {
-    pollCount += 1;
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url?.includes('/getUpdates')) {
+      pollCount += 1;
+      offset = new URL(req.url, 'http://localhost').searchParams.get('offset');
       const result = pollCount === 1
         ? [
           { update_id: 10, message: { message_id: 101, chat: { id: 'chat-ok' }, from: { id: 'user-ok' }, text: 'hello tg' } },
@@ -61,7 +67,12 @@ test('P11 B7: daemon polls Telegram updates and routes allowed messages into imS
     model: 'mock',
     withModel() { return this; },
     withGeneration() { return this; },
-    async *stream() { yield { type: 'text' as const, text: 'ok' }; yield { type: 'finish' as const, reason: 'stop' as const }; },
+    async *stream() {
+      runs++;
+      await release.promise;
+      yield { type: 'text' as const, text: 'ok' };
+      yield { type: 'finish' as const, reason: 'stop' as const };
+    },
   };
   const server = createDaemonServer({
     instanceId: `p11-tg-${process.pid}-${Date.now()}`,
@@ -106,15 +117,22 @@ test('P11 B7: daemon polls Telegram updates and routes allowed messages into imS
   });
   await server.start();
   try {
-    const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline && pollCount < 2) {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && (offset !== '12' || runs === 0)) {
       await new Promise((r) => setTimeout(r, 30));
     }
-    assert.ok(pollCount >= 1, 'daemon must poll Telegram getUpdates');
+    assert.equal(offset, '12');
+    assert.equal(runs, 1);
+    release.resolve();
+    while (Date.now() < deadline && server.imService.status().pendingMessages > 0) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
     const rows = server.sqlite.prepare('SELECT message_key, sender_id, dispatch_state FROM im_messages;').all() as { message_key: string; sender_id: string; dispatch_state: string }[];
-    assert.ok(rows.some((r) => r.message_key === 'tg:chat-ok:101' && r.sender_id === 'user-ok'), 'allowed message must be ingested');
+    assert.ok(rows.some((r) => r.message_key === 'tg:chat-ok:101' && r.sender_id === 'user-ok' && r.dispatch_state === 'dispatched'));
+    assert.ok(server.sqlite.prepare("SELECT 1 FROM im_messages WHERE body = 'hello tg' AND session_id IS NOT NULL AND run_id IS NOT NULL").get());
     assert.equal(rows.some((r) => r.sender_id === 'user-denied'), false, 'non-allowlisted sender must be rejected');
   } finally {
+    release.resolve();
     await server.stop();
     await new Promise<void>((resolve) => tgServer.close(() => resolve()));
     if (prevToken === undefined) delete process.env.LIGULE_TEST_TG_TOKEN;
@@ -130,10 +148,8 @@ test('P11 B7: daemon Feishu webhook enforces signature verification and handles 
   const ws = join(dir, 'ws');
   await mkdir(ws, { recursive: true });
   const prevEnc = process.env.LIGULE_TEST_FS_ENCRYPT;
-  const prevTok = process.env.LIGULE_TEST_FS_TOKEN;
   const prevHome = process.env.LIGULE_HOME;
   process.env.LIGULE_TEST_FS_ENCRYPT = 'secret-enc-key';
-  process.env.LIGULE_TEST_FS_TOKEN = 'test-fs-token';
   process.env.LIGULE_HOME = join(dir, 'home');
   await mkdir(process.env.LIGULE_HOME, { recursive: true });
   await setTrusted(ws, true);
@@ -178,7 +194,6 @@ test('P11 B7: daemon Feishu webhook enforces signature verification and handles 
     endpoint: process.platform === 'win32' ? undefined : join(dir, 'daemon.sock'),
     im: {
       allowlist: { allowedChatIds: ['oc_ok'], allowedSenderIds: ['ou_ok'] },
-      feishuTokenEnv: 'LIGULE_TEST_FS_TOKEN',
       feishuEncryptKeyEnv: 'LIGULE_TEST_FS_ENCRYPT',
       feishuWebhook: {
         enabled: true,
@@ -217,9 +232,23 @@ test('P11 B7: daemon Feishu webhook enforces signature verification and handles 
     const url = `http://127.0.0.1:${fsPort}/`;
     const challengeBody = JSON.stringify({ type: 'url_verification', challenge: 'abc-123' });
 
-    // Unsigned request MUST be rejected with 401
-    const badRes = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: challengeBody });
-    assert.equal(badRes.status, 401);
+    const encrypt = (json: string) => {
+      const iv = randomBytes(16);
+      const cipher = createCipheriv('aes-256-cbc', createHash('sha256').update('secret-enc-key').digest(), iv);
+      return JSON.stringify({ encrypt: Buffer.concat([iv, cipher.update(json), cipher.final()]).toString('base64') });
+    };
+    const post = (body: string, signed = false) => fetch(url, {
+      method: 'POST', body,
+      headers: signed ? {
+        'x-lark-request-timestamp': '1700000000',
+        'x-lark-request-nonce': 'n1',
+        'x-lark-signature': sign('1700000000', 'n1', body),
+      } : {},
+    });
+    for (const response of [await post(challengeBody), await post(encrypt(challengeBody)), await post(encrypt(challengeBody), true)]) {
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { challenge: 'abc-123' });
+    }
 
     // Valid signed url_verification MUST return challenge
     const okRes = await fetch(url, {
@@ -243,6 +272,11 @@ test('P11 B7: daemon Feishu webhook enforces signature verification and handles 
         message: { message_id: 'om_1', chat_id: 'oc_ok', message_type: 'text', content: JSON.stringify({ text: 'hi feishu' }) },
       },
     });
+    const encrypted = encrypt(msgBody.replace('om_1', 'om_2'));
+    assert.equal((await post(encrypted)).status, 401);
+    assert.equal((await post(msgBody)).status, 401);
+    assert.equal(server.sqlite.prepare('SELECT 1 FROM im_messages').get(), undefined);
+    assert.equal((await post(encrypted, true)).status, 200);
     const msgRes = await fetch(url, {
       method: 'POST',
       headers: {
@@ -256,12 +290,11 @@ test('P11 B7: daemon Feishu webhook enforces signature verification and handles 
     assert.equal(msgRes.status, 200, await msgRes.clone().text());
     const rows = server.sqlite.prepare('SELECT message_key, sender_id FROM im_messages;').all() as { message_key: string; sender_id: string }[];
     assert.ok(rows.some((r) => r.message_key === 'feishu:om_1' && r.sender_id === 'ou_ok'), 'signed Feishu message must be ingested');
+    assert.ok(rows.some((r) => r.message_key === 'feishu:om_2' && r.sender_id === 'ou_ok'));
   } finally {
     await server.stop();
     if (prevEnc === undefined) delete process.env.LIGULE_TEST_FS_ENCRYPT;
     else process.env.LIGULE_TEST_FS_ENCRYPT = prevEnc;
-    if (prevTok === undefined) delete process.env.LIGULE_TEST_FS_TOKEN;
-    else process.env.LIGULE_TEST_FS_TOKEN = prevTok;
     if (prevHome === undefined) delete process.env.LIGULE_HOME;
     else process.env.LIGULE_HOME = prevHome;
     await rm(dir, { recursive: true, force: true });

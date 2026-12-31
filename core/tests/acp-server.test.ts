@@ -8,6 +8,16 @@ import test from 'node:test';
 import { setTrusted } from '../dist/kernel/workspace-trust.js';
 import { createDelegationGrant, delegationPathOf, listDelegationGrants } from '../dist/host/agent-control.js';
 import { ACP_MAX_FRAME_BYTES, ACP_PROTOCOL_VERSION, startAcpServer } from '../dist/acp.js';
+import { permissionFields } from '../dist/acp/server.js';
+
+test('ACP permission options require no answer payload and approvals reference the reported tool call', () => {
+  const question = permissionFields('question-request', 'question');
+  assert.deepEqual(question.options.map((option) => option.optionId), ['cancel']);
+  assert.equal(question.toolCall.toolCallId, 'question-request');
+  const approval = permissionFields('approval-request', 'approval', { callId: 'model-call' });
+  assert.equal(approval.toolCall.toolCallId, 'model-call');
+  assert.deepEqual(approval.options.map((option) => option.optionId), ['allow_once', 'reject_once']);
+});
 
 interface RpcMessage {
   jsonrpc: '2.0';

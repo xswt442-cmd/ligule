@@ -4,8 +4,8 @@
  * @experimental Introduced in v0.1.9; contract may evolve before v0.2.0.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   effectiveGitConfigNames,
   GIT_EXECUTABLE,
@@ -190,6 +190,85 @@ function parsePorcelainPaths(stdout: Buffer): readonly string[] {
   return paths;
 }
 
+// Compare gitlink commits here. Inspect each checkout separately so Git never
+// starts a recursive status with configuration from a writable submodule.
+const STATUS_ARGS = ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=dirty', '--no-ahead-behind'];
+
+async function submoduleChanges(root: string, scratchParent: string, deadline: number): Promise<string[]> {
+  const remaining = () => {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new KernelError('worktree_status_failed', { detail: 'timeout' });
+    return ms;
+  };
+  const files = await runBoundedGit(['ls-files', '-z', '--format=%(objectmode) %(path)'], root, {
+    timeoutMs: remaining(), maxOutputBytes: 16 * 1024 * 1024,
+  });
+  if (files.kind !== 'exit' || files.code !== 0) {
+    throw new KernelError('worktree_status_failed', { detail: files.kind === 'exit' ? decodeStderr(files.stderr) : files.kind });
+  }
+  const changes: string[] = [];
+  for (const entry of new TextDecoder('utf-8', { fatal: true }).decode(files.stdout).split('\0')) {
+    if (!entry.startsWith('160000 ')) continue;
+    const name = entry.slice(7);
+    const path = join(root, name);
+    if (!existsSync(join(path, '.git'))) continue;
+    const child = normalizeExistingPath(path, 'worktree_path_invalid');
+    const rel = relative(root, child);
+    if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+      throw new KernelError('worktree_path_boundary_violation', { detail: path });
+    }
+    const { configSnapshot } = await assertSafeGitRepository(child);
+    const metadata = await runBoundedGit(
+      ['rev-parse', '--path-format=absolute', '--git-path', 'index', '--git-path', 'objects', '--verify', 'HEAD'],
+      child, { timeoutMs: remaining() },
+    );
+    if (metadata.kind !== 'exit' || metadata.code !== 0) {
+      throw new KernelError('worktree_status_failed', { detail: child });
+    }
+    const [index, objects, head, end, extra] = new TextDecoder('utf-8', { fatal: true }).decode(metadata.stdout).split('\n');
+    if (!index || !objects || !head || end !== '' || extra !== undefined || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(head)) {
+      throw new KernelError('worktree_status_failed', { detail: child });
+    }
+    // Keep the status gitdir outside the agent's writable tree. Only the index
+    // and object store come from the checkout, never its config or includes.
+    const gitDir = mkdtempSync(join(scratchParent, 'status-'));
+    try {
+      mkdirSync(join(gitDir, 'refs'));
+      writeFileSync(join(gitDir, 'HEAD'), head + '\n');
+      if (head.length === 64) {
+        writeFileSync(join(gitDir, 'config'), '[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n');
+      }
+      const safeConfig: string[] = [];
+      for (const [key, allowed] of [
+        ['core.autocrlf', ['true', 'false', 'input']],
+        ['core.eol', ['lf', 'crlf', 'native']],
+        ['core.filemode', ['true', 'false']],
+        ['core.symlinks', ['true', 'false']],
+      ] as const) {
+        const setting = await runBoundedGit(['config', '--get', key], child, { timeoutMs: remaining() });
+        if (setting.kind !== 'exit' || (setting.code !== 0 && setting.code !== 1)) throw new KernelError('worktree_status_failed', { detail: child });
+        if (setting.code === 0) {
+          const value = setting.stdout.toString('utf8').trim().toLowerCase();
+          if (!(allowed as readonly string[]).includes(value)) throw new KernelError('worktree_status_failed', { detail: key });
+          safeConfig.push('-c', `${key}=${value}`);
+        }
+      }
+      const status = await runBoundedGit(['--git-dir', gitDir, '--work-tree', child, ...safeConfig, ...STATUS_ARGS], child, {
+        timeoutMs: remaining(), repositoryFiles: { index, objects },
+      });
+      if (status.kind !== 'exit' || status.code !== 0) {
+        throw new KernelError('worktree_status_failed', { detail: status.kind === 'exit' ? decodeStderr(status.stderr) : status.kind });
+      }
+      const nested = await submoduleChanges(child, scratchParent, deadline);
+      await assertFilterUnchanged(child, configSnapshot);
+      if (status.stdout.length || nested.length) changes.push(name);
+    } finally {
+      rmSync(gitDir, { recursive: true, force: true });
+    }
+  }
+  return changes;
+}
+
 function decodeStderr(stderr: Buffer): string {
   return stderr.toString('utf8').trim().slice(0, 400);
 }
@@ -252,18 +331,15 @@ export function createWorktreeService(options: CreateWorktreeServiceOptions = {}
     if (config.kind !== 'exit' || config.code !== 0 || hasExecutableGitFilterKey(config.stdout)) {
       throw new KernelError('worktree_unsupported_filter', { detail: realWorktreePath });
     }
-    const status = await runBoundedGit(
-      ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-ahead-behind'],
-      realWorktreePath,
-      { timeoutMs: WORKTREE_GIT_TIMEOUT_MS },
-    );
+    const modules = await submoduleChanges(realWorktreePath, dirname(realWorktreePath), Date.now() + WORKTREE_GIT_TIMEOUT_MS);
+    const status = await runBoundedGit(STATUS_ARGS, realWorktreePath, { timeoutMs: WORKTREE_GIT_TIMEOUT_MS });
     if (status.kind !== 'exit' || status.code !== 0) {
       throw new KernelError('worktree_status_failed', {
         detail: status.kind === 'exit' ? decodeStderr(status.stderr) : status.kind,
       });
     }
     await assertFilterUnchanged(realWorktreePath, config.stdout);
-    const changedFiles = parsePorcelainPaths(status.stdout);
+    const changedFiles = [...new Set([...parsePorcelainPaths(status.stdout), ...modules])];
     return Object.freeze({
       record,
       exists: true,

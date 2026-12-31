@@ -57,7 +57,7 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     }
 
     // Upgrade to v6.
-    const v6 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const v6 = applyMigrations(db, CORE_SCHEMA_MIGRATIONS.slice(0, 6));
     assert.equal(v6.currentVersion, 6);
     assert.deepEqual(v6.appliedVersions, [6]);
     const v6Tables = new Set(
@@ -75,6 +75,13 @@ test('SQLite v1 database upgrades atomically to v2 preserving existing rows and 
     ]) {
       assert.ok(v6Tables.has(table), `missing v6 table ${table}`);
     }
+
+    const upgraded = applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    assert.equal(upgraded.currentVersion, CORE_SCHEMA_MIGRATIONS.length);
+    assert.deepEqual(upgraded.appliedVersions, [7, 8]);
+    const inboundColumns = db.prepare('PRAGMA table_info(im_messages);').all() as { name: string }[];
+    assert.ok(inboundColumns.some(column => column.name === 'body'));
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_durable_submissions_task_created';").get());
 
     // Existing v1 rows survive untouched.
     const sessionRow = db.prepare('SELECT id, title, last_seq FROM sessions WHERE id = ?;').get('s-legacy') as { id: string; title: string; last_seq: number };

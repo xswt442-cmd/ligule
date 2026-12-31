@@ -376,7 +376,7 @@ function resolveEffectiveGrantModelRef(
     const resolved = resolveModel(configuredModel, selected);
     const modelId = typeof resolved.model === 'string' && resolved.model !== '' ? resolved.model : undefined;
     if (modelId !== undefined) {
-      const serviceId = typeof resolved.serviceId === 'string' && resolved.serviceId !== '' && resolved.serviceId !== 'legacy'
+      const serviceId = typeof resolved.serviceId === 'string' && resolved.serviceId !== ''
         ? resolved.serviceId
         : undefined;
       return serviceId === undefined ? modelId : `${serviceId}/${modelId}`;
@@ -1012,7 +1012,7 @@ export function createHost({
   const storagePlans = new Map<string, StoragePlanState>();
   const MAX_REPLAY_CACHE_ENTRIES = 8;
   const MAX_REPLAY_CACHE_BYTES = 32 * 1024 * 1024;
-  const replayRecordCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly events: readonly SessionEvent[] }>();
+  const replayRecordCache = new Map<string, { readonly mtimeMs: number; readonly ctimeMs: number; readonly ino: number; readonly size: number; readonly events: readonly SessionEvent[] }>();
   let replayCacheBytes = 0;
   const evictReplayCache = (targetKey?: string): void => {
     if (targetKey !== undefined) {
@@ -1040,54 +1040,17 @@ export function createHost({
       throw error;
     }
     const cached = replayRecordCache.get(recordPath);
-    if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs && cached.ino === info.ino && cached.size === info.size) {
       replayRecordCache.delete(recordPath);
       replayRecordCache.set(recordPath, cached);
       return cached.events;
     }
-    if (cached !== undefined && info.size > cached.size && info.mtimeMs >= cached.mtimeMs) {
-      const deltaBytes = info.size - cached.size;
-      if (deltaBytes <= 8 * 1024 * 1024) {
-        let handle;
-        try {
-          handle = await openFile(recordPath, 'r');
-          const buf = Buffer.allocUnsafe(deltaBytes);
-          const { bytesRead } = await handle.read(buf, 0, deltaBytes, cached.size);
-          if (bytesRead === deltaBytes) {
-            const tail = buf.toString('utf8');
-            if (tail.endsWith('\n')) {
-              const lines = tail.split('\n').filter((line) => line.trim() !== '');
-              const appended: SessionEvent[] = [];
-              let valid = true;
-              for (const line of lines) {
-                const parsed = JSON.parse(line) as SessionEvent;
-                if (typeof parsed !== 'object' || parsed === null || typeof parsed.seq !== 'number') {
-                  valid = false;
-                  break;
-                }
-                appended.push(parsed);
-              }
-              if (valid) {
-                const merged = [...cached.events, ...appended];
-                evictReplayCache(recordPath);
-                replayRecordCache.set(recordPath, { mtimeMs: info.mtimeMs, size: info.size, events: merged });
-                replayCacheBytes += info.size;
-                evictReplayCache();
-                return merged;
-              }
-            }
-          }
-        } catch {
-          // Fall back to full record read when incremental tail parse fails.
-        } finally {
-          await handle?.close().catch(() => {});
-        }
-      }
-    }
     let events: readonly SessionEvent[] = [];
+    let completeBytes: number;
     try {
       const loaded = await sessionStoreService.readRecord(recordPath);
       events = loaded.events;
+      completeBytes = loaded.completeBytes;
     } catch (error) {
       if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
         throw error;
@@ -1096,9 +1059,15 @@ export function createHost({
       return [];
     }
     evictReplayCache(recordPath);
-    replayRecordCache.set(recordPath, { mtimeMs: info.mtimeMs, size: info.size, events });
-    replayCacheBytes += info.size;
-    evictReplayCache();
+    // Cache only a completely parsed, unchanged snapshot. A changed record must
+    // pass the full parser, including validation across event boundaries.
+    const after = await stat(recordPath).catch(() => undefined);
+    if (after !== undefined && after.ino === info.ino && after.size === info.size
+      && after.mtimeMs === info.mtimeMs && after.ctimeMs === info.ctimeMs && completeBytes === info.size) {
+      replayRecordCache.set(recordPath, { mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, ino: info.ino, size: completeBytes, events });
+      replayCacheBytes += completeBytes;
+      evictReplayCache();
+    }
     return events;
   }
   const storageScans = new Map<string, StorageScanState>();

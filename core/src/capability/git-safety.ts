@@ -57,7 +57,12 @@ export const GIT_ENVIRONMENT: NodeJS.ProcessEnv = createSafeGitEnvironment();
 export function runBoundedGit(
   args: readonly string[],
   cwd: string,
-  options: { readonly maxOutputBytes?: number; readonly maxErrorBytes?: number; readonly timeoutMs?: number } = {},
+  options: {
+    readonly maxOutputBytes?: number;
+    readonly maxErrorBytes?: number;
+    readonly timeoutMs?: number;
+    readonly repositoryFiles?: { readonly index: string; readonly objects: string };
+  } = {},
 ): Promise<GitProcessResult> {
   if (GIT_EXECUTABLE === undefined) return Promise.resolve({ kind: 'unavailable' });
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_GIT_MAX_OUTPUT_BYTES;
@@ -78,7 +83,11 @@ export function runBoundedGit(
         ],
         {
           cwd,
-          env: GIT_ENVIRONMENT,
+          env: options.repositoryFiles === undefined ? GIT_ENVIRONMENT : {
+            ...GIT_ENVIRONMENT,
+            GIT_INDEX_FILE: options.repositoryFiles.index,
+            GIT_OBJECT_DIRECTORY: options.repositoryFiles.objects,
+          },
           shell: false,
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],

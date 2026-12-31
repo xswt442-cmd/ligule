@@ -1,5 +1,6 @@
 import type { Frame } from '../protocol';
 import type { ClientTransport, ConnectionState } from './types';
+import type { StreamSettleWatermarks } from '../session-stream';
 
 export interface WsTransportSocket {
   readonly readyState: number;
@@ -13,7 +14,7 @@ export interface WsTransportOptions {
   readonly createSocket?: (url: string) => WsTransportSocket;
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
-  readonly getReplayCursor?: () => { readonly sessionId: string; readonly cursor: number } | undefined;
+  readonly getReplayCursor?: () => { readonly sessionId: string; readonly cursor: number; readonly watermarks?: StreamSettleWatermarks } | undefined;
 }
 
 const WS_OPEN = 1;
@@ -132,7 +133,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
               const emitHeldProvisionalIfNeeded = (): void => {
                 if (emittedProvisional || provisionalSuperseded || heldProvisional === undefined || heldProvisional === null) return;
                 emittedProvisional = true;
-                const draftMsg = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: heldProvisional } as unknown as Frame;
+                const draftMsg = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: heldProvisional, watermarks: cursor.watermarks } as unknown as Frame;
                 const raw = JSON.stringify(draftMsg);
                 for (const handler of frameHandlers) handler(raw);
                 for (const handler of notificationHandlers) handler(draftMsg);
@@ -173,7 +174,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                     emitSyntheticRequest(inner === 'question.request' ? 'question' : 'approval', payload, `attach-${frame.cursor}`);
                     continue;
                   }
-                  const isRawDiskEvent = page.recoveredFromDisk === true || (frame.kind === 'event' && payload.notify === undefined && typeof payload.kind === 'string');
+                  const isRawDiskEvent = frame.kind === 'event' && payload.notify === undefined && typeof payload.kind === 'string';
                   const evObj = isRawDiskEvent
                     ? payload
                     : (inner === 'event' && typeof payload.event === 'object' && payload.event !== null ? payload.event as Record<string, unknown> : undefined);

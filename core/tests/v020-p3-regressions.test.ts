@@ -11,7 +11,7 @@ import { DEFAULT_CODEMODE_CONFIG } from '../dist/codemode/config.js';
 import { createConfig } from '../dist/config.js';
 import { resultOf } from '../dist/kernel/result.js';
 import { createMemoryTool } from '../dist/tools/memory.js';
-import { exportMarkdown } from '../dist/host/export.js';
+import { exportMarkdown, exportRecordOf } from '../dist/host/export.js';
 import { resolveRoleSelection } from '../dist/kernel/model-services.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -162,7 +162,7 @@ test('R03: resolveRoleSelection selects routed primary over default selection wh
 test('R04: markdown export reads top-level callsSummary on persisted run_code image results', () => {
   const md = exportMarkdown(
     [
-      {
+      exportRecordOf({
         seq: 0,
         kind: 'tool',
         callId: 'rc-1',
@@ -177,8 +177,8 @@ test('R04: markdown export reads top-level callsSummary on persisted run_code im
             tools: [{ tool: 'read_image', calls: 2, ok: 1, failed: 0, denied: 1 }],
           },
         },
-      },
-    ] as never,
+      })!,
+    ],
     { id: 's-exp', projectRoot: '/tmp/ws', createdAt: '2026-12-30T00:00:00.000Z' },
   );
   assert.equal(md.includes('共 2 次，耗时 123 ms'), true);

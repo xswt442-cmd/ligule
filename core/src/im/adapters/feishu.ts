@@ -1,7 +1,7 @@
 /**
  * @experimental Minimal Feishu (Lark) OpenAPI adapter.
  */
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createDecipheriv, createHash, timingSafeEqual } from 'node:crypto';
 import { KernelError } from '../../errors.js';
 import { checkedAdapterBaseUrl } from './shared.js';
 import type { ImAdapter, ImOutboundMessage } from '../types.js';
@@ -77,6 +77,7 @@ export function parseFeishuInboundEvent(body: unknown): FeishuParsedEvent | unde
 export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & {
   sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }>;
   verifyEventSignature(timestamp: string, nonce: string, rawBody: string, signature: string): boolean;
+  decodeEvent(rawBody: string): unknown;
 } {
   const id = options.id ?? 'feishu';
   const baseUrl = checkedAdapterBaseUrl(options.apiBaseUrl ?? 'https://open.feishu.cn', options.allowInsecureLoopback === true);
@@ -168,9 +169,18 @@ export function createFeishuAdapter(options: FeishuAdapterOptions): ImAdapter & 
     sendCard(message: Omit<ImOutboundMessage, 'text'>, card: Record<string, unknown>): Promise<{ readonly platformRef?: string }> {
       return postMessage(message.chatKey, 'interactive', card, message.replyToMessageKey);
     },
+    decodeEvent(rawBody) {
+      const body: unknown = JSON.parse(rawBody);
+      if (typeof body !== 'object' || body === null || !('encrypt' in body)) return body;
+      const key = options.encryptKeyEnv && process.env[options.encryptKeyEnv];
+      if (!key?.trim() || typeof body.encrypt !== 'string') throw new KernelError('im_feishu_invalid_envelope');
+      const bytes = Buffer.from(body.encrypt, 'base64');
+      const decipher = createDecipheriv('aes-256-cbc', createHash('sha256').update(key).digest(), bytes.subarray(0, 16));
+      return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(16)), decipher.final()]).toString('utf8'));
+    },
     verifyEventSignature(timestamp: string, nonce: string, rawBody: string, signature: string): boolean {
       const encryptKey = options.encryptKeyEnv ? process.env[options.encryptKeyEnv] : undefined;
-      if (!encryptKey || encryptKey.length === 0) return false;
+      if (!encryptKey?.trim() || !timestamp.trim() || !nonce.trim()) return false;
       const expectedHex = createHash('sha256')
         .update(timestamp)
         .update(nonce)

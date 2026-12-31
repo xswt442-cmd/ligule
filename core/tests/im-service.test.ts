@@ -9,6 +9,38 @@ import { openSqliteDatabase } from '../dist/storage/sqlite.js';
 import { requestNetworkBinaryTarget, resolveTarget } from '../dist/capability/network.js';
 import { createImService } from '../dist/im.js';
 
+test('deferred inbound dispatch persists before running and never retries a claimed failure', async () => {
+  const db = openSqliteDatabase({ path: ':memory:' });
+  applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+  let finish!: () => void;
+  const blocked = new Promise<void>(resolve => { finish = resolve; });
+  const dispatched: string[] = [];
+  const im = createImService({ db, deferredInboundDispatch: true,
+    allowlist: { allowedChatIds: ['chat'], allowedSenderIds: ['sender'] },
+    onDispatch: async message => {
+      dispatched.push(message.messageKey);
+      await blocked;
+      return { sessionId: 'session', runId: 'run', errorCode: 'run_failed' };
+    },
+  });
+  const message = { messageKey: 'first', chatKey: 'chat', seq: 1, sourceId: 'tg', senderId: 'sender', addressed: true, text: 'body', grantId: 'grant' };
+  try {
+    assert.equal((await im.ingestInbound(message)).accepted, true);
+    assert.equal((db.prepare('SELECT body FROM im_messages WHERE message_key = ?').get('first') as { body: string }).body, 'body');
+    finish();
+    await im.close();
+    const row = db.prepare('SELECT dispatch_state, session_id, run_id, attempts FROM im_messages WHERE message_key = ?').get('first') as Record<string, unknown>;
+    assert.equal(row.dispatch_state, 'failed');
+    assert.equal(row.session_id, 'session');
+    assert.equal(row.run_id, 'run');
+    assert.equal(row.attempts, 1);
+    im.open();
+    assert.equal((await im.ingestInbound(message)).deduplicated, true);
+    await im.close();
+    assert.deepEqual(dispatched, ['first']);
+  } finally { finish(); await im.close(); db.close(); }
+});
+
 test('IM service enforces allowlist, inbound dedup, outbound idempotency, uncertain non-retry, SSRF blocking, and source=im boundary', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ligule-im-service-'));
   const db = openSqliteDatabase({ path: join(dir, 'state.sqlite') });

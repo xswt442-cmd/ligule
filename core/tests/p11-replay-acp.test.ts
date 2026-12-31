@@ -78,6 +78,12 @@ test('P11 B1: session.replay nextCursor tracks byte-trimmed frames across 30 x 9
 
     assert.ok(pages > 1, '30 x 9KB frames should span multiple byte-budgeted pages');
     assert.deepEqual(collected, Array.from({ length: 30 }, (_, i) => i));
+    server.replayBuffer.append(sessionId, 'event', { notify: 'event', seq: 30, text: 'x'.repeat(110_000) });
+    const finalPage = await client.request<{ frames: { payload: Record<string, unknown> }[]; hasMore: boolean; truncated: boolean }>('session.replay', { projectRoot: ws, sessionId, afterCursor });
+    assert.equal(finalPage.frames.length, 1);
+    assert.equal(finalPage.frames[0]?.payload.contentTruncated, true);
+    assert.equal(finalPage.hasMore, false);
+    assert.equal(finalPage.truncated, false);
     client.close();
   } finally {
     await server.stop();
@@ -156,15 +162,20 @@ test('P11 B3: session.attach budgets pendingInteractions and keeps full frame st
       updatedAt: now,
     });
 
+    server.parkPendingInteraction({ sessionId, requestId: 'req-summary-only', kind: 'approval', tool: 'write_file', summary: { command: 'write' } });
+
     const attached = await client.request<{
       pendingInteractions: { requestId?: string; incomplete?: boolean; detailsAvailable?: boolean }[];
       frames: unknown[];
     }>('session.attach', { projectRoot: ws, sessionId, afterCursor: 0 });
     const rawBytes = Buffer.byteLength(JSON.stringify(attached), 'utf8');
     assert.ok(rawBytes < 128 * 1024, `attach frame exceeded 128 KiB: ${rawBytes}`);
-    assert.equal(attached.pendingInteractions.length, 1);
-    assert.equal(attached.pendingInteractions[0]?.incomplete, true);
-    assert.equal(attached.pendingInteractions[0]?.detailsAvailable, true);
+    assert.equal(attached.pendingInteractions.length, 2);
+    for (const requestId of ['req-big-1', 'req-summary-only']) {
+      const pending = attached.pendingInteractions.find(item => item.requestId === requestId);
+      assert.equal(pending?.incomplete, true);
+      assert.equal(pending?.detailsAvailable, true);
+    }
     client.close();
   } finally {
     await server.stop();
@@ -193,6 +204,14 @@ test('P11 B5: ACP session/load paginates and replays all 215 user messages chron
   try {
     for (let i = 1; i <= 215; i += 1) {
       await log.append({ kind: 'user', text: `msg-${i}` });
+      if (i === 17) {
+        await log.append({ kind: 'assistant', text: 'Reading', toolCalls: [
+          { id: 'a', name: 'read', args: {} }, { id: 'b', name: 'read', args: {} },
+        ] });
+        await log.append({ kind: 'tool', tool: 'read', callId: 'b', args: {},
+          result: { content: 'missing', failed: true, code: 'file_missing' } });
+        await log.append({ kind: 'tool', tool: 'read', callId: 'a', args: {}, result: { content: 'ok' } });
+      }
     }
   } finally {
     await log.close();
@@ -201,13 +220,13 @@ test('P11 B5: ACP session/load paginates and replays all 215 user messages chron
   const input = new PassThrough();
   const output = new PassThrough();
   const rl = createInterface({ input: output });
-  const lines: string[] = [];
+  const replay: unknown[] = [];
   const updates: string[] = [];
   let resolveLoad!: (obj: Record<string, unknown>) => void;
   const loadPromise = new Promise<Record<string, unknown>>((resolve) => { resolveLoad = resolve; });
   rl.on('line', (line) => {
-    lines.push(line);
     const msg = JSON.parse(line) as { id?: number; method?: string; params?: { update?: { sessionUpdate?: string; content?: { text?: string } } } };
+    if (msg.method === 'session/update') replay.push(msg.params?.update);
     if (msg.method === 'session/update' && msg.params?.update?.sessionUpdate === 'user_message_chunk' && typeof msg.params.update.content?.text === 'string') {
       updates.push(msg.params.update.content.text);
     }
@@ -221,6 +240,15 @@ test('P11 B5: ACP session/load paginates and replays all 215 user messages chron
     const loaded = await loadPromise;
     assert.equal(loaded.error, undefined, JSON.stringify(loaded));
     assert.deepEqual(updates, Array.from({ length: 215 }, (_, i) => `msg-${i + 1}`));
+    assert.equal(replay.length, 220);
+    assert.deepEqual(replay.slice(16, 22), [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'msg-17' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reading' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'a', title: 'read', status: 'in_progress' },
+      { sessionUpdate: 'tool_call', toolCallId: 'b', title: 'read', status: 'in_progress' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'b', title: 'read', status: 'failed', code: 'file_missing' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'a', title: 'read', status: 'completed' },
+    ]);
   } finally {
     input.end();
     await serverPromise.catch(() => {});

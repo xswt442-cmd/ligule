@@ -458,15 +458,11 @@ export function createContainerExecHost(config: ContainerExecHostConfig): ExecHo
           detail: capCheck.stderr.trim() || `container capability probe failed with exit code ${capCheck.exitCode}`,
         });
       }
-      const detected: string[] = ['fs', 'exec', 'copy'];
-      if (capCheck.stdout.includes('has_rg')) detected.push('ripgrep');
+      const hasRg = capCheck.stdout.includes('has_rg');
       return Object.freeze({
-        protocol: EXEC_HOST_PROTOCOL_VERSION,
-        capabilities: Object.freeze(detected as ExecHostAuthResponse['capabilities'][number][]),
+        ...capabilities,
+        capabilities: Object.freeze(capabilities.capabilities.filter(name => name !== 'ripgrep' || hasRg)),
         platform: infoRes.stdout.trim().toLowerCase() || capabilities.platform,
-        cwd: capabilities.cwd,
-        home: capabilities.home,
-        sandbox: capabilities.sandbox,
       });
     },
     async exec(request: ExecHostExecRequest): Promise<ExecHostExecResult> {

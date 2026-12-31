@@ -116,6 +116,30 @@ test('createWorktreeService isolates concurrent edits, rejects dirty removal, an
   }
 });
 
+test('worktree status tracks submodule edits and rejects filters in the separate gitdir', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ligule-wt-module-'));
+  const db = openSqliteDatabase({ path: ':memory:' });
+  try {
+    applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+    const repoRoot = initTempGitRepo(root);
+    const service = createWorktreeService({ sqlite: db, rootDir: join(root, 'worktrees') });
+    const wt = await service.createWorktree({ repoRoot, branch: 'wt/module' });
+    const git = (...args: string[]) => execFileSync('git', ['-C', wt.worktreePath, ...args], { stdio: 'pipe' });
+    git('-c', 'core.autocrlf=false', '-c', 'protocol.file.allow=always', 'submodule', 'add', repoRoot, 'dep');
+    git('-C', 'dep', 'config', 'core.autocrlf', 'false');
+    git('commit', '-m', 'add dep');
+    assert.equal((await service.getWorktreeStatus(wt.id)).dirty, false);
+    writeFileSync(join(wt.worktreePath, 'dep', 'shared.txt'), 'edited\n');
+    assert.deepEqual((await service.getWorktreeStatus(wt.id)).changedFiles, ['dep']);
+    await assert.rejects(service.removeWorktree(wt.id), { code: 'worktree_dirty' });
+    git('-C', 'dep', 'config', 'filter.example.clean', '');
+    await assert.rejects(service.getWorktreeStatus(wt.id), { code: 'worktree_unsupported_filter' });
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('WORKTREE_SERVICE is registered in default runtime services', () => {
   const db = openSqliteDatabase({ path: ':memory:' });
   applyMigrations(db, CORE_SCHEMA_MIGRATIONS);

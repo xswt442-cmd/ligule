@@ -57,8 +57,15 @@ test('attachTuiToDaemon attaches to a running daemon and replays missed frames a
     try {
       const created = await bridge.client.request('session.create', {}) as { sessionId: string };
       assert.ok(typeof created.sessionId === 'string' && created.sessionId.length > 0);
+      server.publishSessionFrame(created.sessionId, 'event', { notify: 'approval.request', requestId: 'pending', sessionId: created.sessionId });
       const attached = await bridge.attachSession(created.sessionId, 0);
       assert.equal(typeof attached.latestCursor, 'number');
+      const received: string[] = [];
+      const unsubscribe = bridge.client.onRequest(message => { received.push(message.id); });
+      assert.deepEqual(received, ['pending']);
+      unsubscribe();
+      bridge.client.onRequest(message => { received.push(message.id); });
+      assert.deepEqual(received, ['pending', 'pending']);
     } finally {
       bridge.close();
     }

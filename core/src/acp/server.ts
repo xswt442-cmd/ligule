@@ -37,6 +37,55 @@ function asOptionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+export function permissionFields(requestId: string, interactionType: InteractionType, details?: unknown) {
+  const callId = isRecord(details) ? asOptionalString(details.callId) : undefined;
+  return {
+    toolCall: {
+      toolCallId: callId ?? requestId,
+      title: interactionType === 'approval' ? 'Tool approval required' : 'User input required',
+      ...(details === undefined ? {} : { rawInput: details }),
+    },
+    options: interactionType === 'approval'
+      ? [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+      ]
+      // ACP v1 selections carry only an option ID, so they cannot submit answers.
+      : [{ optionId: 'cancel', name: 'Cancel', kind: 'reject_once' }],
+  };
+}
+
+function emitToolUpdates(
+  kind: unknown,
+  event: Record<string, unknown>,
+  emit: (update: Record<string, unknown>) => void,
+): boolean {
+  if (kind === 'assistant' && Array.isArray(event.toolCalls)) {
+    for (const call of event.toolCalls) {
+      if (!isRecord(call) || typeof call.id !== 'string') continue;
+      emit({
+        sessionUpdate: 'tool_call',
+        toolCallId: call.id,
+        title: typeof call.name === 'string' ? call.name : call.id,
+        status: 'in_progress',
+      });
+    }
+    return true;
+  }
+  if (kind === 'tool' && typeof event.callId === 'string') {
+    const result = isRecord(event.result) ? event.result : event;
+    emit({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: event.callId,
+      title: typeof event.tool === 'string' ? event.tool : event.callId,
+      status: result.failed === true ? 'failed' : 'completed',
+      ...(typeof result.code === 'string' ? { code: result.code } : {}),
+    });
+    return true;
+  }
+  return false;
+}
+
 function parsePromptBlocks(raw: unknown): string {
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_prompt_invalid');
@@ -228,20 +277,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
           operationId,
           requestId,
           interactionType,
-          toolCall: {
-            toolCallId: requestId,
-            title: interactionType === 'approval' ? 'Tool approval required' : 'User input required',
-            ...(details === undefined ? {} : { rawInput: details }),
-          },
-          options: interactionType === 'approval'
-            ? [
-              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-              { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
-            ]
-            : [
-              { optionId: 'submit', name: 'Submit response', kind: 'allow_once' },
-              { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
-            ],
+          ...permissionFields(requestId, interactionType, details),
           ...(details === undefined ? {} : { details }),
         },
       });
@@ -281,30 +317,7 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         });
         return;
       }
-      if (event.kind === 'session.event') {
-        if (event.eventKind === 'assistant' && Array.isArray(event.toolCalls)) {
-          for (const call of event.toolCalls) {
-            if (!isRecord(call) || typeof call.id !== 'string') continue;
-            emitUpdate({
-              sessionUpdate: 'tool_call',
-              toolCallId: call.id,
-              title: typeof call.name === 'string' ? call.name : call.id,
-              status: 'in_progress',
-            });
-          }
-          return;
-        }
-        if (event.eventKind === 'tool' && typeof event.callId === 'string') {
-          emitUpdate({
-            sessionUpdate: 'tool_call_update',
-            toolCallId: event.callId,
-            title: typeof event.tool === 'string' ? event.tool : event.callId,
-            status: event.failed === true ? 'failed' : 'completed',
-            ...(typeof event.code === 'string' ? { code: event.code } : {}),
-          });
-          return;
-        }
-      }
+      if (event.kind === 'session.event' && emitToolUpdates(event.eventKind, event, emitUpdate)) return;
       emitUpdate({
         sessionUpdate: 'session_info_update',
         ...event,
@@ -336,6 +349,10 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
                 }
               }
               control.replyInteraction({ sessionId, requestId, type: 'approval', decision });
+            } else if (isRecord(clientResult.outcome) && (
+              clientResult.outcome.outcome === 'cancelled' || clientResult.outcome.optionId === 'cancel'
+            )) {
+              control.cancelInteraction(sessionId, requestId, 'acp_question_rejected');
             } else {
               control.replyInteraction({
                 sessionId,
@@ -496,18 +513,14 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
             throw new AcpRpcError(-32002, 'acp_history_incomplete');
           }
           const allEvents = pages.reverse().flat();
+          const emitReplay = (update: Record<string, unknown>) => sendNotification('session/update', { sessionId, update });
           for (const ev of allEvents) {
             if (ev.kind === 'user' && typeof ev.text === 'string') {
-              sendNotification('session/update', {
-                sessionId,
-                update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: ev.text } },
-              });
+              emitReplay({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: ev.text } });
             } else if (ev.kind === 'assistant' && typeof ev.text === 'string' && ev.text !== '') {
-              sendNotification('session/update', {
-                sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ev.text } },
-              });
+              emitReplay({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ev.text } });
             }
+            emitToolUpdates(ev.kind, ev, emitReplay);
           }
         } catch (replayError) {
           await control.close(sessionId).catch(() => {});

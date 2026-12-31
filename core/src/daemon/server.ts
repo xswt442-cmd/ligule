@@ -318,7 +318,7 @@ function fitReplayFramesToByteBudget<T extends { cursor: number; kind: string; p
         };
       }
       kept.push(compacted);
-      truncated = true;
+      truncated = i + 1 < frames.length;
       break;
     }
     kept.push(frame);
@@ -617,12 +617,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const MAX_DISPATCH_WAIT_MS = 600_000;
           const CONTROL_AWAIT_CHUNK_MS = 300_000;
           const deadline = Date.now() + MAX_DISPATCH_WAIT_MS;
-          let settled = await grantControl.await(operationId, CONTROL_AWAIT_CHUNK_MS) as { runId?: string; state?: string; code?: string; timedOut?: boolean };
+          let settled = await grantControl.await(operationId, CONTROL_AWAIT_CHUNK_MS);
           while (settled.state === 'running' && Date.now() < deadline) {
             const remaining = Math.min(CONTROL_AWAIT_CHUNK_MS, Math.max(1, deadline - Date.now()));
-            settled = await grantControl.await(operationId, remaining) as { runId?: string; state?: string; code?: string; timedOut?: boolean };
+            settled = await grantControl.await(operationId, remaining);
           }
-          if (runId === undefined && typeof settled.runId === 'string') runId = settled.runId;
+          if (runId === undefined && typeof settled.result?.runId === 'string') runId = settled.result.runId;
           if (settled.state === 'running') {
             await grantControl.cancel(operationId).catch(() => undefined);
             return {
@@ -690,6 +690,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   };
   const imService = createImService({
     db: sqlite,
+    deferredInboundDispatch: options.im !== undefined,
     ...(options.im?.allowlist === undefined ? {} : { allowlist: options.im.allowlist }),
     validateGrant: async (grantId) => {
       const store = await listDelegationGrants(delegationPathOf());
@@ -714,7 +715,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         prompt: `[source=im chat=${message.chatKey} sender=${message.senderId}]\n${message.text}`,
       });
       if (outcome.status !== 'succeeded') {
-        throw new KernelError(outcome.errorCode ?? 'im_dispatch_failed', { detail: message.messageKey });
+        return { sessionId: outcome.sessionId, runId: outcome.runId, errorCode: outcome.errorCode ?? 'im_dispatch_failed' };
       }
       const replyText = (outcome as { replyText?: string }).replyText;
       if (typeof replyText === 'string' && replyText !== '' && imService.status().adapters.includes(message.sourceId)) {
@@ -724,6 +725,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           text: replyText,
         });
       }
+      return { sessionId: outcome.sessionId, runId: outcome.runId };
     },
   });
   let telegramAdapter: ReturnType<typeof createTelegramAdapter> | undefined;
@@ -1108,10 +1110,8 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             replyErr('workspace_invalid', 'workspace identifier is required');
             return;
           }
-          await ensureWorkspace(ws);
-          const idx = client.registeredWorkspaces.indexOf(ws);
-          if (idx >= 0) client.registeredWorkspaces.splice(idx, 1);
-          client.registeredWorkspaces.push(ws);
+          const workspace = await ensureWorkspace(ws);
+          if (!client.registeredWorkspaces.includes(workspace.root)) client.registeredWorkspaces.push(workspace.root);
           replyOk({ workspace: ws, workspaceCount: managedWorkspaces.size });
           return;
         }
@@ -1153,13 +1153,25 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           }
 
           const latestMemoryReplay = replayBuffer.replay(sessionId, afterCursor);
+          // Disk pages use JSONL sequence numbers. Deliver notifications that arrived
+          // during the Host read on the live channel, never as part of a disk page.
+          const useHostFallback = needsDiskFallback && hostAttach !== undefined;
+          const duringAttach = !wasAttached && useHostFallback
+            ? replayBuffer.replay(sessionId, memoryReplay.latestCursor, Number.MAX_SAFE_INTEGER)
+            : undefined;
+          if (duringAttach?.truncated) throw new KernelError('daemon_attach_replay_gap');
           if (!wasAttached) {
             client.attachedSessions.add(sessionId);
           }
 
           const rawPendingInteractions = durable.store.listByStatus(['waiting_signal'])
             .filter((task) => task.ownerSessionId === sessionId)
-            .map((task) => task.checkpoint);
+            .map((task) => {
+              const checkpoint = task.checkpoint;
+              return isPlainRecord(checkpoint) && checkpoint.kind === 'approval'
+                ? { ...checkpoint, incomplete: true, detailsAvailable: true }
+                : checkpoint;
+            });
           const budgetedEnvelope = budgetAttachEnvelope({
             pendingInteractions: rawPendingInteractions,
             provisionalOutput: hostAttach?.provisionalOutput ?? null,
@@ -1194,24 +1206,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           const hostFrames = Array.isArray(hostAttach?.frames)
             ? (hostAttach!.frames as { cursor: number; kind: string; payload: Record<string, unknown> }[])
             : [];
-          const useHostFallback = needsDiskFallback && hostFrames.length > 0;
-          const candidateFrames: { cursor: number; kind: string; payload: Record<string, unknown> }[] = useHostFallback
-            ? [...hostFrames]
-            : [...latestMemoryReplay.frames];
-          if (useHostFallback && latestMemoryReplay.frames.length > 0) {
-            const lastDiskCursor = hostFrames[hostFrames.length - 1]!.cursor;
-            const seen = new Set(hostFrames.map((f) => f.cursor));
-            for (const f of latestMemoryReplay.frames) {
-              if (f.cursor > lastDiskCursor && !seen.has(f.cursor)) {
-                candidateFrames.push(f);
-                seen.add(f.cursor);
-              }
-            }
-          }
-          const packed = fitReplayFramesToByteBudget(candidateFrames, frameByteBudget);
+          const packed = fitReplayFramesToByteBudget(useHostFallback ? hostFrames : latestMemoryReplay.frames, frameByteBudget);
           let outFrames = packed.frames;
           let hasMore = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : latestMemoryReplay.hasMore);
-          let truncated = hasMore || (useHostFallback ? hostAttach?.truncated === true : latestMemoryReplay.truncated);
           const buildAttachResult = () => {
             const nextCursor = outFrames.length > 0 ? outFrames[outFrames.length - 1]!.cursor : afterCursor;
             const nextEventSeq = useHostFallback
@@ -1219,13 +1216,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
               : null;
             return {
               sessionId,
-              latestCursor: Math.max(
-                latestMemoryReplay.latestCursor,
-                typeof hostAttach?.latestCursor === 'number' ? hostAttach.latestCursor : 0,
-                persistedCursor,
-              ),
+              latestCursor: useHostFallback ? memoryReplay.latestCursor : latestMemoryReplay.latestCursor,
               frames: outFrames,
-              truncated,
+              truncated: hasMore,
               hasMore,
               nextCursor,
               ...((!useHostFallback && latestMemoryReplay.truncated) ? { evicted: true } : {}),
@@ -1242,16 +1235,18 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           while (outFrames.length > 1 && Buffer.byteLength(JSON.stringify({ id: '00000000-0000-0000-0000-000000000000', ok: true, result: resultPayload }), 'utf8') >= MAX_DAEMON_FRAME_BYTES - 512) {
             outFrames = outFrames.slice(0, outFrames.length - 1);
             hasMore = true;
-            truncated = true;
             resultPayload = buildAttachResult();
           }
           const nextEventSeq = resultPayload.nextEventSeq;
-          if (useHostFallback && truncated && outFrames.length > 0 && typeof nextEventSeq === 'number') {
+          if (useHostFallback && hasMore && outFrames.length > 0 && typeof nextEventSeq === 'number') {
             client.diskReplayCursors.set(sessionId, { cursor: outFrames[outFrames.length - 1]!.cursor, eventSeq: nextEventSeq });
-          } else if (!truncated) {
+          } else {
             client.diskReplayCursors.delete(sessionId);
           }
           replyOk(resultPayload);
+          for (const frame of duringAttach?.frames ?? []) {
+            sendFrame(client.socket, { notify: frame.kind, sessionId, cursor: frame.cursor, payload: frame.payload });
+          }
           return;
         }
         case 'session.replay': {
@@ -1275,6 +1270,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           replayBuffer.seedCursor(sessionId, persistedCursor);
           const memoryReplay = replayBuffer.replay(sessionId, afterCursor, limit);
           const needsDiskFallback = explicitAfterEventSeq !== undefined
+            || client.diskReplayCursors.get(sessionId)?.cursor === afterCursor
             || memoryReplay.truncated
             || (memoryReplay.frames.length === 0 && (afterCursor === 0 || afterCursor < persistedCursor));
 
@@ -1308,7 +1304,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
                   client.diskReplayCursors.delete(sessionId);
                 }
                 replyOk({
-                  latestCursor: Math.max(memoryReplay.latestCursor, hostReplay.latestCursor, persistedCursor),
+                  latestCursor: memoryReplay.latestCursor,
                   frames: packedHost.frames,
                   truncated,
                   hasMore: truncated,
@@ -1330,7 +1326,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
           replyOk({
             latestCursor: memoryReplay.latestCursor,
             frames: packedMem.frames,
-            truncated: memHasMore || memoryReplay.truncated,
+            truncated: memHasMore,
             hasMore: memHasMore,
             nextCursor: memNextCursor,
             ...(memoryReplay.truncated ? { evicted: true } : {}),
@@ -1342,6 +1338,7 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         case 'session.detach': {
           const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
           client.attachedSessions.delete(sessionId);
+          client.diskReplayCursors.delete(sessionId);
           replyOk({ detached: true, sessionId });
           return;
         }
@@ -1864,8 +1861,12 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         telegramPollTimer.unref();
         void runTelegramPoll();
       }
-      if (options.im?.feishuWebhook?.enabled === true && feishuAdapter !== undefined) {
-        const fsAdapter = feishuAdapter;
+      if (options.im?.feishuWebhook?.enabled === true) {
+        const encryptKeyEnv = options.im.feishuEncryptKeyEnv;
+        if (!encryptKeyEnv || !process.env[encryptKeyEnv]?.trim()) {
+          throw new KernelError('daemon_im_config_invalid', { detail: 'Feishu webhook requires an Encrypt Key' });
+        }
+        const fsAdapter = feishuAdapter ?? createFeishuAdapter({ encryptKeyEnv });
         const fsGrantId = options.im.feishuWebhook.grantId;
         const host = options.im.feishuWebhook.host ?? '127.0.0.1';
         const port = options.im.feishuWebhook.port ?? 0;
@@ -1896,17 +1897,21 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             const timestamp = typeof req.headers['x-lark-request-timestamp'] === 'string' ? req.headers['x-lark-request-timestamp'] : '';
             const nonce = typeof req.headers['x-lark-request-nonce'] === 'string' ? req.headers['x-lark-request-nonce'] : '';
             const signature = typeof req.headers['x-lark-signature'] === 'string' ? req.headers['x-lark-signature'] : '';
-            if (!fsAdapter.verifyEventSignature(timestamp, nonce, rawBody, signature)) {
+            const verified = fsAdapter.verifyEventSignature(timestamp, nonce, rawBody, signature);
+            const unauthorized = () => {
               res.writeHead(401, { 'content-type': 'application/json' });
               res.end(JSON.stringify({ error: 'invalid_signature' }));
-              return;
-            }
+            };
             let parsedBody: unknown;
-            try { parsedBody = JSON.parse(rawBody); }
+            try { parsedBody = fsAdapter.decodeEvent(rawBody); }
             catch {
+              if (!verified) return unauthorized();
               res.writeHead(400, { 'content-type': 'application/json' });
               res.end(JSON.stringify({ error: 'invalid_json' }));
               return;
+            }
+            if (!verified && !(isPlainRecord(parsedBody) && parsedBody.type === 'url_verification' && typeof parsedBody.challenge === 'string')) {
+              return unauthorized();
             }
             const parsed = parseFeishuInboundEvent(parsedBody);
             if (parsed === undefined) {

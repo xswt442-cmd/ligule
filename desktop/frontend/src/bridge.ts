@@ -1,12 +1,13 @@
 import type { DesktopAppInfo } from '../../electron/api';
 import { createIpcTransport, createWsTransport, type ClientTransport } from './transport';
+import type { StreamSettleWatermarks } from './session-stream';
 
 export { createIpcTransport, createWsTransport, type ClientTransport };
 
-let activeCursorProvider: (() => { readonly sessionId: string; readonly cursor: number } | undefined) | undefined;
+let activeCursorProvider: (() => { readonly sessionId: string; readonly cursor: number; readonly watermarks?: StreamSettleWatermarks } | undefined) | undefined;
 
 export function registerActiveSessionCursorProvider(
-  provider: (() => { readonly sessionId: string; readonly cursor: number } | undefined) | undefined,
+  provider: (() => { readonly sessionId: string; readonly cursor: number; readonly watermarks?: StreamSettleWatermarks } | undefined) | undefined,
 ): void {
   activeCursorProvider = provider;
 }

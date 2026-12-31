@@ -85,6 +85,29 @@ describe('TUI differential line renderer', () => {
     assert.ok(!screen.includes('old line 2'));
   });
 
+  it('preserves styles across a skipped prefix and suffix', () => {
+    const prev = ['\x1b[32ma', 'b', 'c\x1b[39m'];
+    const patch = diffLines(prev, [prev[0]!, 'B', prev[2]!], { relative: true, syncOutput: false });
+    assert.match(patch, /\x1b\[32m[^m]*B[\s\S]*\x1b\[(?:0|39)m/);
+  });
+
+  it('keeps relative updates anchored to the visible tail after an oversized frame shrinks', () => {
+    const renderer = createTerminalRenderer({
+      stdout: { isTTY: true, columns: 80, rows: 6, write() {} },
+      relativeMainScreen: true, syncOutput: false,
+    });
+    const lines = Array.from({ length: 10 }, (_, i) => 'L' + i);
+    const initial = renderer.renderFrame(lines);
+    assert.ok(initial.includes('L0') && initial.includes('L9'), 'first paint keeps lines that enter scrollback');
+    lines.length = 8;
+    const shrink = renderer.renderFrame(lines);
+    assert.ok(shrink.includes('L3') && shrink.includes('L7'));
+    lines[3] = 'CHANGED';
+    assert.equal(renderer.renderFrame(lines), '\x1b[5F\x1b[2KCHANGED\n\x1b[4E');
+    lines[6] = 'UPDATED';
+    assert.equal(renderer.renderFrame(lines), '\x1b[2F\x1b[2KUPDATED\n\x1b[1E');
+  });
+
   it('relative mode still draws next lines when shrinking sharply under maxVisibleRows', () => {
     const prev = Array.from({ length: 10 }, (_, i) => `old ${i}`);
     const next = ['keep 0', 'keep 1', 'keep 2'];

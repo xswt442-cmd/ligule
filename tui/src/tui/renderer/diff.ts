@@ -22,6 +22,17 @@ export function supportsSynchronizedOutput(env: NodeJS.ProcessEnv = process.env)
   return true;
 }
 
+function stylesOf(lines: readonly string[]): string {
+  return lines.map(line => line.match(/\x1b\[[0-9;:]*m/g)?.join('') ?? '').join('');
+}
+
+function visibleTail(lines: readonly string[], limit?: number): readonly string[] {
+  if (limit === undefined || limit <= 0 || lines.length <= limit) return lines;
+  const visible = lines.slice(-limit);
+  visible[0] = stylesOf(lines.slice(0, -limit)) + visible[0]!;
+  return visible;
+}
+
 /**
  * Emit minimal ANSI sequences updating only lines that changed between `prev` and `next`.
  * Never clears the whole screen on single-line updates.
@@ -37,6 +48,11 @@ export function diffLines(
   const chunks: string[] = [];
 
   if (relative) {
+    const firstPaint = prev.length === 0;
+    prev = visibleTail(prev, options.maxVisibleRows);
+    // The initial paint can scroll naturally: every line must be emitted.
+    // Subsequent relative updates can only address the visible rows.
+    if (!firstPaint) next = visibleTail(next, options.maxVisibleRows);
     if (prev.length === 0 && next.length === 0) return '';
     if (!forceFull && prev.length === next.length && prev.every((line, i) => line === next[i])) {
       return '';
@@ -47,9 +63,6 @@ export function diffLines(
       while (firstDiff < commonLimit && prev[firstDiff] === next[firstDiff]) {
         firstDiff += 1;
       }
-      if (options.maxVisibleRows !== undefined && options.maxVisibleRows > 0 && prev.length - firstDiff > options.maxVisibleRows) {
-        firstDiff = Math.max(0, next.length - options.maxVisibleRows);
-      }
     }
     let lastDiff = next.length - 1;
     if (!forceFull && prev.length === next.length) {
@@ -57,16 +70,20 @@ export function diffLines(
         lastDiff -= 1;
       }
     }
-    const moveRows = options.maxVisibleRows !== undefined && options.maxVisibleRows > 0
-      ? Math.min(prev.length - firstDiff, options.maxVisibleRows)
-      : prev.length - firstDiff;
+    // Changed SGR sequences can alter the appearance of an otherwise identical suffix.
+    if (lastDiff < next.length - 1 && stylesOf(prev.slice(firstDiff, lastDiff + 1)) !== stylesOf(next.slice(firstDiff, lastDiff + 1))) {
+      lastDiff = next.length - 1;
+    }
+    const moveRows = prev.length - firstDiff;
     const moveUp = moveRows > 0 ? `\x1b[${moveRows}F` : '';
     const body = next.slice(firstDiff, lastDiff + 1).map((line) => `\x1b[2K${line}\n`).join('');
     const moveDownRows = !forceFull && prev.length === next.length ? Math.max(0, next.length - 1 - lastDiff) : 0;
     const moveDown = moveDownRows > 0 ? `\x1b[${moveDownRows}E` : '';
     const writtenRows = next.length - firstDiff;
     const clearBelow = moveDownRows === 0 && moveRows > writtenRows ? '\x1b[J' : '';
-    const payload = `${moveUp}${body}${moveDown}${clearBelow}`;
+    const prefixStyle = stylesOf(next.slice(0, firstDiff));
+    const suffixStyle = stylesOf(next.slice(lastDiff + 1));
+    const payload = `${moveUp}${prefixStyle}${body}${suffixStyle}${moveDown}${clearBelow}`;
     return sync ? `${SYNC_OUTPUT_BEGIN}${payload}${SYNC_OUTPUT_END}` : payload;
   }
 

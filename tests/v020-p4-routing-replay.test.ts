@@ -213,6 +213,8 @@ test('R07: dual-workspace Daemon rejects conflicting projectRoot and ambiguous m
   const c1 = await connectDaemonClient(desc, 'tui', { token: desc.token });
   try {
     await c1.request('workspace.register', { workspace: wsA });
+    await c1.request('workspace.register', { workspace: `${wsA}/` });
+    await c1.request('sessions.list', {});
     await c1.request('workspace.register', { workspace: wsB });
     const created = await c1.request<{ sessionId: string }>('session.create', { projectRoot: wsB });
 

@@ -33,6 +33,7 @@ export interface ExportRecord {
     readonly code?: string;
     readonly spilled?: string;
     readonly images?: readonly ImageReference[];
+    readonly callsSummary?: unknown;
   };
   readonly fileChanges?: readonly FileChangeFact[];
   readonly check?: CheckEvent;
@@ -178,7 +179,7 @@ export function exportRecordOf(event: SessionEvent): ExportRecord | undefined {
     callId?: string;
     parentCallId?: string;
     toolCalls?: { id: string; name: string; args?: Record<string, unknown> }[];
-    result?: { content?: unknown; failed?: boolean; code?: string; spilled?: string; images?: readonly ImageReference[] };
+    result?: { content?: unknown; failed?: boolean; code?: string; spilled?: string; images?: readonly ImageReference[]; callsSummary?: unknown };
     fileChanges?: FileChangeFact[];
     check?: CheckEvent;
     execution?: ExportExecution;
@@ -205,6 +206,7 @@ export function exportRecordOf(event: SessionEvent): ExportRecord | undefined {
       ...(typeof event.result.code === 'string' ? { code: event.result.code } : {}),
       ...(typeof event.result.spilled === 'string' ? { spilled: event.result.spilled } : {}),
       ...(event.result.images === undefined ? {} : { images: checkedImageReferences(event.result.images) }),
+      ...(event.result.callsSummary === undefined ? {} : { callsSummary: event.result.callsSummary }),
     };
   }
   if (Array.isArray(event.fileChanges)) {

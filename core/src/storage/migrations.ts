@@ -407,6 +407,28 @@ export const CORE_SCHEMA_MIGRATIONS: readonly SqliteMigration[] = Object.freeze(
         END;
     `,
   }),
+  Object.freeze({
+    version: 7,
+    name: 'im_inbound_dispatch',
+    sql: `
+      ALTER TABLE im_messages ADD COLUMN body TEXT;
+      ALTER TABLE im_messages ADD COLUMN grant_id TEXT;
+      ALTER TABLE im_messages ADD COLUMN session_id TEXT;
+      ALTER TABLE im_messages ADD COLUMN run_id TEXT;
+      ALTER TABLE im_messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE im_messages ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE im_messages ADD COLUMN error_code TEXT;
+      CREATE INDEX idx_im_pending ON im_messages (retry_at, created_at) WHERE dispatch_state = 'pending';
+    `,
+  }),
+  Object.freeze({
+    version: 8,
+    name: 'durable_cleanup_indexes',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_durable_submissions_task_created ON durable_submissions (task_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_durable_tasks_owner_session_dir ON durable_tasks (owner_session_id, session_dir);
+    `,
+  }),
 ]);
 
 function validateMigrations(migrations: readonly SqliteMigration[]): void {

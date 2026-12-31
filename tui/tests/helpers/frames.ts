@@ -168,8 +168,12 @@ export function completeFrame(value: string): string {
   const screen = createVirtualScreen();
   let liveStartRow = 0;
   let lastStaticStartRow = 0;
-  let staticPhase: 'live_only' | 'just_committed' | 'paired_live' = 'live_only';
-  const staticPattern = /(?:\x1B\[\d+F)?\x1B\[J/g;
+  type StaticPhase = 'live_only' | 'just_committed' | 'paired_live';
+  let staticPhase: StaticPhase = 'live_only';
+  const advancePhase = (phase: StaticPhase): StaticPhase => phase === 'just_committed' ? 'paired_live' : 'live_only';
+  // A shrinking live frame may also end in CSI J. Only treat the renderer's
+  // explicit erased-static-lines + carriage-return sequence as a static commit.
+  const staticPattern = /((?:\x1B\[\d+F)?\x1B\[J)((?:\x1B\[2K[^\r\n]*\n)+)\r/g;
   let cursor = 0;
   while (cursor < value.length) {
     staticPattern.lastIndex = cursor;
@@ -178,8 +182,7 @@ export function completeFrame(value: string): string {
       const rest = value.slice(cursor);
       screen.apply(rest);
       if (/\x1B\[\d+F/.test(rest)) {
-        if (staticPhase === 'just_committed') staticPhase = 'paired_live';
-        else if (staticPhase === 'paired_live') staticPhase = 'live_only';
+        staticPhase = advancePhase(staticPhase);
       }
       break;
     }
@@ -187,22 +190,15 @@ export function completeFrame(value: string): string {
       const before = value.slice(cursor, match.index);
       screen.apply(before);
       if (/\x1B\[\d+F/.test(before)) {
-        if (staticPhase === 'just_committed') staticPhase = 'paired_live';
-        else if (staticPhase === 'paired_live') staticPhase = 'live_only';
+        staticPhase = advancePhase(staticPhase);
       }
     }
-    screen.apply(match[0]);
-    const afterErase = match.index + match[0].length;
-    const sep = value.indexOf('\r', afterErase);
-    if (sep >= 0) {
-      lastStaticStartRow = screen.getRow();
-      screen.apply(value.slice(afterErase, sep));
-      liveStartRow = screen.getRow();
-      staticPhase = 'just_committed';
-      cursor = sep + 1;
-    } else {
-      cursor = afterErase;
-    }
+    screen.apply(match[1]!);
+    lastStaticStartRow = screen.getRow();
+    screen.apply(match[2]!);
+    liveStartRow = screen.getRow();
+    staticPhase = 'just_committed';
+    cursor = match.index + match[0].length;
   }
   return screen.sliceFrom(staticPhase === 'live_only' ? liveStartRow : lastStaticStartRow);
 }

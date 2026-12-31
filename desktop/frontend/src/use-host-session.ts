@@ -67,7 +67,7 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
     registerActiveSessionCursorProvider(() => {
       const id = active.current;
       if (id === null) return undefined;
-      return { sessionId: id, cursor: liveBySession.cursor(id) };
+      return { sessionId: id, cursor: liveBySession.cursor(id), watermarks: liveBySession.settleWatermarks(id) };
     });
     return () => registerActiveSessionCursorProvider(undefined);
   }, [active, liveBySession]);

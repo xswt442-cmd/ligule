@@ -1,7 +1,7 @@
 // 工作区存储盘点与媒体清理：散列目录字节、分页扫描会话引用、预览计划与确认执行。
 // 扫描游标与清理计划都绑定工作区身份并带有效期；预览与执行之间的记录变化会让计划失效。
 import { lstat, opendir, realpath, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { KernelError } from '../kernel/error.js';
 import { workspaceIdentity } from '../kernel/workspace.js';
@@ -53,7 +53,15 @@ function isSafeSessionId(id: string): boolean {
 
 function resolveSessionRecordPath(env: StorageEnvironment, sessionId: string): string | undefined {
   if (!isSafeSessionId(sessionId)) return undefined;
-  return join(env.directory, `${sessionId}.jsonl`);
+  const persisted = env.sqlite?.prepare('SELECT DISTINCT session_dir FROM durable_tasks WHERE owner_session_id = ? AND session_dir IS NOT NULL;')
+    .all(sessionId) as { session_dir: string }[] | undefined;
+  const directories = new Set<string>();
+  for (const row of persisted ?? []) {
+    if (typeof row.session_dir !== 'string' || !isAbsolute(row.session_dir)) return undefined;
+    directories.add(resolve(row.session_dir));
+  }
+  if (directories.size > 1) return undefined;
+  return join(directories.values().next().value ?? env.directory, `${sessionId}.jsonl`);
 }
 
 function workspaceSessionIdsOf(db: SqliteDatabase, workspace: string): string[] {
@@ -95,6 +103,11 @@ async function detectLockedSessionsForPreview(
       continue;
     }
     try {
+      const info = await lstat(recordPath);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        locked.add(sessionId);
+        continue;
+      }
       if (await sessionWriterActive(recordPath)) locked.add(sessionId);
     } catch {
       locked.add(sessionId);
@@ -133,11 +146,7 @@ async function acquireCandidateSessionLocks(
         }
       }
       if (!existsAsRegularFile) {
-        try {
-          if (await sessionWriterActive(recordPath)) lockedSessionIds.add(sessionId);
-        } catch {
-          lockedSessionIds.add(sessionId);
-        }
+        lockedSessionIds.add(sessionId);
         continue;
       }
       try {

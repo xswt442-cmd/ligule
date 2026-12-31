@@ -43,6 +43,7 @@ describe('Container ExecHost live Docker verification', async () => {
     const roPolicy = { mode: 'read-only' as const, workspaceRoot };
 
     try {
+      assert.ok((await host.probe()).capabilities.includes('lsp'));
       await host.fs.create('hello.txt', 'from-container', rwPolicy);
       assert.equal(await host.fs.read('hello.txt', roPolicy), 'from-container');
       assert.equal(await readFile(join(workspaceRoot, 'hello.txt'), 'utf8'), 'from-container');

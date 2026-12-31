@@ -25,7 +25,8 @@ export interface ImServiceOptions {
   readonly db?: SqliteDatabase;
   readonly allowlist?: ImAllowlist;
   readonly validateGrant?: (grantId: string) => Promise<void> | void;
-  readonly onDispatch?: (message: ImInboundMessage & { readonly source: 'im' }) => Promise<void> | void;
+  readonly onDispatch?: (message: ImInboundMessage & { readonly source: 'im' }) => Promise<void | { sessionId?: string; runId?: string; errorCode?: string }> | void | { sessionId?: string; runId?: string; errorCode?: string };
+  readonly deferredInboundDispatch?: boolean;
   readonly now?: () => number;
   readonly maxMediaBytes?: number;
 }
@@ -126,6 +127,8 @@ export function createImService(options: ImServiceOptions = {}): ImService {
   let closed = false;
   const activeOperations = new Set<Promise<unknown>>();
   const activeOpStorage = new AsyncLocalStorage<Promise<void>>();
+  let draining = false;
+  let drainRequested = false;
 
   function trackOperation<T>(fn: () => Promise<T>): Promise<T> {
     if (closed) return Promise.reject(new KernelError('im_service_closed'));
@@ -138,6 +141,40 @@ export function createImService(options: ImServiceOptions = {}): ImService {
       () => { activeOperations.delete(tracked); resolveTracked(); },
     );
     return promise;
+  }
+
+  function drainInbound(): void {
+    if (closed || options.deferredInboundDispatch !== true || options.onDispatch === undefined) return;
+    if (draining) { drainRequested = true; return; }
+    draining = true;
+    void trackOperation(async () => {
+      const database = requireDb();
+      while (!closed) {
+        const message = database.transaction(tx => {
+          const row = tx.prepare(`SELECT message_key AS messageKey, chat_key AS chatKey, seq,
+            source_id AS sourceId, sender_id AS senderId, addressed, body AS text, grant_id AS grantId
+            FROM im_messages WHERE dispatch_state = 'pending' AND body IS NOT NULL AND grant_id IS NOT NULL
+            ORDER BY retry_at, created_at, message_key LIMIT 1;`).get() as unknown as (Omit<ImInboundMessage, 'addressed'> & { addressed: number }) | undefined;
+          if (row === undefined) return undefined;
+          const claim = tx.prepare("UPDATE im_messages SET dispatch_state = 'dispatching', attempts = attempts + 1 WHERE message_key = ? AND dispatch_state = 'pending';").run(row.messageKey);
+          return Number(claim.changes) === 1 ? { ...row, addressed: Boolean(row.addressed) } : undefined;
+        });
+        if (message === undefined) break;
+        try {
+          if (!allowedChats.has(message.chatKey) || !allowedSenders.has(message.senderId)) throw new KernelError('im_not_allowlisted');
+          await options.validateGrant?.(message.grantId);
+          const outcome = await options.onDispatch!({ ...message, source: 'im' });
+          database.prepare("UPDATE im_messages SET dispatch_state = ?, session_id = ?, run_id = ?, error_code = ? WHERE message_key = ? AND dispatch_state = 'dispatching';").run(outcome?.errorCode === undefined ? 'dispatched' : 'failed', outcome?.sessionId ?? null, outcome?.runId ?? null, outcome?.errorCode ?? null, message.messageKey);
+        } catch (error) {
+          // Once dispatch is claimed, its effects may have occurred. Never rerun it automatically.
+          const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'im_dispatch_failed';
+          database.prepare("UPDATE im_messages SET dispatch_state = 'failed', error_code = ? WHERE message_key = ? AND dispatch_state = 'dispatching';").run(code, message.messageKey);
+        }
+      }
+    }).catch(error => { process.stderr.write(`im_inbound_drain_failed: ${String(error)}\n`); }).finally(() => {
+      draining = false;
+      if (drainRequested) { drainRequested = false; drainInbound(); }
+    });
   }
 
   return {
@@ -181,6 +218,16 @@ export function createImService(options: ImServiceOptions = {}): ImService {
           messageKey: message.messageKey,
           grantId: message.grantId,
         };
+      }
+
+      if (options.deferredInboundDispatch === true) {
+        const inserted = database.prepare(`INSERT OR IGNORE INTO im_messages
+          (message_key, chat_key, seq, source_id, sender_id, addressed, dispatch_state, created_at, body, grant_id)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?);`).run(message.messageKey, message.chatKey, message.seq,
+          message.sourceId, message.senderId, message.addressed ? 1 : 0, now(), message.text, message.grantId);
+        drainInbound();
+        const accepted = Number(inserted.changes) === 1;
+        return { accepted, deduplicated: !accepted, source: 'im', messageKey: message.messageKey, grantId: message.grantId };
       }
 
       const canDispatch = options.onDispatch !== undefined;
@@ -358,6 +405,7 @@ export function createImService(options: ImServiceOptions = {}): ImService {
     },
     open(): void {
       closed = false;
+      drainInbound();
     },
     async close(): Promise<void> {
       const currentOp = activeOpStorage.getStore();

@@ -21,7 +21,7 @@ import { acquireSessionLock } from '../dist/session/lock.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-test('SQLite migration matrix upgrades sequentially from versions 1..6 and rejects newer schemas', async () => {
+test('SQLite migration matrix upgrades sequentially from each supported version and rejects newer schemas', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ligule-p2-mig-'));
   try {
     for (let startVersion = 1; startVersion <= CORE_SCHEMA_MIGRATIONS.length; startVersion += 1) {
@@ -323,7 +323,9 @@ test('P11 A1: storage cleanup protects cross-process locked sessions and cleans 
     const sessionDir = join(root, 'sessions');
     await mkdir(projectRoot, { recursive: true });
     await mkdir(sessionDir, { recursive: true });
-    const lockedPath = join(sessionDir, 'sess-locked.jsonl');
+    const originalDir = join(root, 'original');
+    await mkdir(originalDir);
+    const lockedPath = join(originalDir, 'sess-locked.jsonl');
     const freePath = join(sessionDir, 'sess-free.jsonl');
     await writeFile(lockedPath, '', 'utf8');
     await writeFile(freePath, '', 'utf8');
@@ -366,6 +368,7 @@ test('P11 A1: storage cleanup protects cross-process locked sessions and cleans 
       };
       const state: StorageState = { scans: new Map(), plans: new Map() };
 
+      db.prepare("UPDATE durable_tasks SET session_dir = ? WHERE id = 't-locked'").run(originalDir);
       const lock = await acquireSessionLock(lockedPath);
       try {
         const preview = await previewStorageCleanup(env, { limit: 50 }, state) as {
@@ -394,7 +397,17 @@ test('P11 A1: storage cleanup protects cross-process locked sessions and cleans 
       };
       const idsAfter = (previewAfter.databaseCandidates ?? []).map((c) => `${c.table}:${c.id}`).sort();
       assert.deepEqual(idsAfter, ['cache_ledger:cl-locked', 'durable_tasks:t-locked']);
-      const appliedAfter = await applyStorageCleanup(env, { confirm: true, planId: previewAfter.planId! }, state);
+      const relocked = await acquireSessionLock(lockedPath);
+      try {
+        const applied = await applyStorageCleanup(env, { confirm: true, planId: previewAfter.planId! }, state);
+        assert.equal(applied.databaseRemoved, 0);
+        assert.equal(applied.databaseSkipped?.length, 2);
+      } finally {
+        await relocked.release();
+      }
+      const finalPlan = await previewStorageCleanup(env, {}, state);
+      assert.ok('planId' in finalPlan);
+      const appliedAfter = await applyStorageCleanup(env, { confirm: true, planId: finalPlan.planId }, state);
       assert.equal(appliedAfter.databaseRemoved, 2);
     } finally {
       db.close();

@@ -149,7 +149,8 @@ test('a grant model ceiling rejects a configured model that the grant does not l
   });
 });
 
-test('a bare model id in the grant matches the selected model', async () => {
+for (const modelRef of ['local-test-model', 'legacy/local-test-model']) {
+test(`grant model ${modelRef} matches the selected legacy model`, async () => {
   await withTuiHost(async ({ client, sessionId }) => {
     await client.request('session.configure', { sessionId, provider: 'legacy', model: 'local-test-model' });
     assert.equal((await client.request('status.get', { sessionId }) as { model: string }).model, 'local-test-model');
@@ -157,11 +158,12 @@ test('a bare model id in the grant matches the selected model', async () => {
     permission: readOnlyBoundary,
     agentControl: async ({ directory, projectDirectory }) => {
       const storePath = join(directory, 'agent-control.json');
-      const created = await createDelegationGrant(storePath, input(projectDirectory, { allowedModels: ['local-test-model'] }), (await listDelegationGrants(storePath)).version);
+      const created = await createDelegationGrant(storePath, input(projectDirectory, { allowedModels: [modelRef] }), (await listDelegationGrants(storePath)).version);
       return grantOptions(storePath, created.grants[0].id, projectDirectory);
     },
   });
 });
+}
 
 test('a grant output ceiling rejects a higher explicit budget and caps the provider request', async () => {
   await withTuiHost(async ({ client, sessionId, providerRequests }) => {

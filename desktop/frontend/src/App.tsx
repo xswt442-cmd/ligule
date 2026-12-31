@@ -954,9 +954,9 @@ export function App({ transport }: { transport: Transport }) {
         return;
       }
       if (message.notify === 'provisional.output') {
-        const provisional = (message as { provisionalOutput?: Parameters<typeof applyProvisionalOutput>[1] }).provisionalOutput;
-        if (owner !== '' && provisional !== undefined && provisional !== null) {
-          applyProvisionalOutput(owner, provisional, lastCursorOf(owner), liveGenerationOf(owner));
+        const { provisionalOutput: provisional, watermarks } = message as { provisionalOutput?: Parameters<typeof applyProvisionalOutput>[1]; watermarks?: Parameters<typeof applyProvisionalOutput>[3] };
+        if (owner !== '' && provisional !== undefined && provisional !== null && watermarks !== undefined) {
+          applyProvisionalOutput(owner, provisional, lastCursorOf(owner), watermarks);
         }
         return;
       }

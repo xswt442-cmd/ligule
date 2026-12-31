@@ -429,9 +429,11 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
     },
     onRequest(handler: (message: HostRequest) => unknown | Promise<unknown>) {
       requestHandlers.add(handler);
+      const cached = new Set(Array.from(pendingSessionRequests.values()).flatMap(requests => [...requests.values()]));
       flushBufferedFrames();
       for (const byReq of pendingSessionRequests.values()) {
         for (const inbound of byReq.values()) {
+          if (!cached.has(inbound)) continue;
           void Promise.resolve(handler(inbound)).then((result) => {
             if (result !== undefined && pendingInboundRequests.has(inbound.id)) {
               const tracked = pendingInboundRequests.get(inbound.id)!;
