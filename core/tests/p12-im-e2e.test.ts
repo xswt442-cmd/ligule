@@ -217,8 +217,11 @@ test('P12 B7: Telegram full TOML-to-outbound-reply loop records confirmed im_rec
   });
   await server.start();
   try {
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline && sentMessages.length === 0) {
+    const isConfirmed = () => (
+      server.sqlite.prepare('SELECT operation_id, status FROM im_receipts;').all() as { operation_id: string; status: string }[]
+    ).some((r) => r.operation_id === 'im-reply:tg:chat-p12:420' && r.status === 'confirmed');
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && (sentMessages.length === 0 || !isConfirmed())) {
       await new Promise((r) => setTimeout(r, 40));
     }
     assert.ok(pollCalls >= 2, `pollCalls=${pollCalls} offsets=${JSON.stringify(pollOffsets)} sent=${JSON.stringify(sentMessages)}`);
