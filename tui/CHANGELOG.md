@@ -28,6 +28,11 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 - 为 `session.replay` 复用 4 MiB 分页预算并区分内存 `hasMore` 与淘汰 `truncated`，加强 Daemon 多工作区冲突/歧义校验。
 - 优化原生 ANSI TUI `relative` 模式下中间行编辑的后缀跳过，修复 `TERM=dumb` 下静态与动态帧边界解析。
 - 修正 ACP 服务端对真实 `Control` 事件（`model.delta`/`session.event`）的映射与 `session/load` 失败释放锁，修正容器 `probe()` 失败报错。
+- 修复跨进程持锁会话在 `storage.cleanup` 中未被保护的问题（预览检查 `.lock`，执行前按序获取会话锁），并在 `memory_items`/`memory_tombstones` 引用 JSON 损坏时阻止清理 `memory_extractions`（返回 `memory_references_corrupted`）。
+- 为 `reviewer`/`compaction`/`subagent`/`memory` 等辅助角色补齐派发时刻的 Delegation Grant 模型范围与撤销校验，并为 `memory.forget` 补齐工作区/`global` 范围校验。
+- 修复 Daemon `session.attach` 校验失败前提前加入 `attachedSessions` 的问题，在字节裁剪后重算 `nextCursor`，并将 `pendingInteractions`/`provisionalOutput` 计入响应字节预算（超限审批标记 `incomplete: true`）。
+- 修复压缩逻辑跨块子 Run 工具结果可见性（传入全量 `parentRunCalls`），在 `session/load` 中向后分页按序回放完整历史，并支持 TUI 跨会话切换时重放待处理审批与 `interaction.cancelled` 清理。
+- 在 Daemon 中接入可选的 Telegram `getUpdates` 轮询与飞书验签 HTTP 回调入口（转发至 `imService.ingestInbound` 并通过本地回环测试；真实云端凭据待联调）。注：远程 `ExecHost` 目前为实验性基础设施，仅接入远程 LSP 启动，内置 shell/file 工具在 v0.2.0 仍运行于本地。
 
 ### English
 
@@ -43,6 +48,11 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 - Separated Daemon multi-workspace routing from registration order, bounded `session.attach` pages to 500 frames / 4 MiB, and exposed `nextEventSeq` and `recoveredFromDisk`.
 - Skipped unchanged prefixes in native ANSI TUI `relative: true` diff rendering to avoid redundant redraws.
 - Replaced hardcoded container ExecHost `probe()` capabilities with real `rg`/`node` probes inside the target image, and removed `--ignore-submodules=all` from Worktree checks.
+- Protected cross-process locked sessions during `storage.cleanup` (checking `.lock` on preview and acquiring session locks before the DB delete transaction), and blocked `memory_extractions` cleanup (`memory_references_corrupted`) when `memory_items` or `memory_tombstones` reference JSON is corrupted.
+- Enforced dispatch-time Delegation Grant model scoping and revocation checks across auxiliary roles (`reviewer`, `compaction`, `subagent`, `memory`), and added workspace/`global` scope enforcement to `memory.forget`.
+- Made Daemon `session.attach` subscription commit atomic, recomputed `nextCursor` after byte trimming, and accounted for `pendingInteractions`/`provisionalOutput` inside full response byte budgets (marking oversized approvals `incomplete: true`).
+- Preserved cross-block subrun tool visibility during compaction using full-session `parentRunCalls`, paginated ACP `session/load` chronologically for full history replay, and handled `interaction.cancelled` and pending request replay on TUI session switch.
+- Added opt-in Telegram `getUpdates` polling and signed Feishu webhook callbacks in Daemon (routed to `imService.ingestInbound` and verified against local loopback servers; live cloud credentials remain pending). Note: remote `ExecHost` remains experimental infrastructure wired to remote LSP spawning; built-in shell/file tools stay local in v0.2.0.
 - Added `coverageComplete` and `unconfirmed` finding resolution to adversarial review, preventing `converged: true` when diffs are truncated and stopping auto-fix with `review_diff_baseline_fixed` on explicit `--diff-file` runs.
 - Aligned ACP server contracts with v1 `agentCapabilities.loadSession`, `promptCapabilities`, `cwd`, history replay via `session/update` (`sessionUpdate` discriminator), and `session/request_permission` `toolCall`/`options` mapping.
 - Added 21-table SQLite asset inspection and dedup-safe cleanup guards (`core/src/host/storage-db-gc.ts`) while keeping schema v6 unchanged and protecting unexpired `durable_submissions`, unknown outcomes, tombstones, and `harness_eval_*` tables.

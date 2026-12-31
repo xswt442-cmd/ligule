@@ -16,6 +16,9 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 - 随共享 Core 改进容器能力探测与 Worktree 子模块脏状态检测，补齐对抗式评审截断保护、ACP v1 字段对齐及 SQLite 资产盘点清理守护。
 - 随共享 Core 修复工作区级 SQLite 清理隔离与终态白名单、`session.replay` 字节上限与 `hasMore` 区分、Daemon 多工作区冲突/歧义校验及问题检查点持久化。
 - 前端消费重连时的 `provisional.output`，并将 WebSocket 回放分页上限提高至 512 且在未追平时发出 `ws_replay_incomplete`。
+- 随共享 Core 修复跨进程持锁会话清理保护、损坏记忆引用阻断 GC、辅助角色 Grant 模型校验、`memory.forget` 工作区范围校验、Daemon 原子订阅、`nextCursor` 重算与全帧字节预算、压缩跨块子 Run 可见性及 ACP `session/load` 分页回放。
+- Desktop Electron 主进程与前端渲染层同步处理 `interaction.cancelled` 以避免已取消交互重连复活，WebSocket 传输层增加游标去重并避免 `provisional.output` 重复派发。
+- 随共享 Core 在 Daemon 中接入可选 Telegram 轮询与飞书验签回调（通过本地回环测试；真实云端凭据待联调）。注：远程 `ExecHost` 在 v0.2.0 仍为实验性基础设施，仅接入远程 LSP 启动。
 
 ### English
 
@@ -25,6 +28,9 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 - Inherited shared Core fixes for Daemon multi-workspace routing and bounded `session.attach` paging, Grant role model checks, hidden nested payload filtering during compaction, top-level `run_code` image projection, live `runtime.reload` memory updates, container capability probing, Worktree dirty submodule detection, truncated adversarial review guards, ACP v1 contract alignment, and SQLite asset inspection/cleanup guards.
 - Inherited shared Core fixes for strict workspace-scoped SQLite cleanup and settled-status whitelists, 4 MiB bounded `session.replay` paging with `hasMore` separation, strict multi-workspace conflict/ambiguity rejection, and persisted `questions`/`projectRoot` checkpoints.
 - Handled reconnected `provisional.output` notifications in the frontend UI, raised WebSocket replay drain limit to 512 pages, and emitted `ws_replay_incomplete` on stalled or truncated recovery.
+- Inherited shared Core fixes for cross-process locked session protection and corrupted memory reference guards during DB GC, dispatch-time Grant checks on auxiliary roles, `memory.forget` scope enforcement, atomic Daemon attach, post-trim `nextCursor` recomputation and full-frame byte budgets, cross-block subrun visibility in compaction, and paginated ACP `session/load` history replay.
+- Added `interaction.cancelled` parity in Desktop Electron main and renderer replay state to prevent cancelled interactions from resurrecting, plus WebSocket cursor deduplication and single `provisional.output` emission per attach.
+- Inherited opt-in Telegram polling and signed Feishu webhook callbacks in Daemon (verified with local loopback servers; live cloud credentials remain pending). Note: remote `ExecHost` remains experimental infrastructure wired to remote LSP spawning in v0.2.0.
 
 ## [0.1.10] - 2026-12-29
 
