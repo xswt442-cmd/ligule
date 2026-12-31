@@ -86,7 +86,7 @@ test('P11 A3: memory.forget enforces workspace and global scope boundary', async
 test('P11 A2: auxiliary role calls enforce delegation Grant allowedModels and revocation with zero HTTP requests', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ligule-p11-a2-'));
   let httpHits = 0;
-  const httpServer = createServer((req, res) => {
+  const httpServer = createServer((_req, res) => {
     httpHits += 1;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: 'ok', choices: [{ message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }] }));
@@ -164,6 +164,8 @@ test('P11 A2: auxiliary role calls enforce delegation Grant allowedModels and re
         sqlite: db,
         agentControl: {
           grantId,
+          storePath: grantStore,
+          operator: false,
           async validate() {
             const snap = await listDelegationGrants(grantStore);
             const found = snap.grants.find((g) => g.id === grantId);

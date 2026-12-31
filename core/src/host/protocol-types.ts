@@ -871,11 +871,15 @@ export interface HostMethodMap {
       readonly latestCursor: number;
       readonly frames: readonly { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[];
       readonly truncated: boolean;
+      readonly hasMore?: boolean;
+      readonly nextCursor?: number;
+      readonly evicted?: boolean;
       readonly nextEventSeq?: number | null;
       readonly recoveredFromDisk?: boolean;
       readonly activeRunId: string | null;
       readonly pendingInteractions: readonly unknown[];
       readonly provisionalOutput: unknown;
+      readonly provisionalOutputTruncated?: boolean;
       readonly provisionalOutputError?: string;
       readonly persistedCursor?: number;
     };
@@ -883,10 +887,13 @@ export interface HostMethodMap {
   readonly 'session.replay': {
     readonly params: { readonly sessionId: string; readonly afterCursor: number; readonly afterEventSeq?: number; readonly limit?: number; readonly projectRoot?: string };
     readonly result: {
-      readonly sessionId: string;
+      readonly sessionId?: string;
       readonly latestCursor: number;
       readonly frames: readonly { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[];
       readonly truncated: boolean;
+      readonly hasMore?: boolean;
+      readonly nextCursor?: number;
+      readonly evicted?: boolean;
       readonly nextEventSeq?: number | null;
       readonly recoveredFromDisk?: boolean;
       readonly persistedCursor?: number;

@@ -359,7 +359,7 @@ test('P11 A1: storage cleanup protects cross-process locked sessions and cleans 
       const env = {
         projectRoot,
         directory: sessionDir,
-        config: { dataDirectory: root, sessionDirectory: sessionDir },
+        config: { boundary: projectRoot, host: { sessionDirectory: sessionDir } },
         sqlite: db,
         activeSessionIds: new Set<string>(),
         now: () => now,
@@ -368,7 +368,12 @@ test('P11 A1: storage cleanup protects cross-process locked sessions and cleans 
 
       const lock = await acquireSessionLock(lockedPath);
       try {
-        const preview = await previewStorageCleanup(env, { limit: 50 }, state);
+        const preview = await previewStorageCleanup(env, { limit: 50 }, state) as {
+          complete: boolean;
+          planId?: string;
+          databaseCandidates?: { table: string; id: string }[];
+          databaseProtected?: { table: string; reason: string }[];
+        };
         assert.equal(preview.complete, true);
         const ids = (preview.databaseCandidates ?? []).map((c) => `${c.table}:${c.id}`).sort();
         assert.deepEqual(ids, ['cache_ledger:cl-free', 'durable_tasks:t-free']);
@@ -382,7 +387,11 @@ test('P11 A1: storage cleanup protects cross-process locked sessions and cleans 
       }
 
       // After unlock, sess-locked rows become cleanable.
-      const previewAfter = await previewStorageCleanup(env, { limit: 50 }, state);
+      const previewAfter = await previewStorageCleanup(env, { limit: 50 }, state) as {
+        complete: boolean;
+        planId?: string;
+        databaseCandidates?: { table: string; id: string }[];
+      };
       const idsAfter = (previewAfter.databaseCandidates ?? []).map((c) => `${c.table}:${c.id}`).sort();
       assert.deepEqual(idsAfter, ['cache_ledger:cl-locked', 'durable_tasks:t-locked']);
       const appliedAfter = await applyStorageCleanup(env, { confirm: true, planId: previewAfter.planId! }, state);

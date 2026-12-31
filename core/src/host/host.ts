@@ -997,6 +997,39 @@ export function createHost({
     readonly currentPermission: () => PermissionContext;
   }>();
   const storagePlans = new Map<string, StoragePlanState>();
+  const replayRecordCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly events: readonly SessionEvent[] }>();
+  async function readReplayRecordCached(recordPath: string): Promise<readonly SessionEvent[]> {
+    let info;
+    try { info = await stat(recordPath); }
+    catch (error) {
+      replayRecordCache.delete(recordPath);
+      if ((error as { code?: string }).code === 'ENOENT') return [];
+      throw error;
+    }
+    const cached = replayRecordCache.get(recordPath);
+    if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      replayRecordCache.delete(recordPath);
+      replayRecordCache.set(recordPath, cached);
+      return cached.events;
+    }
+    let events: readonly SessionEvent[] = [];
+    try {
+      const loaded = await sessionStoreService.readRecord(recordPath);
+      events = loaded.events;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
+        throw error;
+      }
+      replayRecordCache.delete(recordPath);
+      return [];
+    }
+    replayRecordCache.set(recordPath, { mtimeMs: info.mtimeMs, size: info.size, events });
+    if (replayRecordCache.size > 4) {
+      const oldestKey = replayRecordCache.keys().next().value;
+      if (oldestKey !== undefined) replayRecordCache.delete(oldestKey);
+    }
+    return events;
+  }
   const storageScans = new Map<string, StorageScanState>();
   const retiringSessions = new Set<string>();
   const retirementProgress = new Map<string, HostSessionRetirement>();
@@ -4720,21 +4753,11 @@ export function createHost({
           const sessionState = sessions.get(sid);
           const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
           const recordPath = recordPathOf(sid, env);
-          let events: readonly SessionEvent[] = [];
-          try {
-            const loaded = await sessionStoreService.readRecord(recordPath);
-            events = loaded.events;
-          } catch (error) {
-            if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
-              throw error;
-            }
-          }
+          const events = await readReplayRecordCached(recordPath);
           const afterEventSeq = typeof message.params.afterEventSeq === 'number' ? message.params.afterEventSeq : undefined;
           const limit = typeof message.params.limit === 'number' && message.params.limit > 0
             ? Math.min(message.params.limit, DEFAULT_ATTACH_LIMIT)
             : DEFAULT_ATTACH_LIMIT;
-          const paged = pageSessionEvents(events, { afterCursor, afterEventSeq, limit, maxBytes: MAX_PAGE_BYTES });
-          const { frames, truncated, nextEventSeq: lastSeq, latestCursor } = paged;
           const pendingInteractions = durable === undefined
             ? []
             : durable.store.listByStatus(['waiting_signal'])
@@ -4748,6 +4771,10 @@ export function createHost({
           } catch (error) {
             provisionalOutputError = errorCode(error) ?? 'session_stream_invalid';
           }
+          const overheadBytes = Buffer.byteLength(JSON.stringify({ pendingInteractions, provisionalOutput }), 'utf8');
+          const frameMaxBytes = Math.max(64 * 1024, MAX_PAGE_BYTES - overheadBytes);
+          const paged = pageSessionEvents(events, { afterCursor, afterEventSeq, limit, maxBytes: frameMaxBytes });
+          const { frames, truncated, nextEventSeq: lastSeq, latestCursor } = paged;
           let persistedCursor: number | undefined;
           if (sqlite !== undefined) {
             const row = sqlite.prepare('SELECT next_cursor FROM session_cursors WHERE session_id = ?;').get(sid) as { next_cursor?: number } | undefined;
@@ -4779,15 +4806,7 @@ export function createHost({
           const sessionState = sessions.get(sid);
           const env = sessionState?.environment ?? await environmentFor(message.params.projectRoot);
           const recordPath = recordPathOf(sid, env);
-          let events: readonly SessionEvent[] = [];
-          try {
-            const loaded = await sessionStoreService.readRecord(recordPath);
-            events = loaded.events;
-          } catch (error) {
-            if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
-              throw error;
-            }
-          }
+          const events = await readReplayRecordCached(recordPath);
           const paged = pageSessionEvents(events, { afterCursor, afterEventSeq, limit, maxBytes: MAX_PAGE_BYTES });
           const { frames, truncated, nextEventSeq: lastSeq, latestCursor } = paged;
           let persistedCursor: number | undefined;

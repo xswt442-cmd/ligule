@@ -456,23 +456,44 @@ export async function startAcpServer(options: StartAcpServerOptions): Promise<vo
         if (sessionId === undefined) throw new AcpRpcError(JSON_RPC_INVALID_PARAMS, 'acp_session_id_required');
         const opened = await control.open(project, sessionId);
         try {
-          const readRes = await host.handle({
-            method: 'session.read',
-            params: { projectRoot: project, sessionId, limit: 200 },
-          }, { notify() {}, request: async () => ({ decision: 'unavailable', code: 'acp_replay_readonly' }) }) as { events?: readonly Record<string, unknown>[] };
-          if (Array.isArray(readRes?.events)) {
-            for (const ev of readRes.events) {
-              if (ev.kind === 'user' && typeof ev.text === 'string') {
-                sendNotification('session/update', {
-                  sessionId,
-                  update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: ev.text } },
-                });
-              } else if (ev.kind === 'assistant' && typeof ev.text === 'string' && ev.text !== '') {
-                sendNotification('session/update', {
-                  sessionId,
-                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ev.text } },
-                });
-              }
+          const pages: Record<string, unknown>[][] = [];
+          let before: number | undefined;
+          let previousFirstSeq = Number.POSITIVE_INFINITY;
+          for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+            const readRes = await host.handle({
+              method: 'session.read',
+              params: {
+                projectRoot: project,
+                sessionId,
+                limit: 200,
+                ...(before === undefined ? {} : { before }),
+              },
+            }, { notify() {}, request: async () => ({ decision: 'unavailable', code: 'acp_replay_readonly' }) }) as {
+              events?: readonly Record<string, unknown>[];
+              hasMore?: boolean;
+            };
+            const batch = Array.isArray(readRes?.events) ? [...readRes.events] : [];
+            if (batch.length === 0) break;
+            pages.push(batch);
+            const firstSeq = typeof batch[0]?.seq === 'number' ? batch[0].seq : undefined;
+            if (readRes?.hasMore !== true || firstSeq === undefined || firstSeq >= previousFirstSeq || firstSeq <= 1) {
+              break;
+            }
+            previousFirstSeq = firstSeq;
+            before = firstSeq;
+          }
+          const allEvents = pages.reverse().flat();
+          for (const ev of allEvents) {
+            if (ev.kind === 'user' && typeof ev.text === 'string') {
+              sendNotification('session/update', {
+                sessionId,
+                update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: ev.text } },
+              });
+            } else if (ev.kind === 'assistant' && typeof ev.text === 'string' && ev.text !== '') {
+              sendNotification('session/update', {
+                sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ev.text } },
+              });
             }
           }
         } catch (replayError) {

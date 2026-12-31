@@ -205,6 +205,55 @@ function truncateOversizedStrings(value: unknown, maxBytes: number): unknown {
   return value;
 }
 
+function budgetAttachEnvelope(input: {
+  readonly pendingInteractions: readonly unknown[];
+  readonly provisionalOutput: unknown;
+  readonly maxEnvelopeBytes: number;
+}): {
+  readonly pendingInteractions: unknown[];
+  readonly provisionalOutput: unknown;
+  readonly provisionalOutputTruncated: boolean;
+} {
+  let provisionalOutput = input.provisionalOutput;
+  let provisionalOutputTruncated = false;
+  const maxProvisionalBytes = Math.max(2048, Math.floor(input.maxEnvelopeBytes / 2));
+  if (provisionalOutput !== null && provisionalOutput !== undefined) {
+    const provBytes = Buffer.byteLength(JSON.stringify(provisionalOutput), 'utf8');
+    if (provBytes > maxProvisionalBytes) {
+      provisionalOutput = truncateOversizedStrings(provisionalOutput, Math.max(1024, Math.floor(maxProvisionalBytes / 2)));
+      provisionalOutputTruncated = true;
+    }
+  }
+  const provisionalBytes = provisionalOutput === null || provisionalOutput === undefined
+    ? 4
+    : Buffer.byteLength(JSON.stringify(provisionalOutput), 'utf8');
+  const pendingBudget = Math.max(2048, input.maxEnvelopeBytes - provisionalBytes - 1024);
+  const pendingInteractions: unknown[] = [];
+  let usedPending = 0;
+  for (const raw of input.pendingInteractions) {
+    const bytes = Buffer.byteLength(JSON.stringify(raw), 'utf8') + 1;
+    if (usedPending + bytes <= pendingBudget) {
+      pendingInteractions.push(raw);
+      usedPending += bytes;
+      continue;
+    }
+    if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+      const rec = raw as Record<string, unknown>;
+      const compact: Record<string, unknown> = {
+        ...(typeof rec.kind === 'string' ? { kind: rec.kind } : {}),
+        ...(typeof rec.requestId === 'string' ? { requestId: rec.requestId } : {}),
+        ...(typeof rec.sessionId === 'string' ? { sessionId: rec.sessionId } : {}),
+        ...(typeof rec.tool === 'string' ? { tool: rec.tool } : {}),
+        incomplete: true,
+        detailsAvailable: true,
+      };
+      pendingInteractions.push(compact);
+      usedPending += Buffer.byteLength(JSON.stringify(compact), 'utf8') + 1;
+    }
+  }
+  return { pendingInteractions, provisionalOutput, provisionalOutputTruncated };
+}
+
 function fitReplayFramesToByteBudget<T extends { cursor: number; kind: string; payload: Record<string, unknown> }>(
   frames: readonly T[],
   byteBudget = REPLAY_RESPONSE_BYTE_BUDGET,
@@ -944,17 +993,50 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             client.attachedSessions.add(sessionId);
           }
 
-          const pendingInteractions = durable.store.listByStatus(['waiting_signal'])
+          const rawPendingInteractions = durable.store.listByStatus(['waiting_signal'])
             .filter((task) => task.ownerSessionId === sessionId)
             .map((task) => task.checkpoint);
+          const budgetedEnvelope = budgetAttachEnvelope({
+            pendingInteractions: rawPendingInteractions,
+            provisionalOutput: hostAttach?.provisionalOutput ?? null,
+            maxEnvelopeBytes: Math.floor(MAX_DAEMON_FRAME_BYTES / 2),
+          });
+          const pendingInteractions = budgetedEnvelope.pendingInteractions;
+          const provisionalOutput = budgetedEnvelope.provisionalOutput;
+          const envelopeBytes = Buffer.byteLength(JSON.stringify({
+            id: '00000000-0000-0000-0000-000000000000',
+            ok: true,
+            result: {
+              sessionId,
+              latestCursor: persistedCursor,
+              frames: [],
+              truncated: true,
+              hasMore: true,
+              recoveredFromDisk: true,
+              nextEventSeq: 0,
+              nextCursor: persistedCursor,
+              activeRunId: hostAttach?.activeRunId ?? null,
+              provisionalOutput,
+              ...(budgetedEnvelope.provisionalOutputTruncated ? { provisionalOutputTruncated: true } : {}),
+              pendingInteractions,
+              persistedCursor,
+            },
+          }), 'utf8');
+          const frameByteBudget = Math.max(
+            2048,
+            Math.min(REPLAY_RESPONSE_BYTE_BUDGET, MAX_DAEMON_FRAME_BYTES - envelopeBytes - 2048),
+          );
 
           const hostFrames = Array.isArray(hostAttach?.frames)
             ? (hostAttach!.frames as { cursor: number; kind: string; payload: Record<string, unknown> }[])
             : [];
           const useHostFallback = needsDiskFallback && hostFrames.length > 0;
-          const packed = fitReplayFramesToByteBudget(useHostFallback ? hostFrames : memoryReplay.frames);
+          const packed = fitReplayFramesToByteBudget(useHostFallback ? hostFrames : memoryReplay.frames, frameByteBudget);
           const hasMore = packed.truncated || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.hasMore);
           const truncated = hasMore || (useHostFallback ? hostAttach?.truncated === true : memoryReplay.truncated);
+          const nextCursor = packed.frames.length > 0
+            ? packed.frames[packed.frames.length - 1]!.cursor
+            : afterCursor;
           const nextEventSeq = useHostFallback
             ? (lastEventSeqOf(packed.frames) ?? (diskAfterEventSeq ?? null))
             : null;
@@ -975,10 +1057,13 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             frames: packed.frames,
             truncated,
             hasMore,
+            nextCursor,
+            ...((!useHostFallback && memoryReplay.truncated) ? { evicted: true } : {}),
             recoveredFromDisk: useHostFallback,
             ...(nextEventSeq === null ? {} : { nextEventSeq }),
             activeRunId: hostAttach?.activeRunId ?? null,
-            provisionalOutput: hostAttach?.provisionalOutput ?? null,
+            provisionalOutput,
+            ...(budgetedEnvelope.provisionalOutputTruncated ? { provisionalOutputTruncated: true } : {}),
             pendingInteractions,
             persistedCursor,
           });
@@ -1028,6 +1113,9 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
               if (hostReplay.frames.length > 0 || explicitAfterEventSeq !== undefined) {
                 const packedHost = fitReplayFramesToByteBudget(hostReplay.frames);
                 const truncated = packedHost.truncated || hostReplay.truncated;
+                const nextCursor = packedHost.frames.length > 0
+                  ? packedHost.frames[packedHost.frames.length - 1]!.cursor
+                  : afterCursor;
                 const nextEventSeq = lastEventSeqOf(packedHost.frames) ?? diskAfterEventSeq;
                 if (truncated && packedHost.frames.length > 0 && typeof nextEventSeq === 'number') {
                   client.diskReplayCursors.set(sessionId, { cursor: packedHost.frames[packedHost.frames.length - 1]!.cursor, eventSeq: nextEventSeq });
@@ -1038,6 +1126,8 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
                   latestCursor: Math.max(memoryReplay.latestCursor, hostReplay.latestCursor, persistedCursor),
                   frames: packedHost.frames,
                   truncated,
+                  hasMore: truncated,
+                  nextCursor,
                   recoveredFromDisk: true,
                   nextEventSeq,
                   persistedCursor,
@@ -1049,11 +1139,16 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
 
           const packedMem = fitReplayFramesToByteBudget(memoryReplay.frames);
           const memHasMore = packedMem.truncated || memoryReplay.hasMore;
+          const memNextCursor = packedMem.frames.length > 0
+            ? packedMem.frames[packedMem.frames.length - 1]!.cursor
+            : afterCursor;
           replyOk({
-            ...memoryReplay,
+            latestCursor: memoryReplay.latestCursor,
             frames: packedMem.frames,
             truncated: memHasMore || memoryReplay.truncated,
             hasMore: memHasMore,
+            nextCursor: memNextCursor,
+            ...(memoryReplay.truncated ? { evicted: true } : {}),
             recoveredFromDisk: false,
             persistedCursor,
           });

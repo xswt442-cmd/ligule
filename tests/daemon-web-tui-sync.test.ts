@@ -484,8 +484,13 @@ describe('Real Daemon + Web + TUI cross-end synchronization', () => {
         requestId: req1.requestId,
         response: { decision: 'deny' },
       }).then((r) => r, (err: unknown) => ({ error: (err as { code?: string }).code ?? 'err' }));
-      assert.equal(tuiReply.ok === true || tuiReply.settled === true || tuiReply.status === 'settled', true, `tuiReply=${JSON.stringify(tuiReply)}`);
-      assert.equal((webDup as { ok?: boolean; status?: string }).ok === true && (webDup as { status?: string }).status !== 'already_settled', false, `webDup=${JSON.stringify(webDup)}`);
+      assert.equal(tuiReply.settled, true, `tuiReply=${JSON.stringify(tuiReply)}`);
+      assert.equal((webDup as { settled?: boolean }).settled, false, `webDup=${JSON.stringify(webDup)}`);
+      assert.equal(
+        (webDup as { duplicate?: boolean }).duplicate === true || (webDup as { notFound?: boolean }).notFound === true,
+        true,
+        `webDup=${JSON.stringify(webDup)}`,
+      );
       await runPromise1;
       assert.equal(existsSync(targetAllow), true);
       assert.equal(await readFile(targetAllow, 'utf8'), 'F10_APPROVED_CONTENT');
@@ -493,18 +498,23 @@ describe('Real Daemon + Web + TUI cross-end synchronization', () => {
       const runPromise2 = tuiClient.request('run.start', { projectRoot: workspaceRoot, sessionId, input: 'MAKE_DENY' }, 30_000);
       await waitUntil(() => approvalEvents.length >= 2, 10_000, 'approval.request 2');
       const req2 = approvalEvents[1]!;
-      const webDeny = await webClient.request<{ ok?: boolean; settled?: boolean; winner?: boolean; status?: string }>('approval.respond', {
+      const webDeny = await webClient.request<{ ok?: boolean; settled?: boolean; duplicate?: boolean; notFound?: boolean; winner?: boolean; status?: string }>('approval.respond', {
         sessionId: req2.sessionId,
         requestId: req2.requestId,
         response: { decision: 'deny' },
       });
-      const tuiDup = await tuiClient.request<{ ok?: boolean; settled?: boolean; winner?: boolean; status?: string }>('approval.respond', {
+      const tuiDup = await tuiClient.request<{ ok?: boolean; settled?: boolean; duplicate?: boolean; notFound?: boolean; winner?: boolean; status?: string }>('approval.respond', {
         sessionId: req2.sessionId,
         requestId: req2.requestId,
         response: { decision: 'allow' },
       }).then((r) => r, (err: unknown) => ({ error: (err as { code?: string }).code ?? 'err' }));
-      assert.equal(webDeny.ok === true || webDeny.settled === true || webDeny.status === 'settled', true, `webDeny=${JSON.stringify(webDeny)}`);
-      assert.equal((tuiDup as { ok?: boolean; status?: string }).ok === true && (tuiDup as { status?: string }).status !== 'already_settled', false, `tuiDup=${JSON.stringify(tuiDup)}`);
+      assert.equal(webDeny.settled, true, `webDeny=${JSON.stringify(webDeny)}`);
+      assert.equal((tuiDup as { settled?: boolean }).settled, false, `tuiDup=${JSON.stringify(tuiDup)}`);
+      assert.equal(
+        (tuiDup as { duplicate?: boolean }).duplicate === true || (tuiDup as { notFound?: boolean }).notFound === true,
+        true,
+        `tuiDup=${JSON.stringify(tuiDup)}`,
+      );
       await runPromise2;
       assert.equal(existsSync(targetDeny), false);
 

@@ -159,7 +159,7 @@ export function useHostSession(client: Client, active: RefObject<string | null>)
       const settledIds = new Set<string>();
       for (const frame of frames) {
         const inner = typeof frame.payload?.notify === 'string' ? frame.payload.notify : frame.kind;
-        if ((inner === 'approval.settled' || inner === 'question.settled') && typeof frame.payload?.requestId === 'string') {
+        if ((inner === 'approval.settled' || inner === 'question.settled' || inner === 'interaction.cancelled') && typeof frame.payload?.requestId === 'string') {
           settledIds.add(frame.payload.requestId);
         }
       }

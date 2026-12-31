@@ -140,6 +140,7 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
   const notificationHandlers = new Set<(message: Record<string, unknown>) => void>();
   const requestHandlers = new Set<(message: HostRequest) => unknown | Promise<unknown>>();
   const pendingInboundRequests = new Map<string, { readonly sessionId: string; readonly requestId: string; readonly kind: 'approval' | 'question' }>();
+  const pendingSessionRequests = new Map<string, Map<string, HostRequest>>();
   const bufferedInitialFrames: { readonly sessionId: string; readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }[] = [];
 
   const normalizeReplayFrame = (frame: { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> }): { readonly cursor: number; readonly kind: string; readonly payload: Record<string, unknown> } => {
@@ -167,6 +168,20 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
     }
     const payload = notification.payload;
     const innerNotify = typeof payload.notify === 'string' ? payload.notify : notification.notify;
+    const clearPendingRequest = (reqId: string): void => {
+      const tracked = pendingInboundRequests.get(reqId);
+      pendingInboundRequests.delete(reqId);
+      if (tracked !== undefined) {
+        const byReq = pendingSessionRequests.get(tracked.sessionId);
+        if (byReq !== undefined) {
+          byReq.delete(reqId);
+          if (byReq.size === 0) pendingSessionRequests.delete(tracked.sessionId);
+        }
+      }
+    };
+    if (innerNotify === 'approval.settled' || innerNotify === 'question.settled' || innerNotify === 'interaction.cancelled') {
+      if (typeof payload.requestId === 'string') clearPendingRequest(payload.requestId);
+    }
     if (innerNotify === 'approval.request' || innerNotify === 'question.request') {
       const reqId = typeof payload.requestId === 'string' ? payload.requestId : `daemon-req-${notification.cursor}`;
       const kind: 'approval' | 'question' = innerNotify === 'question.request' ? 'question' : 'approval';
@@ -176,10 +191,16 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
         method: innerNotify,
         params: payload,
       };
+      let byReq = pendingSessionRequests.get(notification.sessionId);
+      if (byReq === undefined) {
+        byReq = new Map();
+        pendingSessionRequests.set(notification.sessionId, byReq);
+      }
+      byReq.set(reqId, inbound);
       for (const handler of requestHandlers) {
         void Promise.resolve(handler(inbound)).then((result) => {
           if (result !== undefined && pendingInboundRequests.has(reqId)) {
-            pendingInboundRequests.delete(reqId);
+            clearPendingRequest(reqId);
             void daemonClient.request(kind === 'question' ? 'question.respond' : 'approval.respond', {
               sessionId: notification.sessionId,
               requestId: reqId,
@@ -329,11 +350,11 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
       mergedFrames = [...byCursor.values()].sort((a, b) => a.cursor - b.cursor);
     }
 
-    // Skip approval/question requests already settled by a later frame in the same batch.
+    // Skip approval/question requests already settled or cancelled by a later frame in the same batch.
     const settledIds = new Set<string>();
     for (const frame of mergedFrames) {
       const inner = typeof frame.payload.notify === 'string' ? frame.payload.notify : frame.kind;
-      if ((inner === 'approval.settled' || inner === 'question.settled') && typeof frame.payload.requestId === 'string') {
+      if ((inner === 'approval.settled' || inner === 'question.settled' || inner === 'interaction.cancelled') && typeof frame.payload.requestId === 'string') {
         settledIds.add(frame.payload.requestId);
       }
     }
@@ -409,12 +430,37 @@ export async function connectTuiClientToDaemon(projectRoot: string): Promise<Dae
     onRequest(handler: (message: HostRequest) => unknown | Promise<unknown>) {
       requestHandlers.add(handler);
       flushBufferedFrames();
+      for (const byReq of pendingSessionRequests.values()) {
+        for (const inbound of byReq.values()) {
+          void Promise.resolve(handler(inbound)).then((result) => {
+            if (result !== undefined && pendingInboundRequests.has(inbound.id)) {
+              const tracked = pendingInboundRequests.get(inbound.id)!;
+              pendingInboundRequests.delete(inbound.id);
+              const sessionMap = pendingSessionRequests.get(tracked.sessionId);
+              if (sessionMap !== undefined) {
+                sessionMap.delete(inbound.id);
+                if (sessionMap.size === 0) pendingSessionRequests.delete(tracked.sessionId);
+              }
+              void daemonClient.request(tracked.kind === 'question' ? 'question.respond' : 'approval.respond', {
+                sessionId: tracked.sessionId,
+                requestId: tracked.requestId,
+                response: typeof result === 'object' && result !== null ? result : { value: result },
+              });
+            }
+          });
+        }
+      }
       return () => { requestHandlers.delete(handler); };
     },
     reply(id: string, result: unknown) {
       const tracked = pendingInboundRequests.get(id);
       if (tracked === undefined) return;
       pendingInboundRequests.delete(id);
+      const sessionMap = pendingSessionRequests.get(tracked.sessionId);
+      if (sessionMap !== undefined) {
+        sessionMap.delete(id);
+        if (sessionMap.size === 0) pendingSessionRequests.delete(tracked.sessionId);
+      }
       void daemonClient.request(tracked.kind === 'question' ? 'question.respond' : 'approval.respond', {
         sessionId: tracked.sessionId,
         requestId: tracked.requestId,

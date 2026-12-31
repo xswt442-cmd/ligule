@@ -108,20 +108,30 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
             },
             resolve: (result) => {
               if (result === null || typeof result !== 'object') return;
+              const emittedCursors = new Set<number>();
+              let emittedProvisional = false;
+              let sawTurnEvent = false;
+              let heldProvisional: unknown = undefined;
+              const emitHeldProvisionalIfNeeded = (): void => {
+                if (emittedProvisional || sawTurnEvent || heldProvisional === undefined || heldProvisional === null) return;
+                emittedProvisional = true;
+                const draftMsg = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: heldProvisional } as unknown as Frame;
+                const raw = JSON.stringify(draftMsg);
+                for (const handler of frameHandlers) handler(raw);
+                for (const handler of notificationHandlers) handler(draftMsg);
+              };
               const dispatchAttachPage = (page: {
                 readonly frames?: readonly { readonly cursor: number; readonly kind: string; readonly payload?: Record<string, unknown> }[];
                 readonly pendingInteractions?: readonly Record<string, unknown>[];
-                readonly truncated?: boolean;
-                readonly nextEventSeq?: number | null;
                 readonly recoveredFromDisk?: boolean;
                 readonly provisionalOutput?: unknown;
-              }): void => {
+              }, isInitial: boolean): void => {
                 const frames = Array.isArray(page.frames) ? page.frames : [];
                 const settledIds = new Set<string>();
                 for (const frame of frames) {
                   const payload = frame.payload ?? {};
                   const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
-                  if ((inner === 'approval.settled' || inner === 'question.settled') && typeof payload.requestId === 'string') {
+                  if ((inner === 'approval.settled' || inner === 'question.settled' || inner === 'interaction.cancelled') && typeof payload.requestId === 'string') {
                     settledIds.add(payload.requestId);
                   }
                 }
@@ -140,6 +150,8 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                   for (const handler of frameHandlers) handler(frame);
                 };
                 for (const frame of frames) {
+                  if (emittedCursors.has(frame.cursor)) continue;
+                  emittedCursors.add(frame.cursor);
                   const payload = frame.payload ?? {};
                   const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
                   if (inner === 'approval.request' || inner === 'question.request') {
@@ -147,6 +159,10 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                     continue;
                   }
                   const isRawDiskEvent = page.recoveredFromDisk === true || (frame.kind === 'event' && payload.notify === undefined && typeof payload.kind === 'string');
+                  if (isRawDiskEvent && payload.kind === 'turn') sawTurnEvent = true;
+                  if (!isRawDiskEvent && inner === 'event' && typeof payload.event === 'object' && payload.event !== null && (payload.event as { kind?: unknown }).kind === 'turn') {
+                    sawTurnEvent = true;
+                  }
                   const message: Frame = isRawDiskEvent
                     ? { notify: 'event', sessionId: cursor.sessionId, cursor: frame.cursor, event: payload }
                     : { ...payload, notify: inner, sessionId: cursor.sessionId, cursor: frame.cursor };
@@ -161,11 +177,8 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                     }
                   }
                 }
-                if (page.provisionalOutput !== undefined && page.provisionalOutput !== null) {
-                  const draftMsg = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: page.provisionalOutput } as unknown as Frame;
-                  const raw = JSON.stringify(draftMsg);
-                  for (const handler of frameHandlers) handler(raw);
-                  for (const handler of notificationHandlers) handler(draftMsg);
+                if (isInitial && page.provisionalOutput !== undefined && page.provisionalOutput !== null) {
+                  heldProvisional = page.provisionalOutput;
                 }
               };
               const initial = result as {
@@ -176,7 +189,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                 readonly recoveredFromDisk?: boolean;
                 readonly provisionalOutput?: unknown;
               };
-              dispatchAttachPage(initial);
+              dispatchAttachPage(initial, true);
               // Drain remaining replay pages when truncated/hasMore.
               let pagesRemaining = 512;
               let lastCursor = Array.isArray(initial.frames) && initial.frames.length > 0
@@ -184,7 +197,10 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                 : cursor.cursor;
               let lastEventSeq = typeof initial.nextEventSeq === 'number' ? initial.nextEventSeq : undefined;
               const requestNextPage = (truncated: boolean | undefined): void => {
-                if (truncated !== true || closed || socket !== ws) return;
+                if (truncated !== true || closed || socket !== ws) {
+                  emitHeldProvisionalIfNeeded();
+                  return;
+                }
                 if (pagesRemaining <= 0) {
                   emitFault('ws_replay_incomplete');
                   return;
@@ -210,7 +226,7 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                       emitFault('ws_replay_incomplete');
                       return;
                     }
-                    dispatchAttachPage(page);
+                    dispatchAttachPage(page, false);
                     const advancedCursor = nextFrames[nextFrames.length - 1]!.cursor;
                     const advancedSeq = typeof page.nextEventSeq === 'number' ? page.nextEventSeq : lastEventSeq;
                     if (advancedCursor <= lastCursor && (advancedSeq === undefined || advancedSeq === lastEventSeq)) {

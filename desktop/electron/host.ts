@@ -390,7 +390,7 @@ export class HostController {
                 const frame = raw as { kind?: unknown; payload?: Record<string, unknown> };
                 const payload = frame.payload ?? {};
                 const inner = typeof payload.notify === 'string' ? payload.notify : String(frame.kind ?? '');
-                if ((inner === 'approval.settled' || inner === 'question.settled') && typeof payload.requestId === 'string') {
+                if ((inner === 'approval.settled' || inner === 'question.settled' || inner === 'interaction.cancelled') && typeof payload.requestId === 'string') {
                   settledIds.add(payload.requestId);
                 }
               }
@@ -424,7 +424,7 @@ export class HostController {
           const payload = message.payload as Record<string, unknown>;
           const innerNotify = typeof payload.notify === 'string' ? payload.notify : message.notify;
           const sid = typeof message.sessionId === 'string' ? message.sessionId : '';
-          if (innerNotify === 'approval.settled' || innerNotify === 'question.settled') {
+          if (innerNotify === 'approval.settled' || innerNotify === 'question.settled' || innerNotify === 'interaction.cancelled') {
             if (typeof payload.requestId === 'string') this.pendingDaemonInteractions.delete(payload.requestId);
           }
           if (innerNotify === 'approval.request' || innerNotify === 'question.request') {
