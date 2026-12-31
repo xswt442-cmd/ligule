@@ -7,6 +7,7 @@ import { KernelError } from '../kernel/error.js';
 import { workspaceIdentity } from '../kernel/workspace.js';
 import { workspaceDataDirectory } from '../session/list.js';
 import type { SessionDirectoryConfig } from '../session/list.js';
+import { acquireSessionLock, sessionWriterActive } from '../session/lock.js';
 import type { SessionMediaScan } from '../capability/media.js';
 import { createMediaStore } from '../session/media-store.js';
 import { applyStorageGarbage, previewStorageGarbage, type StorageGcCandidate } from '../capability/storage-gc.js';
@@ -44,6 +45,116 @@ export type StorageState = {
   readonly scans: Map<string, StorageScanState>;
   readonly plans: Map<string, StoragePlanState>;
 };
+
+function isSafeSessionId(id: string): boolean {
+  return id !== '' && id !== '.' && id !== '..'
+    && !id.includes('/') && !id.includes('\\') && !id.includes(':') && !id.includes('\0');
+}
+
+function resolveSessionRecordPath(env: StorageEnvironment, sessionId: string): string | undefined {
+  if (!isSafeSessionId(sessionId)) return undefined;
+  return join(env.directory, `${sessionId}.jsonl`);
+}
+
+function workspaceSessionIdsOf(db: SqliteDatabase, workspace: string): string[] {
+  const table = db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'sessions';").get() as { hit?: number } | undefined;
+  if (table?.hit !== 1) return [];
+  const rows = db.prepare('SELECT id FROM sessions WHERE workspace_identity = ?;').all(workspace) as { id?: string }[];
+  return rows.flatMap((row) => typeof row.id === 'string' && row.id !== '' ? [row.id] : []);
+}
+
+function candidateSessionIdsOf(db: SqliteDatabase, candidates: readonly StorageDatabaseCandidate[]): string[] {
+  const tables = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table';").all() as { name: string }[]).map((row) => row.name),
+  );
+  const sessionIds = new Set<string>();
+  for (const candidate of candidates) {
+    if (candidate.table === 'cache_ledger' && tables.has('cache_ledger')) {
+      const row = db.prepare('SELECT session_id FROM cache_ledger WHERE id = ?;').get(candidate.id) as { session_id?: string } | undefined;
+      if (typeof row?.session_id === 'string' && row.session_id !== '') sessionIds.add(row.session_id);
+    } else if (candidate.table === 'durable_tasks' && tables.has('durable_tasks')) {
+      const row = db.prepare('SELECT owner_session_id FROM durable_tasks WHERE id = ?;').get(candidate.id) as { owner_session_id?: string } | undefined;
+      if (typeof row?.owner_session_id === 'string' && row.owner_session_id !== '') sessionIds.add(row.owner_session_id);
+    }
+  }
+  return [...sessionIds].sort();
+}
+
+async function detectLockedSessionsForPreview(
+  env: StorageEnvironment,
+  workspace: string,
+  activeSessionIds: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const locked = new Set<string>();
+  if (env.sqlite === undefined) return locked;
+  for (const sessionId of workspaceSessionIdsOf(env.sqlite, workspace)) {
+    if (activeSessionIds.has(sessionId)) continue;
+    const recordPath = resolveSessionRecordPath(env, sessionId);
+    if (recordPath === undefined) {
+      locked.add(sessionId);
+      continue;
+    }
+    try {
+      if (await sessionWriterActive(recordPath)) locked.add(sessionId);
+    } catch {
+      locked.add(sessionId);
+    }
+  }
+  return locked;
+}
+
+async function acquireCandidateSessionLocks(
+  env: StorageEnvironment,
+  candidates: readonly StorageDatabaseCandidate[],
+  activeSessionIds: ReadonlySet<string>,
+): Promise<{ readonly lockedSessionIds: Set<string>; readonly releaseAll: () => Promise<void> }> {
+  const lockedSessionIds = new Set<string>();
+  const releases: (() => Promise<void>)[] = [];
+  if (env.sqlite !== undefined) {
+    for (const sessionId of candidateSessionIdsOf(env.sqlite, candidates)) {
+      if (activeSessionIds.has(sessionId)) continue;
+      const recordPath = resolveSessionRecordPath(env, sessionId);
+      if (recordPath === undefined) {
+        lockedSessionIds.add(sessionId);
+        continue;
+      }
+      let existsAsRegularFile = false;
+      try {
+        const info = await lstat(recordPath);
+        if (info.isSymbolicLink() || !info.isFile()) {
+          lockedSessionIds.add(sessionId);
+          continue;
+        }
+        existsAsRegularFile = true;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+          lockedSessionIds.add(sessionId);
+          continue;
+        }
+      }
+      if (!existsAsRegularFile) {
+        try {
+          if (await sessionWriterActive(recordPath)) lockedSessionIds.add(sessionId);
+        } catch {
+          lockedSessionIds.add(sessionId);
+        }
+        continue;
+      }
+      try {
+        const lock = await acquireSessionLock(recordPath);
+        releases.push(() => lock.release());
+      } catch {
+        lockedSessionIds.add(sessionId);
+      }
+    }
+  }
+  const releaseAll = async () => {
+    for (let i = releases.length - 1; i >= 0; i -= 1) {
+      try { await releases[i]!(); } catch { /* best-effort lock cleanup */ }
+    }
+  };
+  return { lockedSessionIds, releaseAll };
+}
 
 function requiredString(value: unknown, field: string): string {
   if (typeof value !== 'string') throw new KernelError('protocol_args_invalid', { detail: `${field} must be a string` });
@@ -174,15 +285,20 @@ export async function previewStorageCleanup(env: StorageEnvironment, params: { l
   }
   const reclaim = await previewStorageGarbage(root, workspace, scan.sessions);
   const garbage = reclaim.candidates.slice(0, Math.max(0, limit - candidates.ids.length));
+  const activeSessionIds = env.activeSessionIds ?? new Set<string>();
+  const lockedSessionIds = env.sqlite === undefined
+    ? undefined
+    : await detectLockedSessionsForPreview(env, workspace, activeSessionIds);
   const dbPreview = env.sqlite === undefined
     ? undefined
     : previewStorageDatabaseCleanup(
       env.sqlite,
       workspace,
-      env.activeSessionIds ?? new Set<string>(),
+      activeSessionIds,
       (env.now ?? Date.now)(),
       env.retention,
       limit,
+      lockedSessionIds === undefined ? undefined : { lockedSessionIds },
     );
   const databaseCandidates = dbPreview?.candidates ?? [];
   const planId = randomUUID();
@@ -235,16 +351,24 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
       allowedIds: plan.ids, expectedFingerprints: plan.fingerprints, sessionScan: checkedScan });
   const garbage = await applyStorageGarbage(root, workspace, checkedScan.sessions, plan.garbage,
     () => media.verifySessionScan(checkedScan));
-  const dbResult = env.sqlite === undefined || plan.databaseCandidates.length === 0
-    ? undefined
-    : applyStorageDatabaseCleanup(
-      env.sqlite,
-      workspace,
-      plan.databaseCandidates,
-      env.activeSessionIds ?? new Set<string>(),
-      now,
-      env.retention,
-    );
+  const activeSessionIds = env.activeSessionIds ?? new Set<string>();
+  let dbResult: ReturnType<typeof applyStorageDatabaseCleanup> | undefined;
+  if (env.sqlite !== undefined && plan.databaseCandidates.length > 0) {
+    const { lockedSessionIds, releaseAll } = await acquireCandidateSessionLocks(env, plan.databaseCandidates, activeSessionIds);
+    try {
+      dbResult = applyStorageDatabaseCleanup(
+        env.sqlite,
+        workspace,
+        plan.databaseCandidates,
+        activeSessionIds,
+        now,
+        env.retention,
+        { lockedSessionIds },
+      );
+    } finally {
+      await releaseAll();
+    }
+  }
   return { planId, ...cleaned,
     removed: cleaned.removed + garbage.removed, bytesFreed: cleaned.bytesFreed + garbage.bytesFreed,
     ids: [...cleaned.ids, ...garbage.ids], skipped: [...(cleaned.skipped ?? []), ...garbage.skipped],

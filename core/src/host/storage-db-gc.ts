@@ -58,6 +58,8 @@ export interface StorageDatabaseApplyResult {
 export interface StorageDatabaseCleanupOptions {
   /** Global IM tables lack workspace_identity; excluded from workspace-scoped cleanup unless explicitly true. */
   readonly includeGlobalIm?: boolean;
+  /** Session IDs locked by another process or whose lock state could not be safely verified. */
+  readonly lockedSessionIds?: ReadonlySet<string>;
 }
 
 const KNOWN_TABLES: readonly Omit<StorageDatabaseTableInfo, 'rows'>[] = Object.freeze([
@@ -99,13 +101,23 @@ function safeCount(db: SqliteDatabase, tables: ReadonlySet<string>, table: strin
   return typeof row?.count === 'number' ? row.count : 0;
 }
 
-function parseJsonStringArray(raw: unknown): string[] {
-  if (typeof raw !== 'string' || raw === '') return [];
+type StrictStringArrayResult =
+  | { readonly ok: true; readonly ids: readonly string[] }
+  | { readonly ok: false };
+
+function parseStrictJsonStringArray(raw: unknown): StrictStringArrayResult {
+  if (typeof raw !== 'string' || raw === '') return { ok: false };
   try {
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+    if (!Array.isArray(parsed)) return { ok: false };
+    const ids: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string' || item.length === 0) return { ok: false };
+      ids.push(item);
+    }
+    return { ok: true, ids };
   } catch {
-    return [];
+    return { ok: false };
   }
 }
 
@@ -119,21 +131,35 @@ function effectiveRetention(override?: Partial<StorageDatabaseRetention>): Stora
   };
 }
 
-function referencedExtractionIds(db: SqliteDatabase, tables: ReadonlySet<string>): Set<string> {
+function referencedExtractionIds(
+  db: SqliteDatabase,
+  tables: ReadonlySet<string>,
+): { readonly ids: Set<string>; readonly corrupted: boolean } {
   const ids = new Set<string>();
+  let corrupted = false;
   if (tables.has('memory_items')) {
-    const rows = db.prepare('SELECT source_extraction_ids_json FROM memory_items;').all() as { source_extraction_ids_json?: string }[];
+    const rows = db.prepare('SELECT source_extraction_ids_json FROM memory_items;').all() as { source_extraction_ids_json?: unknown }[];
     for (const row of rows) {
-      for (const id of parseJsonStringArray(row.source_extraction_ids_json)) ids.add(id);
+      const parsed = parseStrictJsonStringArray(row.source_extraction_ids_json);
+      if (!parsed.ok) {
+        corrupted = true;
+      } else {
+        for (const id of parsed.ids) ids.add(id);
+      }
     }
   }
   if (tables.has('memory_tombstones')) {
-    const rows = db.prepare('SELECT forgotten_extraction_ids_json FROM memory_tombstones;').all() as { forgotten_extraction_ids_json?: string }[];
+    const rows = db.prepare('SELECT forgotten_extraction_ids_json FROM memory_tombstones;').all() as { forgotten_extraction_ids_json?: unknown }[];
     for (const row of rows) {
-      for (const id of parseJsonStringArray(row.forgotten_extraction_ids_json)) ids.add(id);
+      const parsed = parseStrictJsonStringArray(row.forgotten_extraction_ids_json);
+      if (!parsed.ok) {
+        corrupted = true;
+      } else {
+        for (const id of parsed.ids) ids.add(id);
+      }
     }
   }
-  return ids;
+  return { ids, corrupted };
 }
 
 function isUnknownOutcomeTask(outcomeJson: unknown): boolean {
@@ -210,6 +236,7 @@ export function previewStorageDatabaseCleanup(
   const tables = existingTables(db);
   const retentionMs = effectiveRetention(retentionOverride);
   const includeGlobalIm = options?.includeGlobalIm === true;
+  const lockedSessionIds = options?.lockedSessionIds;
   const candidates: StorageDatabaseCandidate[] = [];
   const protectedSummary: { table: string; count: number; reason: string }[] = [];
 
@@ -230,10 +257,15 @@ export function previewStorageDatabaseCleanup(
       'SELECT id, session_id, created_at FROM cache_ledger ORDER BY created_at ASC, id ASC;',
     ).all() as { id: string; session_id: string; created_at: number }[];
     let kept = 0;
+    let locked = 0;
     let unowned = 0;
     for (const row of rows) {
       if (!workspaceSessionIds.has(row.session_id)) {
         if (!allIndexedSessions.has(row.session_id)) unowned += 1;
+        continue;
+      }
+      if (lockedSessionIds?.has(row.session_id)) {
+        locked += 1;
         continue;
       }
       if (row.created_at < cutoff && !activeSessionIds.has(row.session_id) && candidates.length < limit) {
@@ -249,6 +281,7 @@ export function previewStorageDatabaseCleanup(
       }
     }
     if (kept > 0) protectedSummary.push({ table: 'cache_ledger', count: kept, reason: 'within_retention_or_active_session' });
+    if (locked > 0) protectedSummary.push({ table: 'cache_ledger', count: locked, reason: 'session_locked_or_unowned' });
     if (unowned > 0) protectedSummary.push({ table: 'cache_ledger', count: unowned, reason: 'unowned_session_not_indexed' });
   }
 
@@ -271,6 +304,10 @@ export function previewStorageDatabaseCleanup(
         if (!allIndexedSessions.has(row.owner_session_id)) {
           reasons.set('unowned_session_not_indexed', (reasons.get('unowned_session_not_indexed') ?? 0) + 1);
         }
+        continue;
+      }
+      if (lockedSessionIds?.has(row.owner_session_id)) {
+        reasons.set('session_locked_or_unowned', (reasons.get('session_locked_or_unowned') ?? 0) + 1);
         continue;
       }
       const blockReason = taskEligibleForCleanup(db, tables, row, activeSessionIds, cutoff);
@@ -296,21 +333,25 @@ export function previewStorageDatabaseCleanup(
     const rows = db.prepare(
       'SELECT id, workspace_identity, status, updated_at FROM memory_extractions WHERE workspace_identity = ? ORDER BY updated_at ASC, id ASC;',
     ).all(workspace) as { id: string; workspace_identity: string; status: string; updated_at: number }[];
-    let kept = 0;
-    for (const row of rows) {
-      if (row.updated_at < cutoff && !protectedRefs.has(row.id) && candidates.length < limit) {
-        candidates.push({
-          table: 'memory_extractions',
-          id: row.id,
-          updatedAt: row.updated_at,
-          fingerprint: digest(['memory_extractions', row.id, row.status, row.updated_at]),
-          reason: 'expired_unreferenced_extraction',
-        });
-      } else {
-        kept += 1;
+    if (protectedRefs.corrupted) {
+      if (rows.length > 0) protectedSummary.push({ table: 'memory_extractions', count: rows.length, reason: 'memory_references_corrupted' });
+    } else {
+      let kept = 0;
+      for (const row of rows) {
+        if (row.updated_at < cutoff && !protectedRefs.ids.has(row.id) && candidates.length < limit) {
+          candidates.push({
+            table: 'memory_extractions',
+            id: row.id,
+            updatedAt: row.updated_at,
+            fingerprint: digest(['memory_extractions', row.id, row.status, row.updated_at]),
+            reason: 'expired_unreferenced_extraction',
+          });
+        } else {
+          kept += 1;
+        }
       }
+      if (kept > 0) protectedSummary.push({ table: 'memory_extractions', count: kept, reason: 'within_retention_or_referenced_by_item_or_tombstone' });
     }
-    if (kept > 0) protectedSummary.push({ table: 'memory_extractions', count: kept, reason: 'within_retention_or_referenced_by_item_or_tombstone' });
   }
 
   // 4. automation_deliveries
@@ -429,6 +470,7 @@ export function applyStorageDatabaseCleanup(
   if (candidates.length === 0) return { removed: 0, ids: [], skipped: [] };
   const retentionMs = effectiveRetention(retentionOverride);
   const includeGlobalIm = options?.includeGlobalIm === true;
+  const lockedSessionIds = options?.lockedSessionIds;
 
   return db.transaction((tx) => {
     const tables = existingTables(tx);
@@ -457,6 +499,7 @@ export function applyStorageDatabaseCleanup(
         const fp = digest(['cache_ledger', row.id, row.session_id, row.created_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
         if (activeSessionIds.has(row.session_id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'session_active' }); continue; }
+        if (lockedSessionIds?.has(row.session_id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'session_locked_or_unowned' }); continue; }
         if (row.created_at >= now - retentionMs.cacheLedgerMs) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'within_retention_window' }); continue; }
         tx.prepare('DELETE FROM cache_ledger WHERE id = ?;').run(row.id);
         ids.push(`cache_ledger:${row.id}`);
@@ -477,6 +520,7 @@ export function applyStorageDatabaseCleanup(
         if (sessionOwner(row.owner_session_id) !== workspace) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'workspace_mismatch_or_unowned' }); continue; }
         const fp = digest(['durable_tasks', row.id, row.status, row.updated_at, row.reconciled_at, row.outcome_json]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
+        if (lockedSessionIds?.has(row.owner_session_id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'session_locked_or_unowned' }); continue; }
         const blockReason = taskEligibleForCleanup(tx, tables, row, activeSessionIds, now - retentionMs.durableDedupMs);
         if (blockReason !== undefined) { skipped.push({ table: candidate.table, id: candidate.id, reason: blockReason }); continue; }
         tx.prepare('DELETE FROM durable_tasks WHERE id = ?;').run(row.id);
@@ -491,7 +535,8 @@ export function applyStorageDatabaseCleanup(
         if (row.workspace_identity !== workspace) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'workspace_mismatch_or_unowned' }); continue; }
         const fp = digest(['memory_extractions', row.id, row.status, row.updated_at]);
         if (fp !== candidate.fingerprint) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'changed' }); continue; }
-        if (protectedRefs.has(row.id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'referenced_by_item_or_tombstone' }); continue; }
+        if (protectedRefs.corrupted) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'memory_references_corrupted' }); continue; }
+        if (protectedRefs.ids.has(row.id)) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'referenced_by_item_or_tombstone' }); continue; }
         if (row.updated_at >= now - retentionMs.memoryExtractionMs) { skipped.push({ table: candidate.table, id: candidate.id, reason: 'within_retention_window' }); continue; }
         tx.prepare('DELETE FROM memory_extractions WHERE id = ?;').run(row.id);
         ids.push(`memory_extractions:${row.id}`);

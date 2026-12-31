@@ -17,6 +17,7 @@ import {
   type StorageState,
 } from '../dist/host/storage-service.js';
 import { workspaceIdentity } from '../dist/kernel/workspace.js';
+import { acquireSessionLock } from '../dist/session/lock.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -307,6 +308,137 @@ test('R01/R02: workspace B with no indexed sessions selects zero A rows, protect
       // Explicit global IM preview only selects settled 'dispatched', protecting 'dispatching' and 'mystery'
       const previewGlobal = previewStorageDatabaseCleanup(db, wsA, new Set(), now, undefined, 100, { includeGlobalIm: true });
       assert.deepEqual(previewGlobal.candidates.filter((c) => c.table === 'im_messages').map((c) => c.id), ['im-dispatched']);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P11 A1: storage cleanup protects cross-process locked sessions and cleans after unlock', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p11-a1-'));
+  try {
+    const projectRoot = join(root, 'ws');
+    const sessionDir = join(root, 'sessions');
+    await mkdir(projectRoot, { recursive: true });
+    await mkdir(sessionDir, { recursive: true });
+    const lockedPath = join(sessionDir, 'sess-locked.jsonl');
+    const freePath = join(sessionDir, 'sess-free.jsonl');
+    await writeFile(lockedPath, '', 'utf8');
+    await writeFile(freePath, '', 'utf8');
+
+    const db = openSqliteDatabase({ path: join(root, 'state.sqlite') });
+    try {
+      applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+      const ws = workspaceIdentity(projectRoot);
+      const now = 1_800_000_000_000;
+      const oldTs = now - 40 * DAY_MS;
+
+      db.prepare(`
+        INSERT INTO sessions (id, workspace_identity, project_root, format_version, created_at, updated_at, last_seq)
+        VALUES
+          ('sess-locked', ?, ?, 5, ?, ?, 1),
+          ('sess-free', ?, ?, 5, ?, ?, 1);
+      `).run(ws, projectRoot, new Date(oldTs).toISOString(), new Date(oldTs).toISOString(), ws, projectRoot, new Date(oldTs).toISOString(), new Date(oldTs).toISOString());
+
+      db.prepare(`
+        INSERT INTO durable_tasks (id, kind, owner_session_id, status, phase, checkpoint_json, side_effect_class, dispatched, attempt, max_attempts, outcome_json, reconciled_at, created_at, updated_at)
+        VALUES
+          ('t-locked', 'tool', 'sess-locked', 'completed', 'done', '{}', 'read_only', 1, 1, 1, '{"code":"ok"}', ?, ?, ?),
+          ('t-free', 'tool', 'sess-free', 'completed', 'done', '{}', 'read_only', 1, 1, 1, '{"code":"ok"}', ?, ?, ?);
+      `).run(oldTs, oldTs, oldTs, oldTs, oldTs, oldTs);
+
+      db.prepare(`
+        INSERT INTO cache_ledger (id, session_id, purpose, provider, model, prefix_hash, tools_hash, history_head_hash, attribution, created_at)
+        VALUES
+          ('cl-locked', 'sess-locked', 'primary', 'p', 'm', 'a', 'b', 'c', 'cold', ?),
+          ('cl-free', 'sess-free', 'primary', 'p', 'm', 'a', 'b', 'c', 'cold', ?);
+      `).run(oldTs, oldTs);
+
+      const env = {
+        projectRoot,
+        directory: sessionDir,
+        config: { dataDirectory: root, sessionDirectory: sessionDir },
+        sqlite: db,
+        activeSessionIds: new Set<string>(),
+        now: () => now,
+      };
+      const state: StorageState = { scans: new Map(), plans: new Map() };
+
+      const lock = await acquireSessionLock(lockedPath);
+      try {
+        const preview = await previewStorageCleanup(env, { limit: 50 }, state);
+        assert.equal(preview.complete, true);
+        const ids = (preview.databaseCandidates ?? []).map((c) => `${c.table}:${c.id}`).sort();
+        assert.deepEqual(ids, ['cache_ledger:cl-free', 'durable_tasks:t-free']);
+        assert.ok((preview.databaseProtected ?? []).some((p) => p.table === 'durable_tasks' && p.reason === 'session_locked_or_unowned'));
+        assert.ok((preview.databaseProtected ?? []).some((p) => p.table === 'cache_ledger' && p.reason === 'session_locked_or_unowned'));
+
+        const applied = await applyStorageCleanup(env, { confirm: true, planId: preview.planId! }, state);
+        assert.equal(applied.databaseRemoved, 2);
+      } finally {
+        await lock.release();
+      }
+
+      // After unlock, sess-locked rows become cleanable.
+      const previewAfter = await previewStorageCleanup(env, { limit: 50 }, state);
+      const idsAfter = (previewAfter.databaseCandidates ?? []).map((c) => `${c.table}:${c.id}`).sort();
+      assert.deepEqual(idsAfter, ['cache_ledger:cl-locked', 'durable_tasks:t-locked']);
+      const appliedAfter = await applyStorageCleanup(env, { confirm: true, planId: previewAfter.planId! }, state);
+      assert.equal(appliedAfter.databaseRemoved, 2);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P11 A5: corrupted memory reference JSON blocks memory_extractions GC in preview and apply', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ligule-p11-a5-'));
+  try {
+    const db = openSqliteDatabase({ path: join(root, 'state.sqlite') });
+    try {
+      applyMigrations(db, CORE_SCHEMA_MIGRATIONS);
+      const ws = workspaceIdentity(join(root, 'ws'));
+      const now = 1_800_000_000_000;
+      const oldTs = now - 40 * DAY_MS;
+
+      db.prepare(`
+        INSERT INTO memory_extractions (id, session_id, workspace_identity, status, scope, created_at, updated_at)
+        VALUES ('ext-old', 's1', ?, 'succeeded', 'global', ?, ?);
+      `).run(ws, oldTs, oldTs);
+
+      // Valid empty array allows cleanup
+      db.prepare(`
+        INSERT INTO memory_items (id, scope, slug, title, summary, body, source_extraction_ids_json, pinned, created_at, updated_at)
+        VALUES ('mi-1', ?, 'valid-empty', 't', 's', 'b', '[]', 0, ?, ?);
+      `).run(ws, oldTs, oldTs);
+      const okPreview = previewStorageDatabaseCleanup(db, ws, new Set(), now);
+      assert.deepEqual(okPreview.candidates.map((c) => `${c.table}:${c.id}`), ['memory_extractions:ext-old']);
+
+      // Inject invalid JSON after preview -> apply MUST skip with memory_references_corrupted
+      db.prepare('UPDATE memory_items SET source_extraction_ids_json = ? WHERE scope = ? AND slug = ?;').run('{bad', ws, 'valid-empty');
+      const blockedApply = applyStorageDatabaseCleanup(db, ws, okPreview.candidates, new Set(), now);
+      assert.equal(blockedApply.removed, 0);
+      assert.deepEqual(blockedApply.skipped, [{ table: 'memory_extractions', id: 'ext-old', reason: 'memory_references_corrupted' }]);
+
+      // Non-array JSON in memory_items blocks preview
+      db.prepare('UPDATE memory_items SET source_extraction_ids_json = ? WHERE scope = ? AND slug = ?;').run('{}', ws, 'valid-empty');
+      const nonArrayPreview = previewStorageDatabaseCleanup(db, ws, new Set(), now);
+      assert.deepEqual(nonArrayPreview.candidates, []);
+      assert.ok(nonArrayPreview.protected.some((p) => p.table === 'memory_extractions' && p.reason === 'memory_references_corrupted'));
+
+      // Restore valid memory_items, corrupt memory_tombstones with non-string element
+      db.prepare('UPDATE memory_items SET source_extraction_ids_json = ? WHERE scope = ? AND slug = ?;').run('[]', ws, 'valid-empty');
+      db.prepare(`
+        INSERT INTO memory_tombstones (scope, slug, forgotten_at, forgotten_extraction_ids_json)
+        VALUES (?, 'tomb-bad', ?, '[123]');
+      `).run(ws, oldTs);
+      const tombPreview = previewStorageDatabaseCleanup(db, ws, new Set(), now);
+      assert.deepEqual(tombPreview.candidates, []);
+      assert.ok(tombPreview.protected.some((p) => p.table === 'memory_extractions' && p.reason === 'memory_references_corrupted'));
     } finally {
       db.close();
     }
