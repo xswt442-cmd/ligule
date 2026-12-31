@@ -66,6 +66,8 @@ export function toApprovalAsk(id: string, params: ApprovalRequestParams): Ask {
     ...(params.rememberHintKey === undefined ? {} : { rememberHintKey: params.rememberHintKey }),
     ...(Array.isArray(params.rememberTargetOptions) ? { rememberTargetOptions: params.rememberTargetOptions } : {}),
     ...(typeof params.detailsRef === 'string' ? { detailsRef: params.detailsRef } : {}),
+    ...((params as { incomplete?: unknown }).incomplete === true ? { incomplete: true } : {}),
+    ...((params as { detailsAvailable?: unknown }).detailsAvailable === true ? { detailsAvailable: true } : {}),
     ...(typeof params.argumentBytes === 'number' ? { argumentBytes: params.argumentBytes } : {}),
     ...(typeof params.argumentSha256 === 'string' ? { argumentSha256: params.argumentSha256 } : {}),
     ...(typeof params.identityDigest === 'string' ? { identityDigest: params.identityDigest } : {}),

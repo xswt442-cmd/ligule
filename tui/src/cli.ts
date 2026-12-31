@@ -1388,6 +1388,8 @@ if (invalidLanguage) {
                   const fields = errorFields(error);
                   conn.sendJson({ error: { code: fields.code ?? 'daemon_respond_failed', message: fields.detail ?? fields.message } });
                 });
+              } else {
+                conn.sendJson({ error: { code: 'interaction_not_registered', message: `interaction ${msg.id} is not registered on the Web daemon bridge` } });
               }
               return;
             }
@@ -1399,7 +1401,7 @@ if (invalidLanguage) {
               const timeoutMs = LONG_DAEMON_METHODS.has(msg.method) ? 0 : undefined;
               void daemonClient.request(msg.method, params, timeoutMs).then(
                 (result) => {
-                  if (msg.method === 'session.attach' && isRecord(result)) {
+                  if ((msg.method === 'session.attach' || msg.method === 'session.replay') && isRecord(result)) {
                     const registerRestored = (kind: 'approval' | 'question', raw: Record<string, unknown>): void => {
                       const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : '';
                       const sid = typeof raw.sessionId === 'string' && raw.sessionId !== ''
@@ -1411,10 +1413,22 @@ if (invalidLanguage) {
                       pendingDaemonInteractions.set(`daemon-${reqId}`, entry);
                     };
                     if (Array.isArray(result.frames)) {
+                      const settledInPage = new Set<string>();
+                      for (const frame of result.frames) {
+                        if (!isRecord(frame) || !isRecord(frame.payload)) continue;
+                        const inner = typeof frame.payload.notify === 'string' ? frame.payload.notify : frame.kind;
+                        if ((inner === 'approval.settled' || inner === 'question.settled' || inner === 'interaction.cancelled')
+                          && typeof frame.payload.requestId === 'string') {
+                          settledInPage.add(frame.payload.requestId);
+                          pendingDaemonInteractions.delete(frame.payload.requestId);
+                          pendingDaemonInteractions.delete(`daemon-${frame.payload.requestId}`);
+                        }
+                      }
                       for (const frame of result.frames) {
                         if (!isRecord(frame) || !isRecord(frame.payload)) continue;
                         const inner = typeof frame.payload.notify === 'string' ? frame.payload.notify : frame.kind;
                         if (inner === 'approval.request' || inner === 'question.request') {
+                          if (typeof frame.payload.requestId === 'string' && settledInPage.has(frame.payload.requestId)) continue;
                           registerRestored(inner === 'question.request' ? 'question' : 'approval', frame.payload);
                         }
                       }

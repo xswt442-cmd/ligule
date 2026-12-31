@@ -392,6 +392,7 @@ export class HostController {
                 const inner = typeof payload.notify === 'string' ? payload.notify : String(frame.kind ?? '');
                 if ((inner === 'approval.settled' || inner === 'question.settled' || inner === 'interaction.cancelled') && typeof payload.requestId === 'string') {
                   settledIds.add(payload.requestId);
+                  this.pendingDaemonInteractions.delete(payload.requestId);
                 }
               }
               for (const raw of res.frames) {

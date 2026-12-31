@@ -102,10 +102,11 @@ export function useApprovalsAndQuestions(
   }, [dropQueriesOf]);
 
   const loadApprovalDetails = useCallback(async (ask: Ask) => {
-    if (ask.detailsRef === undefined || ask.detailsLoaded === true || ask.detailsLoading === true) return;
+    const ref = ask.detailsRef ?? (ask.incomplete === true ? (ask.requestId ?? ask.id) : undefined);
+    if (ref === undefined || ask.detailsLoaded === true || ask.detailsLoading === true) return;
     setAsks(current => current.map(item => item.id === ask.id ? { ...item, detailsLoading: true, detailsError: undefined } : item));
     try {
-      const result = await client.call('approval.details', { sessionId: ask.sessionId, requestId: ask.detailsRef }, 15_000) as { args?: unknown };
+      const result = await client.call('approval.details', { sessionId: ask.sessionId, requestId: ref }, 15_000) as { args?: unknown };
       if (typeof result.args !== 'object' || result.args === null || Array.isArray(result.args)) throw new Error('approval_details_invalid');
       const args = result.args as Record<string, unknown>;
       const change = changeOf(ask.tool, args);
@@ -113,7 +114,7 @@ export function useApprovalsAndQuestions(
       setAsks(current => current.map(item => item.id === ask.id ? {
         ...item, change: change.summary, content: `${changeBody(change, args)}${item.detailsSuffix?.chinese ?? ''}`,
         english: { change: englishChange.summary, content: `${changeBody(englishChange, args, 'en')}${item.detailsSuffix?.english ?? ''}` },
-        detailsLoading: false, detailsLoaded: true,
+        detailsLoading: false, detailsLoaded: true, incomplete: false,
       } : item));
     } catch (error) {
       const failure = code(error);
@@ -128,6 +129,7 @@ export function useApprovalsAndQuestions(
   const answer = useCallback((decision: 'allow' | 'deny', rememberScope?: 'session' | 'project' | 'user', rememberTarget?: 'file' | 'workspace' | 'tool' | 'command') => {
     const head = asks.find(ask => (ask.displaySessionId ?? ask.sessionId) === sessionId);
     if (head === undefined) return;
+    if (decision === 'allow' && head.incomplete === true && head.detailsLoaded !== true) return;
     setAsks(current => current.filter(ask => ask.id !== head.id));
     client.reply(head.id, { decision, ...(rememberScope === undefined ? {} : { rememberScope }), ...(rememberTarget === undefined ? {} : { rememberTarget }) });
     focusComposer();

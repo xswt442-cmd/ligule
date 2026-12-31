@@ -108,12 +108,29 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
             },
             resolve: (result) => {
               if (result === null || typeof result !== 'object') return;
+              const initial = result as {
+                readonly frames?: readonly { readonly cursor: number; readonly kind: string; readonly payload?: Record<string, unknown> }[];
+                readonly pendingInteractions?: readonly Record<string, unknown>[];
+                readonly truncated?: boolean;
+                readonly nextEventSeq?: number | null;
+                readonly recoveredFromDisk?: boolean;
+                readonly provisionalOutput?: unknown;
+                readonly activeRunId?: string | null;
+                readonly latestCursor?: number;
+              };
               const emittedCursors = new Set<number>();
+              const settledIds = new Set<string>();
+              const seenReqIds = new Set<string>();
               let emittedProvisional = false;
-              let sawTurnEvent = false;
+              let provisionalSuperseded = false;
               let heldProvisional: unknown = undefined;
+              const targetRunId = typeof initial.activeRunId === 'string' && initial.activeRunId !== ''
+                ? initial.activeRunId
+                : (typeof initial.provisionalOutput === 'object' && initial.provisionalOutput !== null && typeof (initial.provisionalOutput as { runId?: unknown }).runId === 'string'
+                  ? (initial.provisionalOutput as { runId: string }).runId
+                  : undefined);
               const emitHeldProvisionalIfNeeded = (): void => {
-                if (emittedProvisional || sawTurnEvent || heldProvisional === undefined || heldProvisional === null) return;
+                if (emittedProvisional || provisionalSuperseded || heldProvisional === undefined || heldProvisional === null) return;
                 emittedProvisional = true;
                 const draftMsg = { notify: 'provisional.output', sessionId: cursor.sessionId, provisionalOutput: heldProvisional } as unknown as Frame;
                 const raw = JSON.stringify(draftMsg);
@@ -127,7 +144,6 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                 readonly provisionalOutput?: unknown;
               }, isInitial: boolean): void => {
                 const frames = Array.isArray(page.frames) ? page.frames : [];
-                const settledIds = new Set<string>();
                 for (const frame of frames) {
                   const payload = frame.payload ?? {};
                   const inner = typeof payload.notify === 'string' ? payload.notify : frame.kind;
@@ -135,7 +151,6 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                     settledIds.add(payload.requestId);
                   }
                 }
-                const seenReqIds = new Set<string>();
                 const emitSyntheticRequest = (kind: 'approval' | 'question', raw: Record<string, unknown>, fallbackId: string): void => {
                   const reqId = typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : fallbackId;
                   if (reqId === '' || settledIds.has(reqId) || seenReqIds.has(reqId)) return;
@@ -159,9 +174,16 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                     continue;
                   }
                   const isRawDiskEvent = page.recoveredFromDisk === true || (frame.kind === 'event' && payload.notify === undefined && typeof payload.kind === 'string');
-                  if (isRawDiskEvent && payload.kind === 'turn') sawTurnEvent = true;
-                  if (!isRawDiskEvent && inner === 'event' && typeof payload.event === 'object' && payload.event !== null && (payload.event as { kind?: unknown }).kind === 'turn') {
-                    sawTurnEvent = true;
+                  const evObj = isRawDiskEvent
+                    ? payload
+                    : (inner === 'event' && typeof payload.event === 'object' && payload.event !== null ? payload.event as Record<string, unknown> : undefined);
+                  if (evObj?.kind === 'turn') {
+                    const evRunId = typeof evObj.runId === 'string' ? evObj.runId : undefined;
+                    if (targetRunId !== undefined) {
+                      if (evRunId === targetRunId) provisionalSuperseded = true;
+                    } else if (typeof initial.latestCursor === 'number' && frame.cursor > initial.latestCursor) {
+                      provisionalSuperseded = true;
+                    }
                   }
                   const message: Frame = isRawDiskEvent
                     ? { notify: 'event', sessionId: cursor.sessionId, cursor: frame.cursor, event: payload }
@@ -180,14 +202,6 @@ export function createWsTransport(options: WsTransportOptions = {}): ClientTrans
                 if (isInitial && page.provisionalOutput !== undefined && page.provisionalOutput !== null) {
                   heldProvisional = page.provisionalOutput;
                 }
-              };
-              const initial = result as {
-                readonly frames?: readonly { readonly cursor: number; readonly kind: string; readonly payload?: Record<string, unknown> }[];
-                readonly pendingInteractions?: readonly Record<string, unknown>[];
-                readonly truncated?: boolean;
-                readonly nextEventSeq?: number | null;
-                readonly recoveredFromDisk?: boolean;
-                readonly provisionalOutput?: unknown;
               };
               dispatchAttachPage(initial, true);
               // Drain remaining replay pages when truncated/hasMore.

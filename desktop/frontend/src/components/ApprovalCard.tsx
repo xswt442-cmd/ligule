@@ -22,6 +22,8 @@ export type Ask = {
   rememberHintKey?: 'file' | 'tool' | 'command' | 'mcp';
   rememberTargetOptions?: readonly ('file' | 'workspace' | 'tool' | 'command')[];
   detailsRef?: string;
+  incomplete?: boolean;
+  detailsAvailable?: boolean;
   argumentBytes?: number;
   argumentSha256?: string;
   identityDigest?: string;
@@ -74,6 +76,7 @@ export function ApprovalCard({ ask, queued, verbosity, active, onAnswer, onOpen,
         ? t(`只记住此 MCP 工具、这组参数和服务器配置摘要 ${ask.identityDigest?.slice(0, 12) ?? '未知'}。`, `Remember only this MCP tool, these arguments, and server configuration digest ${ask.identityDigest?.slice(0, 12) ?? 'unknown'}.`)
         : t('规则会应用于此工具能力的所有调用参数。', 'The rule applies to this tool capability for all arguments.');
   useEffect(() => { setRememberScope('once'); setRememberTarget(ask.rememberTargetOptions?.[0] ?? 'tool'); }, [ask.id]);
+  const incomplete = ask.incomplete === true && ask.detailsLoaded !== true;
   return <section className="approval" aria-label={t('等待审批的操作', 'Action awaiting approval')}>
     <div className="approval-body">
       <div className="approval-head">
@@ -90,13 +93,15 @@ export function ApprovalCard({ ask, queued, verbosity, active, onAnswer, onOpen,
       <Fold key={ask.id} text={t(ask.content, ask.english?.content ?? ask.content)} verbosity={verbosity} always label={t('查看完整内容', 'View full content')} onExpand={() => onDetails?.(ask)} />
     </div>
     <div className="approval-actions">
+      {incomplete && <p className="approval-memory-hint" role="alert">{t('审批内容不完整，请先读取完整详情后再决定是否允许。', 'Approval details are incomplete. Load full details before allowing.')}</p>}
       <div className="approval-primary">
-        <button type="button" data-tone="allow" onClick={() => onAnswer('allow', selectedMemoryScope === 'once' ? undefined : selectedMemoryScope, selectedMemoryScope === 'once' ? undefined : selectedMemoryTarget)}>
+        <button type="button" data-tone="allow" disabled={incomplete} onClick={() => onAnswer('allow', selectedMemoryScope === 'once' ? undefined : selectedMemoryScope, selectedMemoryScope === 'once' ? undefined : selectedMemoryTarget)}>
           {selectedMemoryScope === 'once' ? t('允许一次', 'Allow once') : t('允许并记住', 'Allow and remember')}
         </button>
+        {incomplete && <button type="button" onClick={() => onDetails?.(ask)}>{t('读取完整详情', 'Load full details')}</button>}
         <button type="button" data-tone="deny" onClick={() => onAnswer('deny')}>{t('拒绝', 'Deny')}</button>
       </div>
-      {ask.rememberable === true && ask.rememberScopes !== undefined && ask.rememberScopes.length > 0 && <details className="approval-remember">
+      {!incomplete && ask.rememberable === true && ask.rememberScopes !== undefined && ask.rememberScopes.length > 0 && <details className="approval-remember">
         <summary>{t('记住这条规则', 'Remember this rule')}</summary>
         <label className="approval-memory">
           <span>{t('记住到', 'Remember in')}</span>
