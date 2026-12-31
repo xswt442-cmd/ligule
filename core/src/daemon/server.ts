@@ -460,13 +460,69 @@ export async function loadDaemonUserConfig(userHome?: string): Promise<Pick<Daem
       const allowedSenderIds = optionalStringArray(raw.allowlist, 'allowedSenderIds', 'daemon_im_config_invalid') ?? [];
       allowlist = { allowedChatIds, allowedSenderIds };
     }
+    let telegramPolling: NonNullable<DaemonServerOptions['im']>['telegramPolling'] | undefined;
+    if (Object.hasOwn(raw, 'telegramPolling') && raw.telegramPolling !== undefined) {
+      if (!isPlainRecord(raw.telegramPolling)) {
+        throw new KernelError('daemon_im_config_invalid', { detail: 'im.telegramPolling must be a table' });
+      }
+      const tp = raw.telegramPolling;
+      if (typeof tp.enabled !== 'boolean') {
+        throw new KernelError('daemon_im_config_invalid', { detail: 'im.telegramPolling.enabled must be a boolean' });
+      }
+      const grantId = optionalNonEmptyString(tp, 'grantId', 'daemon_im_config_invalid');
+      if (tp.enabled && (grantId === undefined || telegramTokenEnv === undefined)) {
+        throw new KernelError('daemon_im_config_invalid', {
+          detail: 'im.telegramPolling.grantId and im.telegramTokenEnv are required when telegramPolling.enabled is true',
+        });
+      }
+      const intervalMs = optionalPositiveInt(tp, 'intervalMs', 'daemon_im_config_invalid');
+      const apiBaseUrl = optionalNonEmptyString(tp, 'apiBaseUrl', 'daemon_im_config_invalid');
+      if (tp.allowInsecureLoopback !== undefined && typeof tp.allowInsecureLoopback !== 'boolean') {
+        throw new KernelError('daemon_im_config_invalid', { detail: 'im.telegramPolling.allowInsecureLoopback must be a boolean' });
+      }
+      telegramPolling = {
+        enabled: tp.enabled,
+        grantId: grantId ?? '',
+        ...(intervalMs === undefined ? {} : { intervalMs }),
+        ...(apiBaseUrl === undefined ? {} : { apiBaseUrl }),
+        ...(tp.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: tp.allowInsecureLoopback }),
+      };
+    }
+    let feishuWebhook: NonNullable<DaemonServerOptions['im']>['feishuWebhook'] | undefined;
+    if (Object.hasOwn(raw, 'feishuWebhook') && raw.feishuWebhook !== undefined) {
+      if (!isPlainRecord(raw.feishuWebhook)) {
+        throw new KernelError('daemon_im_config_invalid', { detail: 'im.feishuWebhook must be a table' });
+      }
+      const fw = raw.feishuWebhook;
+      if (typeof fw.enabled !== 'boolean') {
+        throw new KernelError('daemon_im_config_invalid', { detail: 'im.feishuWebhook.enabled must be a boolean' });
+      }
+      const grantId = optionalNonEmptyString(fw, 'grantId', 'daemon_im_config_invalid');
+      if (fw.enabled && (grantId === undefined || feishuEncryptKeyEnv === undefined)) {
+        throw new KernelError('daemon_im_config_invalid', {
+          detail: 'im.feishuWebhook.grantId and im.feishuEncryptKeyEnv are required when feishuWebhook.enabled is true',
+        });
+      }
+      const host = optionalNonEmptyString(fw, 'host', 'daemon_im_config_invalid');
+      const port = optionalPositiveInt(fw, 'port', 'daemon_im_config_invalid');
+      const maxBodyBytes = optionalPositiveInt(fw, 'maxBodyBytes', 'daemon_im_config_invalid');
+      feishuWebhook = {
+        enabled: fw.enabled,
+        grantId: grantId ?? '',
+        ...(host === undefined ? {} : { host }),
+        ...(port === undefined ? {} : { port }),
+        ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }),
+      };
+    }
     result.im = {
       ...(allowlist === undefined ? {} : { allowlist }),
       ...(telegramTokenEnv === undefined ? {} : { telegramTokenEnv }),
+      ...(telegramPolling === undefined ? {} : { telegramPolling }),
       ...(feishuTokenEnv === undefined ? {} : { feishuTokenEnv }),
       ...(feishuAppIdEnv === undefined ? {} : { feishuAppIdEnv }),
       ...(feishuAppSecretEnv === undefined ? {} : { feishuAppSecretEnv }),
       ...(feishuEncryptKeyEnv === undefined ? {} : { feishuEncryptKeyEnv }),
+      ...(feishuWebhook === undefined ? {} : { feishuWebhook }),
     };
   }
 
@@ -585,10 +641,29 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
             };
           }
         }
+        let replyText: string | undefined;
+        try {
+          const readRes = await grantHost.handle(
+            { method: 'session.read', params: { sessionId: created.sessionId } },
+            { notify() {}, request: async () => ({ decision: 'unavailable', code: 'im_reply_readonly' }) },
+          ) as { events?: readonly Record<string, unknown>[] };
+          if (Array.isArray(readRes?.events)) {
+            for (let i = readRes.events.length - 1; i >= 0; i -= 1) {
+              const ev = readRes.events[i]!;
+              if (ev.kind === 'assistant' && typeof ev.text === 'string' && ev.text.trim() !== '') {
+                replyText = ev.text.trim();
+                break;
+              }
+            }
+          }
+        } catch {
+          // Reading final assistant text is best-effort for outbound reply delivery.
+        }
         return {
           status: 'succeeded',
           sessionId: created.sessionId,
           ...(runId === undefined ? {} : { runId }),
+          ...(replyText === undefined ? {} : { replyText }),
         };
       } finally {
         try {
@@ -641,6 +716,14 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
       if (outcome.status !== 'succeeded') {
         throw new KernelError(outcome.errorCode ?? 'im_dispatch_failed', { detail: message.messageKey });
       }
+      const replyText = (outcome as { replyText?: string }).replyText;
+      if (typeof replyText === 'string' && replyText !== '' && imService.status().adapters.includes(message.sourceId)) {
+        await imService.sendOutbound(message.sourceId, {
+          operationId: `im-reply:${message.messageKey}`,
+          chatKey: message.chatKey,
+          text: replyText,
+        });
+      }
     },
   });
   let telegramAdapter: ReturnType<typeof createTelegramAdapter> | undefined;
@@ -665,12 +748,24 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
   runtime.register(IM_SERVICE, imService);
   let telegramPollTimer: NodeJS.Timeout | undefined;
   let telegramPollInFlight = false;
+  let telegramPollPromise: Promise<void> | undefined;
+  let lastTelegramPollError: string | undefined;
   let telegramOffset: number | undefined;
   let feishuWebhookServer: HttpServer | undefined;
   const closeImInbound = async (): Promise<void> => {
     if (telegramPollTimer !== undefined) {
       clearInterval(telegramPollTimer);
       telegramPollTimer = undefined;
+    }
+    if (telegramPollPromise !== undefined) {
+      await Promise.race([
+        telegramPollPromise.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 3_000);
+          t.unref?.();
+        }),
+      ]);
+      telegramPollPromise = undefined;
     }
     if (feishuWebhookServer !== undefined) {
       const activeFeishu = feishuWebhookServer;
@@ -1704,56 +1799,66 @@ export function createDaemonServer(options: DaemonServerOptions = {}): DaemonSer
         const runTelegramPoll = async (): Promise<void> => {
           if (stopping !== undefined || telegramPollInFlight) return;
           telegramPollInFlight = true;
-          try {
-            const updates = await tg.pollUpdates(telegramOffset);
-            for (const update of updates) {
-              const rec = update as { update_id?: unknown };
-              if (typeof rec?.update_id === 'number' && Number.isSafeInteger(rec.update_id)) {
-                telegramOffset = Math.max(telegramOffset ?? 0, rec.update_id + 1);
-              }
-              const callback = parseTelegramApprovalCallback(update);
-              if (callback !== undefined) {
-                const allowChat = options.im?.allowlist?.allowedChatIds.includes(callback.chatKey) === true;
-                const allowSender = options.im?.allowlist?.allowedSenderIds.includes(callback.senderId) === true;
-                if (!allowChat || !allowSender) {
-                  await tg.answerCallbackQuery(callback.callbackQueryId, 'forbidden').catch(() => {});
+          const work = (async () => {
+            try {
+              const updates = await tg.pollUpdates(telegramOffset);
+              for (const update of updates) {
+                const rec = update as { update_id?: unknown };
+                const updateId = typeof rec?.update_id === 'number' && Number.isSafeInteger(rec.update_id)
+                  ? rec.update_id
+                  : undefined;
+                const callback = parseTelegramApprovalCallback(update);
+                if (callback !== undefined) {
+                  const allowChat = options.im?.allowlist?.allowedChatIds.includes(callback.chatKey) === true;
+                  const allowSender = options.im?.allowlist?.allowedSenderIds.includes(callback.senderId) === true;
+                  if (!allowChat || !allowSender) {
+                    await tg.answerCallbackQuery(callback.callbackQueryId, 'forbidden').catch(() => {});
+                  } else {
+                    imService.assertApprovalBoundary({ source: 'im' });
+                    const found = [...pendingHostInteractions.values()].find((item) => item.requestId === callback.requestId);
+                    if (found === undefined) {
+                      await tg.answerCallbackQuery(callback.callbackQueryId, 'not_found').catch(() => {});
+                    } else {
+                      const settled = settleInteractionOnce({
+                        sessionId: found.sessionId,
+                        requestId: found.requestId,
+                        kind: found.kind,
+                        source: 'controller',
+                        response: { decision: callback.decision },
+                      });
+                      await tg.answerCallbackQuery(callback.callbackQueryId, settled.settled ? callback.decision : 'already_settled').catch(() => {});
+                    }
+                  }
+                  if (updateId !== undefined) telegramOffset = Math.max(telegramOffset ?? 0, updateId + 1);
                   continue;
                 }
-                imService.assertApprovalBoundary({ source: 'im' });
-                const found = [...pendingHostInteractions.values()].find((item) => item.requestId === callback.requestId);
-                if (found === undefined) {
-                  await tg.answerCallbackQuery(callback.callbackQueryId, 'not_found').catch(() => {});
-                  continue;
+                const inbound = parseTelegramInboundMessage(update);
+                if (inbound !== undefined) {
+                  await imService.ingestInbound({
+                    messageKey: inbound.messageKey,
+                    chatKey: inbound.chatKey,
+                    seq: inbound.updateId,
+                    sourceId: tg.id,
+                    senderId: inbound.senderId,
+                    addressed: inbound.addressed,
+                    grantId: tgGrantId,
+                    text: inbound.text,
+                  });
                 }
-                const settled = settleInteractionOnce({
-                  sessionId: found.sessionId,
-                  requestId: found.requestId,
-                  kind: found.kind,
-                  source: 'controller',
-                  response: { decision: callback.decision },
-                });
-                await tg.answerCallbackQuery(callback.callbackQueryId, settled.settled ? callback.decision : 'already_settled').catch(() => {});
-                continue;
+                if (updateId !== undefined) telegramOffset = Math.max(telegramOffset ?? 0, updateId + 1);
               }
-              const inbound = parseTelegramInboundMessage(update);
-              if (inbound !== undefined) {
-                await imService.ingestInbound({
-                  messageKey: inbound.messageKey,
-                  chatKey: inbound.chatKey,
-                  seq: inbound.updateId,
-                  sourceId: tg.id,
-                  senderId: inbound.senderId,
-                  addressed: inbound.addressed,
-                  grantId: tgGrantId,
-                  text: inbound.text,
-                });
-              }
+              lastTelegramPollError = undefined;
+            } catch (error) {
+              // Do NOT advance telegramOffset past a failed update; retain diagnostic state and retry on the next tick.
+              lastTelegramPollError = error instanceof Error ? error.message : String(error);
+              void lastTelegramPollError;
+            } finally {
+              telegramPollInFlight = false;
             }
-          } catch {
-            // Keep polling loop alive; transient network/token errors are retried on the next tick.
-          } finally {
-            telegramPollInFlight = false;
-          }
+          })();
+          telegramPollPromise = work;
+          await work;
+          if (telegramPollPromise === work) telegramPollPromise = undefined;
         };
         telegramPollTimer = setInterval(() => { void runTelegramPoll(); }, pollIntervalMs);
         telegramPollTimer.unref();
