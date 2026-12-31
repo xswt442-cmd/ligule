@@ -114,7 +114,7 @@ test('P11 A2: auxiliary role calls enforce delegation Grant allowedModels and re
         maxNetwork: 'unrestricted',
         defaultPolicy: 'auto',
         allowedPolicies: ['auto'],
-        allowedModels: ['openai-compatible/allowed-model'],
+        allowedModels: ['s1/allowed-model'],
         allowOperator: false,
         confirmFullAccess: false,
         confirmUnrestrictedNetwork: true,
@@ -129,17 +129,19 @@ test('P11 A2: auxiliary role calls enforce delegation Grant allowedModels and re
           memory: { enabled: true },
           host: { sessionDirectory: join(root, 'sessions') },
           model: {
-            services: {
-              'openai-compatible': {
-                api: 'chat',
+            services: [
+              {
+                id: 's1',
+                name: 'S1',
+                api: 'chat-completions',
                 baseURL,
                 apiKeyEnv: 'LIGULE_TEST_P11_KEY',
                 models: ['allowed-model', 'forbidden-memory-model'],
               },
-            },
-            selection: { provider: 'openai-compatible', model: 'allowed-model' },
-            routes: {
-              memory: { provider: 'openai-compatible', model: 'forbidden-memory-model' },
+            ],
+            selection: { provider: 's1', model: 'allowed-model' },
+            routing: {
+              memory: { provider: 's1', model: 'forbidden-memory-model' },
             },
           },
         },
@@ -177,12 +179,12 @@ test('P11 A2: auxiliary role calls enforce delegation Grant allowedModels and re
 
       try {
         const conn = { notify() {}, request: async () => ({ decision: 'deny' }) };
-        // memory.consolidate MUST reject forbidden memory role model before hitting HTTP
+        // memory.consolidate MUST reject forbidden memory role model with exact agent_control_model_denied before hitting HTTP
         await assert.rejects(
           () => host.handle({ method: 'memory.consolidate', params: { projectRoot: project } }, conn),
           (err: unknown) => {
-            const code = (err as { code?: string }).code ?? '';
-            return code.includes('model') || code.includes('grant') || code.includes('delegation');
+            assert.equal((err as { code?: string }).code, 'agent_control_model_denied');
+            return true;
           },
         );
         assert.equal(httpHits, 0, 'disallowed memory role model must cause zero HTTP requests');

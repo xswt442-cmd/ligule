@@ -107,7 +107,7 @@ async function acquireCandidateSessionLocks(
   env: StorageEnvironment,
   candidates: readonly StorageDatabaseCandidate[],
   activeSessionIds: ReadonlySet<string>,
-): Promise<{ readonly lockedSessionIds: Set<string>; readonly releaseAll: () => Promise<void> }> {
+): Promise<{ readonly lockedSessionIds: Set<string>; readonly releaseAll: () => Promise<string[]> }> {
   const lockedSessionIds = new Set<string>();
   const releases: (() => Promise<void>)[] = [];
   if (env.sqlite !== undefined) {
@@ -148,10 +148,15 @@ async function acquireCandidateSessionLocks(
       }
     }
   }
-  const releaseAll = async () => {
+  const releaseAll = async (): Promise<string[]> => {
+    const errors: string[] = [];
     for (let i = releases.length - 1; i >= 0; i -= 1) {
-      try { await releases[i]!(); } catch { /* best-effort lock cleanup */ }
+      try { await releases[i]!(); }
+      catch (cause) {
+        errors.push(cause instanceof Error ? cause.message : String(cause));
+      }
     }
+    return errors;
   };
   return { lockedSessionIds, releaseAll };
 }
@@ -353,6 +358,7 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
     () => media.verifySessionScan(checkedScan));
   const activeSessionIds = env.activeSessionIds ?? new Set<string>();
   let dbResult: ReturnType<typeof applyStorageDatabaseCleanup> | undefined;
+  let lockReleaseErrors: string[] = [];
   if (env.sqlite !== undefined && plan.databaseCandidates.length > 0) {
     const { lockedSessionIds, releaseAll } = await acquireCandidateSessionLocks(env, plan.databaseCandidates, activeSessionIds);
     try {
@@ -366,7 +372,7 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
         { lockedSessionIds },
       );
     } finally {
-      await releaseAll();
+      lockReleaseErrors = await releaseAll();
     }
   }
   return { planId, ...cleaned,
@@ -377,5 +383,6 @@ export async function applyStorageCleanup(env: StorageEnvironment, params: { con
       databaseRemoved: dbResult.removed,
       databaseIds: dbResult.ids,
       databaseSkipped: dbResult.skipped,
-    }) };
+    }),
+    ...(lockReleaseErrors.length === 0 ? {} : { lockReleaseErrors }) };
 }

@@ -365,22 +365,35 @@ function pageSessionEvents(
   return { frames, truncated, nextEventSeq, latestCursor };
 }
 
+function resolveEffectiveGrantModelRef(
+  configuredModel: Record<string, unknown>,
+  role: ModelRole,
+  explicit: boolean,
+  fallbackModel?: string,
+): string | undefined {
+  if (Object.keys(configuredModel).length > 0) {
+    const selected = resolveEffectiveRoleModelSelection(configuredModel, role, explicit);
+    const resolved = resolveModel(configuredModel, selected);
+    const modelId = typeof resolved.model === 'string' && resolved.model !== '' ? resolved.model : undefined;
+    if (modelId !== undefined) {
+      const serviceId = typeof resolved.serviceId === 'string' && resolved.serviceId !== '' && resolved.serviceId !== 'legacy'
+        ? resolved.serviceId
+        : undefined;
+      return serviceId === undefined ? modelId : `${serviceId}/${modelId}`;
+    }
+  }
+  return fallbackModel;
+}
+
 function assertGrantSessionScope(grant: DelegationGrant, state: HostSessionState, role: ModelRole = 'primary'): void {
   const mode = state.mode.file?.name;
   if (mode !== undefined) assertDelegationMode(grant, mode);
-  // Check the exact effective model that will be dispatched for this role:
-  // explicit session selection overrides primary, otherwise role route overrides default selection.
+  // Check the exact effective model that will be dispatched for this role, including
+  // default first service and legacy single-service configurations.
   const modelConfig = state.generation.model;
-  if (modelConfig !== undefined) {
-    const selected = resolveEffectiveRoleModelSelection(modelConfig, role, state.generation.explicit === true);
-    if (selected !== undefined) {
-      assertDelegationModelSelection(grant, `${selected.provider}/${selected.model}`);
-      return;
-    }
-  }
-  if (typeof state.generation.provider.model === 'string') {
-    assertDelegationModelSelection(grant, state.generation.provider.model);
-  }
+  const fallbackModel = typeof state.generation.provider.model === 'string' ? state.generation.provider.model : undefined;
+  const ref = resolveEffectiveGrantModelRef(modelConfig ?? {}, role, state.generation.explicit === true, fallbackModel);
+  if (ref !== undefined) assertDelegationModelSelection(grant, ref);
 }
 
 function errorDetail(error: unknown): string | undefined {
@@ -1136,11 +1149,9 @@ export function createHost({
             if (agentControl !== undefined) {
               const activeGrant = await activeDelegation();
               const effectiveModel = env.generation?.model ?? modelConfigOf(env.config);
-              if (activeGrant !== undefined && Object.keys(effectiveModel).length > 0) {
-                const selected = resolveEffectiveRoleModelSelection(effectiveModel, 'memory', false);
-                if (selected !== undefined) {
-                  assertDelegationModelSelection(activeGrant, `${selected.provider}/${selected.model}`);
-                }
+              if (activeGrant !== undefined) {
+                const ref = resolveEffectiveGrantModelRef(effectiveModel, 'memory', false);
+                if (ref !== undefined) assertDelegationModelSelection(activeGrant, ref);
               }
             }
             await memoryService.runDueExtractions!({
@@ -1155,7 +1166,23 @@ export function createHost({
               },
               resolveProvider: () => {
                 const { effectiveModel } = authorizeMemoryProvider(env);
-                return resolveHostRoleProvider({ ...env.config, model: effectiveModel }, 'memory');
+                const resolved = resolveHostRoleProvider({ ...env.config, model: effectiveModel }, 'memory');
+                if (agentControl === undefined) return resolved;
+                return currentProvider(
+                  () => resolved,
+                  async () => {
+                    const liveGrant = await activeDelegation();
+                    if (liveGrant !== undefined) {
+                      const ref = resolveEffectiveGrantModelRef(
+                        effectiveModel,
+                        'memory',
+                        false,
+                        typeof resolved.model === 'string' ? resolved.model : undefined,
+                      );
+                      if (ref !== undefined) assertDelegationModelSelection(liveGrant, ref);
+                    }
+                  },
+                );
               },
               readEvents: readSessionEventsForMemory,
               isSessionActive: (sid) => sessions.get(sid)?.running !== undefined,
@@ -2020,16 +2047,9 @@ export function createHost({
       if (grant === undefined) return;
       const modeName = state.mode.file?.name;
       if (modeName !== undefined) assertDelegationMode(grant, modeName);
-      if (Object.keys(configuredModel).length > 0) {
-        const selected = resolveEffectiveRoleModelSelection(configuredModel, role, explicit);
-        if (selected !== undefined) {
-          assertDelegationModelSelection(grant, `${selected.provider}/${selected.model}`);
-          return;
-        }
-      }
-      if (typeof state.generation.provider.model === 'string') {
-        assertDelegationModelSelection(grant, state.generation.provider.model);
-      }
+      const fallbackModel = typeof state.generation.provider.model === 'string' ? state.generation.provider.model : undefined;
+      const ref = resolveEffectiveGrantModelRef(configuredModel, role, explicit, fallbackModel);
+      if (ref !== undefined) assertDelegationModelSelection(grant, ref);
     };
     const roleProviderClosers = new Set<() => void>();
     const roleProviderCache = new Map<string, { key: string; instance: HostProvider; inFlight: number; retired: boolean }>();
@@ -4249,20 +4269,29 @@ export function createHost({
                   '',
                   ...lines,
                 ].join('\n');
+                const beforeEvents = await state.session.read();
+                const startSeq = beforeEvents.reduce((max, item) => Math.max(max, Number((item as { seq?: unknown }).seq ?? -1)), -1);
                 const runResult = await host.handle({
                   method: 'run.start',
                   params: { sessionId, input: fixPrompt },
-                }, connection) as { runId?: unknown };
+                }, connection) as { runId?: unknown; status?: unknown; state?: unknown };
                 const runId = typeof runResult?.runId === 'string' ? runResult.runId : undefined;
+                const runState = typeof runResult?.status === 'string'
+                  ? runResult.status
+                  : (typeof runResult?.state === 'string' ? runResult.state : undefined);
                 const events = await state.session.read();
                 let replyText = '';
-                for (let index = events.length - 1; index >= 0; index -= 1) {
-                  const event = events[index] as Record<string, unknown>;
-                  if (event.kind !== 'assistant') continue;
-                  if (runId !== undefined && event.runId !== undefined && event.runId !== runId) continue;
-                  if (typeof event.text === 'string' && event.text.trim() !== '') {
-                    replyText = event.text;
-                    break;
+                if (runState !== 'cancelled' && runState !== 'aborted' && runState !== 'failed') {
+                  for (let index = events.length - 1; index >= 0; index -= 1) {
+                    const event = events[index] as Record<string, unknown>;
+                    const evSeq = Number(event.seq ?? -1);
+                    if (evSeq <= startSeq) break;
+                    if (event.kind !== 'assistant') continue;
+                    if (runId !== undefined && event.runId !== runId) continue;
+                    if (typeof event.text === 'string' && event.text.trim() !== '') {
+                      replyText = event.text;
+                      break;
+                    }
                   }
                 }
                 const resolutions: FindingResolution[] = [];
@@ -4488,11 +4517,9 @@ export function createHost({
           if (!cfg.enabled || sqlite === undefined) throw new KernelError('runtime_memory_disabled');
           const activeGrant = await activeDelegation();
           const { effectiveModel } = authorizeMemoryProvider(env);
-          if (activeGrant !== undefined && Object.keys(effectiveModel).length > 0) {
-            const selected = resolveEffectiveRoleModelSelection(effectiveModel, 'memory', false);
-            if (selected !== undefined) {
-              assertDelegationModelSelection(activeGrant, `${selected.provider}/${selected.model}`);
-            }
+          if (activeGrant !== undefined) {
+            const ref = resolveEffectiveGrantModelRef(effectiveModel, 'memory', false);
+            if (ref !== undefined) assertDelegationModelSelection(activeGrant, ref);
           }
           const providerForConsolidate = resolveHostRoleProvider({ ...env.config, model: effectiveModel }, 'memory');
           if (providerForConsolidate.pending) {

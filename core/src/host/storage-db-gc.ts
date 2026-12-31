@@ -47,6 +47,7 @@ export interface StorageDatabasePreview {
   readonly candidates: StorageDatabaseCandidate[];
   readonly protected: { readonly table: string; readonly count: number; readonly reason: string }[];
   readonly retentionMs: StorageDatabaseRetention;
+  readonly corruptedLocations?: { readonly table: 'memory_items' | 'memory_tombstones'; readonly id: string }[];
 }
 
 export interface StorageDatabaseApplyResult {
@@ -134,32 +135,43 @@ function effectiveRetention(override?: Partial<StorageDatabaseRetention>): Stora
 function referencedExtractionIds(
   db: SqliteDatabase,
   tables: ReadonlySet<string>,
-): { readonly ids: Set<string>; readonly corrupted: boolean } {
+): {
+  readonly ids: Set<string>;
+  readonly corrupted: boolean;
+  readonly corruptedLocations: { readonly table: 'memory_items' | 'memory_tombstones'; readonly id: string }[];
+} {
   const ids = new Set<string>();
   let corrupted = false;
+  const corruptedLocations: { readonly table: 'memory_items' | 'memory_tombstones'; readonly id: string }[] = [];
   if (tables.has('memory_items')) {
-    const rows = db.prepare('SELECT source_extraction_ids_json FROM memory_items;').all() as { source_extraction_ids_json?: unknown }[];
+    const rows = db.prepare('SELECT id, source_extraction_ids_json FROM memory_items;').all() as { id?: unknown; source_extraction_ids_json?: unknown }[];
     for (const row of rows) {
       const parsed = parseStrictJsonStringArray(row.source_extraction_ids_json);
       if (!parsed.ok) {
         corrupted = true;
+        if (corruptedLocations.length < 20 && typeof row.id === 'string') {
+          corruptedLocations.push({ table: 'memory_items', id: row.id });
+        }
       } else {
         for (const id of parsed.ids) ids.add(id);
       }
     }
   }
   if (tables.has('memory_tombstones')) {
-    const rows = db.prepare('SELECT forgotten_extraction_ids_json FROM memory_tombstones;').all() as { forgotten_extraction_ids_json?: unknown }[];
+    const rows = db.prepare('SELECT scope, slug, forgotten_extraction_ids_json FROM memory_tombstones;').all() as { scope?: unknown; slug?: unknown; forgotten_extraction_ids_json?: unknown }[];
     for (const row of rows) {
       const parsed = parseStrictJsonStringArray(row.forgotten_extraction_ids_json);
       if (!parsed.ok) {
         corrupted = true;
+        if (corruptedLocations.length < 20 && typeof row.slug === 'string') {
+          corruptedLocations.push({ table: 'memory_tombstones', id: row.slug });
+        }
       } else {
         for (const id of parsed.ids) ids.add(id);
       }
     }
   }
-  return { ids, corrupted };
+  return { ids, corrupted, corruptedLocations };
 }
 
 function isUnknownOutcomeTask(outcomeJson: unknown): boolean {
@@ -326,10 +338,12 @@ export function previewStorageDatabaseCleanup(
     for (const [reason, count] of reasons) protectedSummary.push({ table: 'durable_tasks', count, reason });
   }
 
+  let corruptedLocations: { readonly table: 'memory_items' | 'memory_tombstones'; readonly id: string }[] = [];
   // 3. memory_extractions (protect referenced by memory_items and memory_tombstones)
   if (tables.has('memory_extractions')) {
     const cutoff = now - retentionMs.memoryExtractionMs;
     const protectedRefs = referencedExtractionIds(db, tables);
+    corruptedLocations = protectedRefs.corruptedLocations;
     const rows = db.prepare(
       'SELECT id, workspace_identity, status, updated_at FROM memory_extractions WHERE workspace_identity = ? ORDER BY updated_at ASC, id ASC;',
     ).all(workspace) as { id: string; workspace_identity: string; status: string; updated_at: number }[];
@@ -455,7 +469,12 @@ export function previewStorageDatabaseCleanup(
     if (count > 0) protectedSummary.push({ table, count, reason });
   }
 
-  return { candidates, protected: protectedSummary, retentionMs };
+  return {
+    candidates,
+    protected: protectedSummary,
+    retentionMs,
+    ...(corruptedLocations.length === 0 ? {} : { corruptedLocations }),
+  };
 }
 
 export function applyStorageDatabaseCleanup(

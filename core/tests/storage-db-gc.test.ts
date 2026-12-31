@@ -438,6 +438,7 @@ test('P11 A5: corrupted memory reference JSON blocks memory_extractions GC in pr
       const nonArrayPreview = previewStorageDatabaseCleanup(db, ws, new Set(), now);
       assert.deepEqual(nonArrayPreview.candidates, []);
       assert.ok(nonArrayPreview.protected.some((p) => p.table === 'memory_extractions' && p.reason === 'memory_references_corrupted'));
+      assert.deepEqual(nonArrayPreview.corruptedLocations, [{ table: 'memory_items', id: 'mi-1' }]);
 
       // Restore valid memory_items, corrupt memory_tombstones with non-string element
       db.prepare('UPDATE memory_items SET source_extraction_ids_json = ? WHERE scope = ? AND slug = ?;').run('[]', ws, 'valid-empty');
@@ -448,6 +449,13 @@ test('P11 A5: corrupted memory reference JSON blocks memory_extractions GC in pr
       const tombPreview = previewStorageDatabaseCleanup(db, ws, new Set(), now);
       assert.deepEqual(tombPreview.candidates, []);
       assert.ok(tombPreview.protected.some((p) => p.table === 'memory_extractions' && p.reason === 'memory_references_corrupted'));
+      assert.deepEqual(tombPreview.corruptedLocations, [{ table: 'memory_tombstones', id: 'tomb-bad' }]);
+
+      // Repairing the corrupted tombstone allows subsequent cleanup to proceed
+      db.prepare('UPDATE memory_tombstones SET forgotten_extraction_ids_json = ? WHERE scope = ? AND slug = ?;').run('[]', ws, 'tomb-bad');
+      const repairedPreview = previewStorageDatabaseCleanup(db, ws, new Set(), now);
+      assert.deepEqual(repairedPreview.candidates.map((c) => `${c.table}:${c.id}`), ['memory_extractions:ext-old']);
+      assert.equal(repairedPreview.corruptedLocations, undefined);
     } finally {
       db.close();
     }
