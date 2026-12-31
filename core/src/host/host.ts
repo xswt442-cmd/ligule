@@ -1010,12 +1010,32 @@ export function createHost({
     readonly currentPermission: () => PermissionContext;
   }>();
   const storagePlans = new Map<string, StoragePlanState>();
+  const MAX_REPLAY_CACHE_ENTRIES = 8;
+  const MAX_REPLAY_CACHE_BYTES = 32 * 1024 * 1024;
   const replayRecordCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly events: readonly SessionEvent[] }>();
+  let replayCacheBytes = 0;
+  const evictReplayCache = (targetKey?: string): void => {
+    if (targetKey !== undefined) {
+      const existing = replayRecordCache.get(targetKey);
+      if (existing !== undefined) {
+        replayCacheBytes = Math.max(0, replayCacheBytes - existing.size);
+        replayRecordCache.delete(targetKey);
+      }
+      return;
+    }
+    while (replayRecordCache.size > MAX_REPLAY_CACHE_ENTRIES || replayCacheBytes > MAX_REPLAY_CACHE_BYTES) {
+      const oldestKey = replayRecordCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = replayRecordCache.get(oldestKey);
+      replayCacheBytes = Math.max(0, replayCacheBytes - (oldest?.size ?? 0));
+      replayRecordCache.delete(oldestKey);
+    }
+  };
   async function readReplayRecordCached(recordPath: string): Promise<readonly SessionEvent[]> {
     let info;
     try { info = await stat(recordPath); }
     catch (error) {
-      replayRecordCache.delete(recordPath);
+      evictReplayCache(recordPath);
       if ((error as { code?: string }).code === 'ENOENT') return [];
       throw error;
     }
@@ -1025,6 +1045,45 @@ export function createHost({
       replayRecordCache.set(recordPath, cached);
       return cached.events;
     }
+    if (cached !== undefined && info.size > cached.size && info.mtimeMs >= cached.mtimeMs) {
+      const deltaBytes = info.size - cached.size;
+      if (deltaBytes <= 8 * 1024 * 1024) {
+        let handle;
+        try {
+          handle = await openFile(recordPath, 'r');
+          const buf = Buffer.allocUnsafe(deltaBytes);
+          const { bytesRead } = await handle.read(buf, 0, deltaBytes, cached.size);
+          if (bytesRead === deltaBytes) {
+            const tail = buf.toString('utf8');
+            if (tail.endsWith('\n')) {
+              const lines = tail.split('\n').filter((line) => line.trim() !== '');
+              const appended: SessionEvent[] = [];
+              let valid = true;
+              for (const line of lines) {
+                const parsed = JSON.parse(line) as SessionEvent;
+                if (typeof parsed !== 'object' || parsed === null || typeof parsed.seq !== 'number') {
+                  valid = false;
+                  break;
+                }
+                appended.push(parsed);
+              }
+              if (valid) {
+                const merged = [...cached.events, ...appended];
+                evictReplayCache(recordPath);
+                replayRecordCache.set(recordPath, { mtimeMs: info.mtimeMs, size: info.size, events: merged });
+                replayCacheBytes += info.size;
+                evictReplayCache();
+                return merged;
+              }
+            }
+          }
+        } catch {
+          // Fall back to full record read when incremental tail parse fails.
+        } finally {
+          await handle?.close().catch(() => {});
+        }
+      }
+    }
     let events: readonly SessionEvent[] = [];
     try {
       const loaded = await sessionStoreService.readRecord(recordPath);
@@ -1033,14 +1092,13 @@ export function createHost({
       if ((error as { code?: string }).code !== 'ENOENT' && (error as { code?: string }).code !== 'session_not_found') {
         throw error;
       }
-      replayRecordCache.delete(recordPath);
+      evictReplayCache(recordPath);
       return [];
     }
+    evictReplayCache(recordPath);
     replayRecordCache.set(recordPath, { mtimeMs: info.mtimeMs, size: info.size, events });
-    if (replayRecordCache.size > 4) {
-      const oldestKey = replayRecordCache.keys().next().value;
-      if (oldestKey !== undefined) replayRecordCache.delete(oldestKey);
-    }
+    replayCacheBytes += info.size;
+    evictReplayCache();
     return events;
   }
   const storageScans = new Map<string, StorageScanState>();
