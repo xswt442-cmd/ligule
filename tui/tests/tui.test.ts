@@ -1335,13 +1335,20 @@ test('an answer with markdown shapes paints a heading, a list and highlighted co
   stdout.on('data', (chunk) => { painted += chunk; });
   const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => stdin, ref: () => {}, unref: () => {} }) as unknown as FakeInput;
   const instance = render(createElement(App, { client: client as TuiClient, sessionId, info: {}, interactive: true }), { stdout, stdin, exitOnCtrlC: false, patchConsole: false, interactive: true });
+  const colorDisabled = (process.env.NO_COLOR ?? '') !== '' || process.env.TERM === 'dumb';
   try {
     stdin.write('请原样保留这些内容：\n## 两步\n- 先看\n```js\nconst a = 1\n```\n退出码那行是 **0**');
     await delay(80);
     stdin.write('\r');
-    await waitFor(() => /\x1B\[36mconst\x1B\[39m/.test(painted), { read: () => painted });
+    if (colorDisabled) {
+      await waitFor(() => painted.includes('const a = 1') && painted.includes('两步') && painted.includes('· 先看'), { read: () => painted });
+    } else {
+      await waitFor(() => /\x1B\[36mconst\x1B\[39m/.test(painted), { read: () => painted });
+    }
   } finally {
     instance.unmount();
+    stdin.end();
+    stdout.end();
   }
 
   const plain = painted.replace(/\x1B\[[0-9;]*m/g, '');
@@ -1351,7 +1358,11 @@ test('an answer with markdown shapes paints a heading, a list and highlighted co
   assert.match(response, / {2}const a = 1/, '围栏里那一行带缩进画出来');
   assert.doesNotMatch(response, /## 两步/, '井号不留在助手画面上');
   assert.doesNotMatch(response, /\*\*0\*\*/, '加粗的星号也不留在助手画面上');
-  assert.match(painted, /\x1B\[36mconst\x1B\[39m/, '代码关键字通过高亮颜色呈现');
+  if (colorDisabled) {
+    assert.doesNotMatch(painted, /\x1B\[[0-9;]*m/, 'NO_COLOR=1 或 TERM=dumb 下不得输出 ANSI SGR 颜色序列');
+  } else {
+    assert.match(painted, /\x1B\[36mconst\x1B\[39m/, '代码关键字通过高亮颜色呈现');
+  }
 }));
 
 // 队列预览最多显示每条消息的前 64 个字符，避免重复展示完整内容。
