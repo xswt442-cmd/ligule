@@ -66,7 +66,7 @@ export function compressibleToSeq(events: SessionEvent[]): number {
   return Number(events.at(-1)?.seq ?? -1);
 }
 
-function collectParentRunCallIds(events: readonly SessionEvent[]): Set<string> {
+export function collectParentRunCallIds(events: readonly SessionEvent[]): Set<string> {
   const parentRunCalls = new Set<string>();
   for (const event of events) {
     if (event.kind === 'user' && typeof event.run === 'object' && event.run !== null) {
@@ -329,9 +329,9 @@ export function compressibleRange(events: SessionEvent[], blocks: CompactionBloc
 // 摘要请求使用扁平消息记录：普通消息包含角色和文本，工具消息保留名称与结果。
 // 压缩工具读回块内原文时使用同一格式，保证模型看到的内容形状一致。
 // 嵌套子调用正文（非独立子 Run）不得重新进入摘要上下文，与 projectModelView 保持同一可见性规则。
-export function flatten(events: SessionEvent[]): string {
+export function flatten(events: SessionEvent[], parentRunCalls?: ReadonlySet<string>): string {
   const acceptedInputs = acceptedRunInputText(events);
-  const parentRunCalls = collectParentRunCallIds(events);
+  const resolvedParentRunCalls = parentRunCalls ?? collectParentRunCallIds(events);
   const lines: string[] = [];
   for (const event of events) {
     if (event.kind === 'user') lines.push(`user: ${String(event.text ?? '')}`);
@@ -342,7 +342,7 @@ export function flatten(events: SessionEvent[]): string {
       const calls = (event.toolCalls as { name?: unknown }[] | undefined) ?? [];
       lines.push(`assistant: ${String(event.text ?? '')}${calls.length === 0 ? '' : ` [called ${calls.map((call) => String(call?.name)).join(', ')}]`}`);
     } else if (event.kind === 'tool') {
-      if (typeof event.parentCallId === 'string' && !parentRunCalls.has(event.parentCallId)) continue;
+      if (typeof event.parentCallId === 'string' && !resolvedParentRunCalls.has(event.parentCallId)) continue;
       const result = event.result as { content?: unknown; failed?: boolean; code?: string; images?: unknown } | undefined;
       const content = typeof result?.content === 'string' ? result.content : JSON.stringify(result?.content ?? null);
       lines.push(`tool ${String(event.tool ?? '')}${result?.failed === true ? ` (${result.code})` : ''}: ${content}`
@@ -560,9 +560,14 @@ export function createCompaction({
     onSummaryUsage?.(request, events, storedSeq);
   }
 
-  async function summarise(events: SessionEvent[], previous: string | undefined, signal?: AbortSignal): Promise<string> {
+  async function summarise(
+    events: SessionEvent[],
+    previous: string | undefined,
+    signal?: AbortSignal,
+    parentRunCalls?: ReadonlySet<string>,
+  ): Promise<string> {
     // 摘要请求本身也计入窗口预算，并使用校准后的估算，避免请求自身超出模型限制。
-    const excerpt = `${previous === undefined ? '' : `Earlier summary:\n${previous}\n\n`}${fitExcerpt(flatten(events), Math.max(1, Math.floor((threshold - SUMMARY_PROMPT_RESERVE_TOKENS) / factor)))}`;
+    const excerpt = `${previous === undefined ? '' : `Earlier summary:\n${previous}\n\n`}${fitExcerpt(flatten(events, parentRunCalls), Math.max(1, Math.floor((threshold - SUMMARY_PROMPT_RESERVE_TOKENS) / factor)))}`;
     const parts: string[] = [];
     const seen: ProviderEvent[] = [];
     let finish: ProviderEvent | undefined;
@@ -621,7 +626,7 @@ export function createCompaction({
     let text: string;
     try {
       // 新块请求携带上一块的摘要，摘要链因此覆盖更早的全部历史。
-      text = await summarise(covered, last?.text, signal);
+      text = await summarise(covered, last?.text, signal, collectParentRunCallIds(events));
     } catch (error) {
       const code = (error as { code?: string }).code;
       logger?.log?.('compaction summary call failed', { sessionId: id, code });
@@ -851,7 +856,7 @@ export function createCompaction({
     } else {
       const combined = targets.map((block) => `[block ${block.blockId} ${formatMessageRef(block.fromSeq)}..${formatMessageRef(block.toSeq)}]\n${block.text}`).join('\n\n');
       try {
-        summaryText = await summarise(covered, combined, options.signal);
+        summaryText = await summarise(covered, combined, options.signal, collectParentRunCallIds(events));
       } catch (error) {
         if (options.signal?.aborted) throw new KernelError('loop_cancelled', { cause: error });
         const code = (error as { code?: string }).code;

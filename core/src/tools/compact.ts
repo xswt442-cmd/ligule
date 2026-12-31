@@ -8,7 +8,7 @@ import { resultLimit } from '../kernel/result.js';
 import { SPILL_NAME } from '../session/spill.js';
 import { formatMessageRef, loadCheckpointFile, parseMessageRef, type CompactionBlock } from '../session/checkpoint.js';
 import { summarizeCacheHealth, type CacheHealthSummary } from '../session/cache-ledger.js';
-import { compressibleRange, flatten, SUMMARY_SPILL_NAME, type ContextSearchHit, type ContextSearchResult } from '../session/compaction.js';
+import { collectParentRunCallIds, compressibleRange, flatten, SUMMARY_SPILL_NAME, type ContextSearchHit, type ContextSearchResult } from '../session/compaction.js';
 import { estimateTokens, type ProviderCacheUsage } from '../session/usage.js';
 import type { SqliteDatabase } from '../storage/sqlite.js';
 import { marker } from './common.js';
@@ -197,7 +197,7 @@ export function createCompactTool({ compaction, session, directory, id, sqlite, 
           throw new KernelError('compact_block_unknown', { detail: `no block ${args.blockId}; action "blocks" lists the existing ones` });
         }
         const covered = events.filter((event) => Number(event.seq) >= block.fromSeq && Number(event.seq) <= block.toSeq);
-        return { text: windowSlice(flatten(covered), args.offsetBytes ?? 0, resultBytes, `block ${block.blockId}`) };
+        return { text: windowSlice(flatten(covered, collectParentRunCallIds(events)), args.offsetBytes ?? 0, resultBytes, `block ${block.blockId}`) };
       }
 
       if (action === 'spill') {
