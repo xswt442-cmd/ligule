@@ -33,6 +33,9 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 - 修复 Daemon `session.attach` 校验失败前提前加入 `attachedSessions` 的问题，在字节裁剪后重算 `nextCursor`，并将 `pendingInteractions`/`provisionalOutput` 计入响应字节预算（超限审批标记 `incomplete: true`）。
 - 修复压缩逻辑跨块子 Run 工具结果可见性（传入全量 `parentRunCalls`），在 `session/load` 中向后分页按序回放完整历史，并支持 TUI 跨会话切换时重放待处理审批与 `interaction.cancelled` 清理。
 - 在 Daemon 中接入可选的 Telegram `getUpdates` 轮询与飞书验签 HTTP 回调入口（转发至 `imService.ingestInbound` 并通过本地回环测试；真实云端凭据待联调）。注：远程 `ExecHost` 目前为实验性基础设施，仅接入远程 LSP 启动，内置 shell/file 工具在 v0.2.0 仍运行于本地。
+- 修复 `loadDaemonUserConfig` 读取用户 TOML 中 `[im.telegramPolling]` 与 `[im.feishuWebhook]` 子表，Telegram 轮询改为仅在可靠入库/处理结束后推进 `offset`，并在 `onDispatch` 完成后经 `sendOutbound` 回传原聊天记录 `im_receipts`。
+- 修复授权模型解析覆盖默认首服务与旧式单服务配置，修正 A2 回归测试配置并精确断言 `agent_control_model_denied`；补充 `storage.cleanup` 损坏引用 `corruptedLocations` 诊断与 `review.adversarial` 多轮回复 `startSeq`/`runId` 限定。
+- 修复 Daemon 首帧及最终序列化响应 `< 128 KiB` 字节预算、禁止批准 `incomplete: true` 审批，并修复 `session.read`/`session/load` 对 `seq = 0` 的分页漏读（198/199/200/201/399/400 全量回放）与 `replayRecordCache` 字节上限及增量尾读。
 
 ### English
 
@@ -53,6 +56,9 @@ This file records user-visible changes for the CLI/npm product only. Desktop ins
 - Made Daemon `session.attach` subscription commit atomic, recomputed `nextCursor` after byte trimming, and accounted for `pendingInteractions`/`provisionalOutput` inside full response byte budgets (marking oversized approvals `incomplete: true`).
 - Preserved cross-block subrun tool visibility during compaction using full-session `parentRunCalls`, paginated ACP `session/load` chronologically for full history replay, and handled `interaction.cancelled` and pending request replay on TUI session switch.
 - Added opt-in Telegram `getUpdates` polling and signed Feishu webhook callbacks in Daemon (routed to `imService.ingestInbound` and verified against local loopback servers; live cloud credentials remain pending). Note: remote `ExecHost` remains experimental infrastructure wired to remote LSP spawning; built-in shell/file tools stay local in v0.2.0.
+- Parsed and validated `[im.telegramPolling]` and `[im.feishuWebhook]` in `loadDaemonUserConfig`, deferred Telegram `offset` advancement until durable handling succeeds, and wired `sendOutbound` replies back to the originating chat with confirmed `im_receipts`.
+- Enforced Delegation Grant model checks against the actual resolved model (including default first service and legacy single-service configs), fixed A2 tests to assert exact `agent_control_model_denied`, surfaced `corruptedLocations` in DB GC preview, and scoped multi-round adversarial review replies to the current run's `startSeq`/`runId`.
+- Enforced strict `< 128 KiB` full-frame budgets in Daemon (including the first frame), blocked allowing `incomplete: true` approvals, fixed the `seq = 0` pagination off-by-one in `session.read` and ACP `session/load` (verified across 198/199/200/201/399/400 inputs), and added byte-capped LRU with incremental tail reads to `replayRecordCache`.
 - Added `coverageComplete` and `unconfirmed` finding resolution to adversarial review, preventing `converged: true` when diffs are truncated and stopping auto-fix with `review_diff_baseline_fixed` on explicit `--diff-file` runs.
 - Aligned ACP server contracts with v1 `agentCapabilities.loadSession`, `promptCapabilities`, `cwd`, history replay via `session/update` (`sessionUpdate` discriminator), and `session/request_permission` `toolCall`/`options` mapping.
 - Added 21-table SQLite asset inspection and dedup-safe cleanup guards (`core/src/host/storage-db-gc.ts`) while keeping schema v6 unchanged and protecting unexpired `durable_submissions`, unknown outcomes, tombstones, and `harness_eval_*` tables.

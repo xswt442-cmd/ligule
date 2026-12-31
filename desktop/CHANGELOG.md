@@ -19,6 +19,7 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 - 随共享 Core 修复跨进程持锁会话清理保护、损坏记忆引用阻断 GC、辅助角色 Grant 模型校验、`memory.forget` 工作区范围校验、Daemon 原子订阅、`nextCursor` 重算与全帧字节预算、压缩跨块子 Run 可见性及 ACP `session/load` 分页回放。
 - Desktop Electron 主进程与前端渲染层同步处理 `interaction.cancelled` 以避免已取消交互重连复活，WebSocket 传输层增加游标去重并避免 `provisional.output` 重复派发。
 - 随共享 Core 在 Daemon 中接入可选 Telegram 轮询与飞书验签回调（通过本地回环测试；真实云端凭据待联调）。注：远程 `ExecHost` 在 v0.2.0 仍为实验性基础设施，仅接入远程 LSP 启动。
+- 桌面审批卡在不完整（`incomplete: true`）且未加载详情时禁用允许与记住操作，保留拒绝与补取详情；WebSocket 传输层改为按 `runId` 抑制 `provisional.output` 并在跨页恢复中共享取消/结算状态，Web Daemon 桥补齐 `session.replay` 交互登记与未登记显式报错。
 
 ### English
 
@@ -31,6 +32,7 @@ This file records Ligule Desktop installer and application changes only. CLI/TUI
 - Inherited shared Core fixes for cross-process locked session protection and corrupted memory reference guards during DB GC, dispatch-time Grant checks on auxiliary roles, `memory.forget` scope enforcement, atomic Daemon attach, post-trim `nextCursor` recomputation and full-frame byte budgets, cross-block subrun visibility in compaction, and paginated ACP `session/load` history replay.
 - Added `interaction.cancelled` parity in Desktop Electron main and renderer replay state to prevent cancelled interactions from resurrecting, plus WebSocket cursor deduplication and single `provisional.output` emission per attach.
 - Inherited opt-in Telegram polling and signed Feishu webhook callbacks in Daemon (verified with local loopback servers; live cloud credentials remain pending). Note: remote `ExecHost` remains experimental infrastructure wired to remote LSP spawning in v0.2.0.
+- Disabled Allow and Remember on incomplete approvals until full details load while keeping Deny available; scoped Web `provisional.output` suppression by `runId`, shared settled/cancelled tracking across replay pages, and registered restored interactions on `session.replay` in the Web Daemon bridge with explicit `interaction_not_registered` errors.
 
 ## [0.1.10] - 2026-12-29
 
